@@ -15,6 +15,15 @@ Run development commands from this checkout. Personal Codex settings in `.codex/
 are ignored; this project needs no model, credential, or permission overrides.
 Agent configuration and skills are excluded from the Registry archive.
 
+## README scope
+
+- Preserve the README header above `## Installation` verbatim, including the icon, title, tagline, and badges.
+- Keep the root `README.md` focused on what users can do with Arisu Nodes today. Include a brief feature overview, installation and usage instructions, the node list and help links, acknowledgments, and the license.
+- Preserve setup headings and the instructions users need to complete each task, including configuration paths, filenames, required fields, and accepted values. Custom writing skills and their Director selection settings belong in the README.
+- Describe current behavior directly. Keep feature changes, fixes, migration history, and before-and-after comparisons out of the README. Record user-visible changes in `CHANGELOG.md`. Exclude external node dependencies, third-party wiring instructions, and implementation details from the README. Use the relevant node help page for detailed setup.
+- A feature, fix, refactor, or release does not by itself require a README edit. Update only the affected passage when the overview, instructions, or node list would otherwise be inaccurate or missing essential information, or when the user explicitly requests a README edit.
+- Preserve the original SelfLift acknowledgment from commit `1dd9d2e` verbatim, including the upstream link and the sentence thanking the contributors.
+
 ## Local development artifacts
 
 - `.misc/` holds ignored, tool-managed test infrastructure and retained artifacts: browser environments, binaries, results, logs and reviews under `.misc/browser/`; Workbench smoke fixtures under `.misc/workbench/`; explicitly requested review artifacts under `.misc/reviews/`. Keep each workflow in its own subdirectory and exclude `.misc/` from published archives.
