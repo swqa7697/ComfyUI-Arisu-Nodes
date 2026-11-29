@@ -10,6 +10,7 @@ const DEFAULT_FILM = {
   target_runtime: '',
   writing_skill: '',
   frame_picture_tags: 'after_refs',
+  geiru_drop: false,
 };
 export const ASPECTS = [
   '1:1 (Square)',
@@ -38,6 +39,7 @@ export function readDocument(text) {
   const { requirements = [], triggers = '', continuity = '', ...film } = result.film;
   if (
     typeof film.brief !== 'string' ||
+    typeof film.geiru_drop !== 'boolean' ||
     typeof triggers !== 'string' ||
     typeof continuity !== 'string' ||
     !Array.isArray(requirements) ||
@@ -105,8 +107,14 @@ export function timeline(doc) {
     const frames = timing(doc.film, segment.seconds);
     const overlap = index && segment.transition === 'continuation' ? segment.overlap_frames : 0;
     const start = end;
-    end += (frames ?? 0) - overlap;
-    return { frames, start, end, outside: segment.seconds < doc.film.min_seconds || segment.seconds > doc.film.max_seconds || !frames };
+    const delivered = (frames ?? 0) - overlap - (doc.film.geiru_drop ? 17 : 0);
+    end += Math.max(0, delivered);
+    return {
+      frames,
+      start,
+      end,
+      outside: segment.seconds < doc.film.min_seconds || segment.seconds > doc.film.max_seconds || delivered <= 0,
+    };
   });
 }
 

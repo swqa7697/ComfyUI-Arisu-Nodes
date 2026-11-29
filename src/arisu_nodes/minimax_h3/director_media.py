@@ -169,14 +169,14 @@ def validate_draft_media(document: Dict[str, Any], result: Dict[str, Any], task:
         prompt_tags(segment["prompt"], segment["id"], active, mode)
 
 
-def render_outputs(text: str, roots: Mapping[str, str]) -> Tuple[str, VideoSettings, ResourceBundle]:
+def render_outputs(text: str, roots: Mapping[str, str]) -> Tuple[str, VideoSettings, ResourceBundle, bool]:
     """Emit a consistent snapshot, taking soundtrack ordinals from real source streams."""
     document = parse_document(text)
     segment, settings, bundle = segment_snapshot(document)
     active = _resolve(bundle, roots, settings.aspect_ratio, f"Segment {segment['id']}")
     # Capture associations before probing: a disappeared or silent soundtrack cannot silently retarget another Audio tag.
     prompt = prompt_tags(segment["prompt"], segment["id"], active, document["film"]["frame_picture_tags"])
-    return prompt, settings, active
+    return prompt, settings, active, document["film"]["geiru_drop"]
 
 
 def render_fingerprint(text: str, roots: Mapping[str, str]) -> str:

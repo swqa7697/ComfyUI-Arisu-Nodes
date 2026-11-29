@@ -355,13 +355,27 @@ def test_studio_bundles_originals_and_rejects_invalid_or_conflicting_resources(t
     }
     film.update(segments=[segment, second], selected="arrival")
     director = h3.ArisuMiniMaxH3DirectorWorkbench
-    prompt, settings, resources = director.execute(json.dumps(film))
+    # Saved films from before Motion Context 0.8 deliver the full tail.
+    film["film"].pop("geiru_drop", None)
+    prompt, settings, resources, drop = director.execute(json.dumps(film))
     assert prompt == "<Picture 1> by the door" and settings.length == 362
+    assert drop is False
     assert [r.id for r in resources.sources()] == ["first"] and resources.first is None
     film.update(selected="inside", assets=list(reversed(film["assets"])))
-    prompt, settings, resources = director.execute(json.dumps(film))
+    film["film"]["geiru_drop"] = True
+    prompt, settings, resources, drop = director.execute(json.dumps(film))
     assert prompt == "<Picture 1> follows <Picture 2>" and resources.first.crop == (1, 2, 10, 9)
+    assert drop is True
     assert [r.id for r in resources.images] == ["ref"]
+    # A legacy film can request short generations. The visible predecessor must
+    # still supply the overlap, and the next segment must retain a new frame.
+    short = {**film, "film": {**film["film"], "min_seconds": 0.2}}
+    short["segments"] = [{**segment, "seconds": 0.5}, second]
+    assert "predecessor has too few frames" in director.validate_inputs(json.dumps(short))
+    short["segments"] = [segment, {**second, "seconds": 1.0}]
+    assert "shorter supported" in director.validate_inputs(json.dumps(short))
+    short.update(selected="arrival", segments=[{**segment, "seconds": 0.2}, second])
+    assert "entire segment" in director.validate_inputs(json.dumps(short))
     # Unpack emits the selected continuation's full generation length, before its 22-frame trim.
     assert tuple(h3.ArisuMiniMaxH3UnpackVideoSettings.execute(settings)) == (
         settings.width,

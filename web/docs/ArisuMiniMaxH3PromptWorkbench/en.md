@@ -50,8 +50,10 @@ video cache entries. Memory pressure, model offloading, and changes to the video
 can still cause reloads or recomputation.
 
 - Load index **0** returns no previous context: the first clip needs no VAE decode.
-- The agent sees the previous clip’s final frame and one still every half second going
-  back through its last five seconds. Workbench sends the stills from earliest to latest,
+- The agent sees the previous clip’s last delivered frame and one still every half second going
+  back through its last five seconds. Connect the same Boolean to `geiru_drop` here and on Motion Context
+  to move the join 17 frames earlier and budget that tail in every prompt, including the first clip.
+  Workbench sends the stills from earliest to latest,
   up to ten in total. Shorter clips supply fewer stills.
 - **Video Frames** sets the H3 overlap to **5, 22, 39, or 56** frames at 24 fps.
   Prompt timestamps include that overlap regardless of how many stills the agent sees.

@@ -48,6 +48,8 @@ Duration typically 5–15 s. If MCP duration/aspect are null, use 6 seconds and 
 
 Read `references/motion-context.md` only when `motion.present` is true.
 
+On every clip, finish dialogue and required action before the sample end minus `motion.tail_trim_frames / 24`. Continue the shot's movement through the trimmed tail.
+
 - **Off (default).** Follow the rest of this skill unchanged. Keep first-frame / last-frame lock language on Hybrid jobs. Do not insert an airlock.
 - **On.** Apply `motion-context.md`. Prefix `summary` with a task type that includes `video continuation`. Do not add a standalone subject for the pinned head. The pinned head owns 0.00 — treat `keyframes.first` as absent. `keyframes.last` may stay.
 
@@ -93,7 +95,7 @@ List every reference the local model will receive, including pure video and audi
 ## Workflow
 
 1. **Parse assets and roles**
-   - Call `get_context`. Apply the Motion Context gate. If Off, ignore those fields. If On, `keyframes.first` is absent — do not inspect that image.
+   - Call `get_context`. Apply the Motion Context gate. If Off, ignore continuation stills and notes. If On, treat `keyframes.first` as absent.
    - Route Ref2VA vs Hybrid from remaining keyframes.
    - Inspect attached keyframe images that are still in use, reference images, and video stills using their asset IDs and matching notes.
    - Map remaining Hybrid first/last as true keyframes (outside the reference list).

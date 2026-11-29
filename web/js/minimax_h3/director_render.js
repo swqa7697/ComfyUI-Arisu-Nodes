@@ -54,9 +54,19 @@ function revision(doc, segment) {
     const { id, kind, root, path, revision, muted, crop, crop_basis_ratio, clip, include_audio } = { ...source, ...binding };
     return [binding.role, id, kind, root, path, revision, muted, crop, crop_basis_ratio, clip, include_audio];
   });
-  return JSON.stringify(
-    canonical([segment.prompt, frames, segment.transition, segment.overlap_frames, bindings, aspect_ratio, megapixels, frame_picture_tags]),
-  );
+  const fields = [
+    segment.prompt,
+    frames,
+    segment.transition,
+    segment.overlap_frames,
+    bindings,
+    aspect_ratio,
+    megapixels,
+    frame_picture_tags,
+  ];
+  // With no tail cut the footage and its saved revision are the same as in an older film.
+  if (doc.film.geiru_drop) fields.push(17);
+  return JSON.stringify(canonical(fields));
 }
 
 function currentTake(node, doc, index) {
@@ -201,7 +211,11 @@ export async function revisionFootage(node, doc, index) {
   }
 }
 
-function chain(graph, director, node) {
+function linked(input, source, slot) {
+  return Array.isArray(input) && String(input[0]) === source && input[1] === slot;
+}
+
+function chain(graph, director, node, film) {
   const unique = (type) => {
     const matches = Object.entries(graph).filter(([, item]) => item.class_type === type);
     if (matches.length !== 1) throw new Error(`Use the Director workflow with one ${type}.`);
@@ -213,8 +227,7 @@ function chain(graph, director, node) {
   const saveLatent = unique('MiniMaxH3MotionContextSaveLatent');
   const trim = unique('MiniMaxH3MotionContextTrim');
   function wire(target, input, source, slot) {
-    const link = graph[target]?.inputs?.[input];
-    if (!Array.isArray(link) || String(link[0]) !== source || link[1] !== slot)
+    if (!linked(graph[target]?.inputs?.[input], source, slot))
       throw new Error(`Restore the Director workflow connection to ${graph[target]?.class_type}.${input}.`);
   }
   for (const [slot, name] of ['prompt', 'video_settings', 'resources'].entries()) wire(hybrid, name, director, slot);
@@ -222,6 +235,12 @@ function chain(graph, director, node) {
   wire(motion, 'conditioning', hybrid, 0);
   wire(motion, 'latent', hybrid, 1);
   wire(trim, 'trim_frames', motion, 1);
+  const drop = graph[motion].inputs.geiru_drop ?? false;
+  const control = Array.isArray(drop) && drop[1] === 0 ? graph[drop[0]] : null;
+  const dropValue = control?.class_type === 'PrimitiveBoolean' ? control.inputs.value : drop;
+  if (!linked(drop, director, 3) && dropValue !== (film.geiru_drop ?? false))
+    throw new Error('Connect Director’s geiru_drop output to Motion Context so Film Setup and the rendered tail agree.');
+  if ((graph[trim].inputs.geiru_drop ?? 0) !== (film.geiru_drop ? 17 : 0)) wire(trim, 'geiru_drop', motion, 3);
   const video = unique('CreateVideo');
   const savers = Object.keys(graph).filter((id) => {
     const link = graph[id].inputs?.video;
@@ -244,19 +263,27 @@ function chain(graph, director, node) {
     wire(trim, name, decode, 0);
     wire(decode, 'samples', String(samples[0]), samples[1]);
   }
+  function checkSampler(id, { class_type: type, inputs }) {
+    if (!('latent_image' in inputs)) throw new Error(`Cannot trace the Director render latent through ${type} (#${id}).`);
+    const source = 'guider' in inputs && Array.isArray(inputs.guider) ? String(inputs.guider[0]) : id;
+    const conditioning = graph[source]?.inputs ?? {};
+    if (!('conditioning' in conditioning || 'positive' in conditioning))
+      throw new Error(`Connect Motion Context conditioning to the Director sampler or its guider (#${source}).`);
+    wire(source, 'conditioning' in conditioning ? 'conditioning' : 'positive', motion, 0);
+    if (!linked(inputs.latent_image, motion, 2)) {
+      // Older pinned workflows receive their entire overlap through conditioning.
+      wire(id, 'latent_image', hybrid, 1);
+      if ((graph[motion].inputs.hold ?? 'pinned') !== 'pinned')
+        throw new Error('Connect Motion Context’s latent output to the sampler to carry its held picture and sound.');
+    }
+  }
   const checked = new Map();
   function checkSamplePath(link) {
     const id = Array.isArray(link) ? String(link[0]) : '';
     const item = graph[id];
     if (!item) throw new Error('Connect the sampled latent through every selected Director render branch.');
     const { class_type: type, inputs } = item;
-    if (type !== 'ComfySwitchNode' && type !== 'MiniMaxH3JoinMatch') {
-      if (type === 'ArisuMiniMaxH3SelfLiftProgressiveSampler') wire(id, 'conditioning', motion, 0);
-      else if ('positive' in inputs || 'latent_image' in inputs) wire(id, 'positive', motion, 0);
-      else throw new Error(`Cannot trace the Director render latent through ${type} (#${id}).`);
-      wire(id, 'latent_image', hybrid, 1);
-      return;
-    }
+    if (type !== 'ComfySwitchNode' && type !== 'MiniMaxH3JoinMatch') return checkSampler(id, item);
     if (link[1] !== 0) throw new Error(`Use the latent output of ${type} (#${id}).`);
     if (checked.get(id) === false) throw new Error('The Director render latent contains a connection cycle.');
     if (checked.has(id)) return;
@@ -302,7 +329,7 @@ export function installDirectorQueue(views) {
       const id = executionTarget(node)?.id;
       const input = prompt.output[id];
       if (input?.class_type !== DIRECTOR) continue;
-      // A Director copied out of the template still works as an ordinary three-output node.
+      // A Director copied out of the template still provides its outputs independently.
       const entries = Object.values(prompt.output);
       if (
         !entries.some((item) => item.class_type === 'MiniMaxH3MotionContext') ||
@@ -312,7 +339,7 @@ export function installDirectorQueue(views) {
       const doc = readDocument(input.inputs.film_json);
       const segment = doc.segments.find((item) => item.id === doc.selected);
       if (!segment) continue;
-      const ids = chain(prompt.output, String(id), node);
+      const ids = chain(prompt.output, String(id), node, doc.film);
       const previous = segment.transition === 'continuation' ? await verifiedPredecessor(node, doc, segment.id) : null;
       configureMotion(prompt.output, ids, segment, previous);
     }
@@ -465,7 +492,7 @@ export async function renderSegments(node, document, remaining, onProgress = () 
     if (graph[director]?.class_type !== DIRECTOR) throw new Error('The selected Director node is absent from this workflow.');
     const directorMetadata = workflowNode(workflow, director);
     const seedHandlers = captureSeedHandlers(prompt);
-    const ids = chain(graph, String(director), node);
+    const ids = chain(graph, String(director), node, doc.film);
     const project = projectOf(graph, ids);
     for (const [index, segment] of doc.segments.entries()) {
       if (index < start || (!remaining && index !== start)) continue;
@@ -491,6 +518,10 @@ export async function renderSegments(node, document, remaining, onProgress = () 
       const combined = ids.saver === ARISU_SAVER;
       if (combined) {
         graph[ids.saveVideo].inputs.director_latent = graph[ids.saveLatent].inputs.latent;
+        for (const name of ['pin_frames', 'prompt', 'geiru_drop']) {
+          const value = graph[ids.saveLatent].inputs[name];
+          if (value != null) graph[ids.saveVideo].inputs[`director_${name}`] = value;
+        }
         graph[ids.saveVideo].inputs.take_context = JSON.stringify({
           take: id,
           segment: segment.id,

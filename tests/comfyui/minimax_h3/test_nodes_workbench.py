@@ -12,6 +12,7 @@ from typing import Any, Dict
 
 import pytest
 import torch
+from comfy.nested_tensor import NestedTensor
 from PIL import Image
 
 from src.arisu_nodes.common.media import revision_for
@@ -76,7 +77,7 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
             identifier,
             "w",
             "workflow",
-            {"context_length": length},
+            workbench_options({"context_length": length}),
             {},
             directory,
             {"w": {"inputs": {"context_latent": ["l", 0], "vae": ["v", 0]}}, "l": {"class_type": "loader", "inputs": {}}},
@@ -85,9 +86,14 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
         return value
 
     first = job("first")
+    first.tail_trim_frames = 17
+    settings = VideoSettings(128, 128, 192, "1:1 (Square)")
     assert node.check_lazy_status(prepare_job="first", context_latent=None) == ["context_latent"]
-    node.execute(**inputs(prepare_job="first", context_latent=None))
+    node.execute(**inputs(prepare_job="first", context_latent=None, video_settings=settings))
     assert first.prepared.is_set() and not first.motion and vae.calls == 0
+    first_clock = job_context(first, [], ResourceBundle())["motion"]
+    assert not first_clock["present"] and first_clock["tail_trim_frames"] == 17
+    assert first_clock["delivered_duration_seconds"] == (192 - 17) / 24
     with pytest.raises(ValueError, match="expired"):
         node.execute(**inputs(prepare_job="first"))
     continued = job("continued")
@@ -102,6 +108,17 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
     fresh_vae = Vae()
     node.execute(**inputs(prepare_job="repeated", context_latent=latent, vae=fresh_vae))
     assert repeated.motion == continued.motion and fresh_vae.calls == 0 and vae.calls == 1
+    # A shared Geiru switch moves the observation and the delivered clock back
+    # by one complete H3 cycle. Stock-format and portable AV files work alike.
+    dropped = job("dropped")
+    dropped.tail_trim_frames = 17
+    stock = {"samples": NestedTensor((latent["samples"][0], torch.zeros(1)))}
+    node.execute(**inputs(prepare_job=dropped.id, context_latent=stock, vae=vae, video_settings=settings))
+    for index, asset in enumerate(dropped.motion):
+        with Image.open(dropped.directory / asset["file"]) as image:
+            assert image.getpixel((0, 0)) == (66 + 12 * index,) * 3
+    clock = job_context(dropped, dropped.motion, ResourceBundle())["motion"]
+    assert clock["delivered_duration_seconds"] == (192 - 22 - 17) / 24 and len(clock["stills"]) == 10
     revised = job("revised-weights")
     revised.vae_revision = "updated-model"
     node.execute(**inputs(prepare_job=revised.id, context_latent=latent, vae=fresh_vae))

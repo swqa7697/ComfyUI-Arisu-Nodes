@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 from .core import (
     ASPECT_RATIO_LABELS,
+    CLIP_FRAME_STEP,
     FRAME_TAG_MODES,
     MIN_CLIP_FRAMES,
     MOTION_WINDOWS,
@@ -39,6 +40,7 @@ FILM_DEFAULTS = {
     "target_runtime": "",
     "writing_skill": "",
     "frame_picture_tags": "after_refs",
+    "geiru_drop": False,
 }
 EMPTY_FILM = json.dumps(
     {"version": 1, "film": FILM_DEFAULTS, "assets": [], "segments": [], "selected": "", "outline": "", "continuity": "", "coverage": {}},
@@ -201,6 +203,8 @@ def parse_document(text: str) -> Dict[str, Any]:
         _text(film[field], field, limit)
     if film["aspect_ratio"] not in ASPECT_RATIO_LABELS or film["frame_picture_tags"] not in FRAME_TAG_MODES:
         raise ValueError("invalid film canvas ratio or keyframe tag setting")
+    if type(film["geiru_drop"]) is not bool:
+        raise ValueError("invalid film Geiru drop setting")
     _number(film["megapixels"], "megapixels", 0.1, 16)
     segment_frames(film["min_seconds"], film["min_seconds"], film["max_seconds"])
     for asset in _index(_list(doc.get("assets"), "assets", 256), "asset").values():
@@ -303,18 +307,21 @@ def segment_snapshot(doc: Dict[str, Any], segment_id: Optional[str] = None) -> T
     seg, film = segments[index], doc["film"]
     try:
         frames = segment_frames(seg.get("seconds"), film["min_seconds"], film["max_seconds"])
+        tail = CLIP_FRAME_STEP if film["geiru_drop"] else 0
         overlap = seg.get("overlap_frames")
         if type(overlap) is not int:
             raise ValueError("invalid overlap frame count")
         if seg.get("transition") == "continuation":
-            if index == 0 or str(overlap) not in MOTION_WINDOWS or overlap >= frames:
+            if index == 0 or str(overlap) not in MOTION_WINDOWS or overlap >= frames - tail:
                 raise ValueError("continuation needs a predecessor and a shorter supported Motion Context window")
             previous_seconds = segments[index - 1].get("seconds")
             previous_frames = segment_frames(previous_seconds, film["min_seconds"], film["max_seconds"])
-            if previous_frames < overlap:
+            if previous_frames - tail < overlap:
                 raise ValueError("predecessor has too few frames for this overlap")
         elif seg.get("transition") != "cut" or overlap:
             raise ValueError("a hard cut requires zero overlap")
+        elif frames <= tail:
+            raise ValueError("Geiru drop would remove the entire segment")
         _text(seg.get("prompt"), "finalized prompt", 65536, True)
         bundle = segment_bindings(doc, seg)
     except (TypeError, ValueError) as error:
@@ -445,7 +452,8 @@ def validate_draft(
         index = next(i for i, item in enumerate(proposed) if item["id"] == doc["selected"])
         if index + 1 < len(proposed) and proposed[index + 1].get("transition") == "continuation":
             following = proposed[index + 1]
-            if following.get("overlap_frames", 0) > settings.length:
+            available = settings.length - (CLIP_FRAME_STEP if doc["film"]["geiru_drop"] else 0)
+            if following.get("overlap_frames", 0) > available:
                 raise ValueError(f"Segment {following['id']}: replacement predecessor is too short")
     if plan:
         candidate.update({key: result[key] for key in ("outline", "continuity", "coverage")})

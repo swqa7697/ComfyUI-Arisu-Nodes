@@ -479,12 +479,14 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             finally:
                 owner.agents.guard.release()
             # Disabled motion ignores even unsupported wired producers and never enters the queue.
-            graph["w"]["inputs"].update(context_latent=["s", 0], vae=["s", 0])
+            graph["w"]["inputs"].update(context_latent=["s", 0], vae=["s", 0], geiru_drop=["b", 0])
+            graph["b"] = {"class_type": "PrimitiveBoolean", "inputs": {"value": True}}
             response = await client.post(
                 "/arisu/workbench/generate",
                 json={"node_id": "w", "workflow": "disabled", "prompt": graph, "options": {"motion_enabled": False}},
             )
             assert response.status == 202 and (await response.json())["prompt_id"] is None and not queued
+            assert owner.get((await response.json())["id"]).tail_trim_frames == 17
             await asyncio.sleep(0.01)
             # Enabled motion submits only the allowlisted motion dependencies.
             graph["w"]["inputs"].update(context_latent=["l", 0], vae=["v", 0])
@@ -499,6 +501,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             assert response.status == 202 and (await response.json())["prompt_id"]
             assert len(queued) == 1 and set(queued[0][2]) == {"w", "l", "v"}
             assert registered[0][2] is queued[0][2]
+            assert registered[0][1].tail_trim_frames == 17 and "geiru_drop" not in queued[0][2]["w"]["inputs"]
             await asyncio.sleep(0.01)
             # Queue tracking cannot mistake a running video for completion of this job.
             server.prompt_queue.get_current_queue = lambda: ([queued[0]], [])

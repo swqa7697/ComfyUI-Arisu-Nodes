@@ -109,12 +109,13 @@ def test_save_video_segment_publishes_measured_takes_and_leaves_nothing_on_failu
     current = json.dumps({**json.loads(context), "identity": identity})
     streams = [torch.zeros(1, 4, 2, 2, 2), torch.ones(1, 2, 3)]
     options = {"project_prefix": "film", "take_context": current, "director_latent": {"samples": streams}}
-    result = save(video, **options)
+    result = save(video, **options, director_pin_frames=0, director_prompt="Cross the bridge at dusk.", director_geiru_drop=17)
     modern = record(output, result)
     assert modern["identity"] == identity and modern["video"]["path"] == f"film/director/{TAKE}/clip.mp4"
     latent = result["latents"][0]
-    restored = comfy.utils.load_torch_file(str(output / latent["subfolder"] / latent["filename"]))
+    restored, labels = comfy.utils.load_torch_file(str(output / latent["subfolder"] / latent["filename"]), return_metadata=True)
     assert all(torch.equal(restored[name], tensor) for name, tensor in zip(("video", "audio"), streams))
+    assert labels == {"format": "h3_motion_context_av_v1", "pin_frames": "0", "prompt": "Cross the bridge at dusk.", "geiru_drop": "17"}
     with pytest.raises(FileExistsError):
         save(video, **options)
     assert record(output, result) == modern

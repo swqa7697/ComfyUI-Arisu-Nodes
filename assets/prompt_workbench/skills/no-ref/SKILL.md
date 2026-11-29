@@ -30,6 +30,8 @@ This skill writes T2VA / I2VA / FL2VA / L2VA only. Keep that field order even if
 
 Read `references/motion-context.md` only when `motion.present` is true.
 
+On every clip, finish dialogue and required action before the sample end minus `motion.tail_trim_frames / 24`. Continue the shot's movement through the trimmed tail.
+
 - **Off (default).** Follow the rest of this skill unchanged. Keep I2VA / FL2VA / L2VA alignment lines. Do not insert an airlock.
 - **On.** Apply `motion-context.md` (union rule, airlock, sample-clock timestamps, first frame absent, continue audio). Use the Base section there.
 
@@ -47,7 +49,7 @@ Duration and aspect come from MCP; if null, use 6 seconds and 16:9.
 ## Workflow
 
 1. **Parse mode and constraints**
-   - Call `get_context`. Apply the Motion Context gate. If Off, ignore motion fields. If On, `keyframes.first` is absent — do not inspect that image.
+   - Call `get_context`. Apply the Motion Context gate. If Off, ignore continuation stills and notes. If On, treat `keyframes.first` as absent.
    - Infer mode from remaining keyframes. Read mounted keyframe images that are still in use, then any useful reference images or video stills.
    - On a continuation clip the previous tail is a Shot 1 description aid, not a new first-frame picture.
 

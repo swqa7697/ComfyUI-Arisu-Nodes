@@ -80,6 +80,7 @@ Set **Create Video**'s `codec` to `none` so the frames reach this node unencoded
 - Director Workbench selects the take directory automatically. With a project it saves each take under
   `P/director/<take UUID>/clip.mp4`. Its `clip.arisu/` directory holds `take.json`, `latent.safetensors` for a continuation,
   and `audio.wav` when sound is present. A blank project uses `arisu_director/<take UUID>/`.
+  With the v0.8 Director workflow, the latent header also records the actual overlap, tail trim and resolved prompt.
   In `take.json`, `identity.uid` identifies the segment across renders and reorders. The separate `take` UUID matches
   the directory name for this render. The record also captures the film UUID, segment description and film order at render time.
 - A cancelled or failed save leaves no partial take behind.

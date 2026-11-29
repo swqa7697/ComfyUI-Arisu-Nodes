@@ -2,7 +2,7 @@
 // project read from the prompt before the run, the saver choice, and what a removed latent leaves usable.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readDocument } from '../../../web/js/minimax_h3/director_document.js';
+import { readDocument, timeline } from '../../../web/js/minimax_h3/director_document.js';
 import {
   refreshRenderTakes,
   renderSegments,
@@ -23,7 +23,7 @@ const FILM = readDocument(
   JSON.stringify({
     version: 1,
     segments: [
-      { ...SEGMENT, id: 'a', prompt: 'A', transition: 'cut' },
+      { ...SEGMENT, id: 'a', prompt: 'A', transition: 'cut', overlap_frames: 0 },
       { ...SEGMENT, id: 'b', prompt: 'B', transition: 'continuation' },
     ],
     selected: 'a',
@@ -372,4 +372,52 @@ test('Director renders through either saver into the legacy or project layout an
   await render('a');
   assert.deepEqual(last().prompt[seedId].inputs.seed, ['13', 0], 'a linked seed stays under workflow control');
   assert.equal(seedCalls.length, 2);
+
+  // The same 0.8 graph can carry masked audio and video through SelfLift or the native sampler.
+  // The film switch changes the delivered length of every segment, including the first and hard cuts.
+  const dropping = { ...FILM, film: { ...FILM.film, geiru_drop: true } };
+  assert.deepEqual(
+    timeline(dropping).map(({ frames, start, end }) => [frames, start, end]),
+    [
+      [124, 0, 107],
+      [124, 107, 192],
+    ],
+  );
+  assert.equal(renderStatus(director, 'a', dropping), 'Needs rerender');
+  output = chain(arisuSaver('film'));
+  Object.assign(output[4].inputs, { hold: 'masked', geiru_drop: ['1', 3] });
+  output[9].inputs.geiru_drop = ['4', 3];
+  Object.assign(output[6].inputs, { pin_frames: ['4', 1], geiru_drop: ['4', 3], prompt: ['1', 0] });
+  await assert.rejects(renderSegments(director, dropping, true), /held picture and sound/);
+  Object.assign(output[5], {
+    class_type: 'ArisuMiniMaxH3SelfLiftProgressiveSampler',
+    inputs: { conditioning: ['4', 0], latent_image: ['4', 2] },
+  });
+  await renderSegments(director, dropping, true);
+  const take = renderTake(director, 'a');
+  assert.equal(renderTake(director, 'b').predecessor, take.id);
+  assert.equal(last().prompt[3].inputs.latent_path, take.latent.subfolder + '/' + take.latent.filename);
+  assert.deepEqual(
+    [last().prompt[11].inputs.director_prompt, last().prompt[11].inputs.director_pin_frames, last().prompt[11].inputs.director_geiru_drop],
+    [
+      ['1', 0],
+      ['4', 1],
+      ['4', 3],
+    ],
+  );
+  assert.equal(renderStatus(director, 'a', FILM), 'Needs rerender');
+  output[5] = { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['14', 0], latent_image: ['4', 2] } };
+  output[14] = { class_type: 'BasicGuider', inputs: { conditioning: ['4', 0] } };
+  await renderSegments(director, dropping, false);
+  assert.deepEqual(last().prompt[5], output[5]);
+  output[14].inputs.conditioning = ['2', 0];
+  await assert.rejects(renderSegments(director, dropping, false), /BasicGuider.conditioning/);
+  output[14] = { class_type: 'CFGGuider', inputs: { positive: ['4', 0], negative: ['2', 0], cfg: 1 } };
+  await renderSegments(director, dropping, false);
+  assert.deepEqual(last().prompt[14], output[14]);
+  output[9].inputs.geiru_drop = ['4', 1];
+  await assert.rejects(renderSegments(director, dropping, false), /Trim.geiru_drop/);
+  output[9].inputs.geiru_drop = ['4', 3];
+  delete output[4].inputs.geiru_drop;
+  await assert.rejects(renderSegments(director, dropping, false), /Film Setup/);
 });

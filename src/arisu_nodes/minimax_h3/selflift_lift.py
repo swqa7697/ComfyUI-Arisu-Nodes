@@ -124,10 +124,11 @@ def artifact_aware_consistency_lift(
     """
     if rho <= 0.0 or w_max <= 0.0:
         return z_lat
-    if mask is None and rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0:
+    if rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0:
         return z_pix
     delta = z_pix - z_lat
     if mask is not None:
+        mask = mask.to(device=delta.device)
         s = delta.abs().mean(dim=1) * mask.squeeze(1)  # per-location inconsistency, [B, (T,) H, W]
         region = (mask.squeeze(1) > 0).expand_as(s)
         view = (-1,) + (1,) * (s.ndim - 1)

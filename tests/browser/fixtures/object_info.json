@@ -248,6 +248,14 @@
             "socketless": true,
             "multiline": true
           }
+        ],
+        "geiru_drop": [
+          "BOOLEAN",
+          {
+            "tooltip": "Connect the Boolean primitive that sets Motion Context's Geiru drop. This moves the observed join and the prompt's end deadline 17 frames earlier.",
+            "lazy": true,
+            "forceInput": true
+          }
         ]
       },
       "hidden": {
@@ -281,7 +289,8 @@
         "vae",
         "prepare_job",
         "motion_enabled",
-        "motion_audio_notes"
+        "motion_audio_notes",
+        "geiru_drop"
       ],
       "hidden": [
         "unique_id",
@@ -2077,7 +2086,7 @@
         "latent_image": [
           "LATENT",
           {
-            "tooltip": "Target-resolution H3 latent. Its video stream sets the canvas and duration.",
+            "tooltip": "Target-resolution H3 latent, including any video and audio masks. For masked hold, use Motion Context's latent output.",
             "display_name": "latent"
           }
         ],
@@ -2171,14 +2180,14 @@
         "context_latent": [
           "LATENT",
           {
-            "tooltip": "Previous clip used by Motion Context. Connect its trim_frames output too.",
+            "tooltip": "Optional previous video for decoding a pinned keyframe run with the preceding frames. Masked holds use the main latent.",
             "lazy": true
           }
         ],
         "trim_frames": [
           "INT",
           {
-            "tooltip": "Connect Motion Context's trim_frames output to encode the pinned run together at the low resolution.",
+            "tooltip": "Optional overlap length for preparing pinned keyframes at low resolution. Connect trim_frames to Trim for the delivered clip.",
             "default": 0,
             "forceInput": true,
             "min": 0
@@ -2259,7 +2268,7 @@
         "film_json": [
           "STRING",
           {
-            "default": "{\"version\":1,\"film\":{\"brief\":\"\",\"aspect_ratio\":\"16:9 (Widescreen)\",\"megapixels\":1.0,\"min_seconds\":5.0,\"max_seconds\":15.0,\"target_runtime\":\"\",\"writing_skill\":\"\",\"frame_picture_tags\":\"after_refs\"},\"assets\":[],\"segments\":[],\"selected\":\"\",\"outline\":\"\",\"continuity\":\"\",\"coverage\":{}}",
+            "default": "{\"version\":1,\"film\":{\"brief\":\"\",\"aspect_ratio\":\"16:9 (Widescreen)\",\"megapixels\":1.0,\"min_seconds\":5.0,\"max_seconds\":15.0,\"target_runtime\":\"\",\"writing_skill\":\"\",\"frame_picture_tags\":\"after_refs\",\"geiru_drop\":false},\"assets\":[],\"segments\":[],\"selected\":\"\",\"outline\":\"\",\"continuity\":\"\",\"coverage\":{}}",
             "socketless": true,
             "multiline": false
           }
@@ -2275,9 +2284,11 @@
     "output": [
       "STRING",
       "ARISU_MINIMAX_H3_VIDEO_SETTINGS",
-      "ARISU_MINIMAX_H3_RESOURCES"
+      "ARISU_MINIMAX_H3_RESOURCES",
+      "BOOLEAN"
     ],
     "output_is_list": [
+      false,
       false,
       false,
       false
@@ -2285,12 +2296,14 @@
     "output_name": [
       "prompt",
       "video_settings",
-      "resources"
+      "resources",
+      "geiru_drop"
     ],
     "output_tooltips": [
       null,
       "Every other output in one bundle, for the hybrid nodes' video_settings input.",
-      null
+      null,
+      "Connect to Motion Context's geiru_drop to use the tail setting in Film Setup."
     ],
     "output_matchtypes": null,
     "name": "ArisuMiniMaxH3DirectorWorkbench",
@@ -2379,6 +2392,30 @@
           {
             "advanced": true
           }
+        ],
+        "director_pin_frames": [
+          "INT",
+          {
+            "advanced": true,
+            "forceInput": true,
+            "min": 0
+          }
+        ],
+        "director_prompt": [
+          "STRING",
+          {
+            "advanced": true,
+            "forceInput": true,
+            "multiline": false
+          }
+        ],
+        "director_geiru_drop": [
+          "INT",
+          {
+            "advanced": true,
+            "forceInput": true,
+            "min": 0
+          }
         ]
       }
     },
@@ -2396,7 +2433,10 @@
         "extra_pnginfo"
       ],
       "optional": [
-        "director_latent"
+        "director_latent",
+        "director_pin_frames",
+        "director_prompt",
+        "director_geiru_drop"
       ]
     },
     "is_input_list": false,

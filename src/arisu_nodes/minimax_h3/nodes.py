@@ -80,10 +80,12 @@ from .core import (
     temporal_shape,
     unpack_video_settings,
     validate_bundle,
+    video_latent_t,
 )
 from .director import EMPTY_FILM, parse_document, segment_snapshot
 from .director_media import render_fingerprint, render_outputs
 from .media import build_bundle, read_audio, read_image, read_video, source_fingerprint, validate_source
+from .selflift_guides import has_pinned_head
 from .selflift_sampling import progressive_sample
 from .selflift_upscaler import learned_latent_lift, list_upscaler_models
 from .workbench import Generation, Workbench, motion_key
@@ -1397,13 +1399,18 @@ class ArisuMiniMaxH3DirectorWorkbench(io.ComfyNode):
 
     @classmethod
     def define_schema(cls) -> io.Schema:
-        """Declare a persisted film document and three explicit Hybrid outputs."""
+        """Declare the film document and its Hybrid and Motion Context outputs."""
         return io.Schema(
             node_id="ArisuMiniMaxH3DirectorWorkbench",
             display_name="MiniMax H3 Director Workbench",
             category="Arisu Nodes/MiniMax H3",
             inputs=[io.String.Input("film_json", default=EMPTY_FILM, socketless=True)],
-            outputs=[io.String.Output("prompt"), _settings_bundle_output(), io.Custom("ARISU_MINIMAX_H3_RESOURCES").Output("resources")],
+            outputs=[
+                io.String.Output("prompt"),
+                _settings_bundle_output(),
+                io.Custom("ARISU_MINIMAX_H3_RESOURCES").Output("resources"),
+                io.Boolean.Output("geiru_drop", tooltip="Connect to Motion Context's geiru_drop to use the tail setting in Film Setup."),
+            ],
         )
 
     @classmethod
@@ -1432,6 +1439,8 @@ def _prepare_workbench_motion(owner: Workbench, job: Generation, context_latent:
     if vae is None:
         raise MotionFootageError("connect a video VAE for motion context")
     samples = context_latent.get("samples") if isinstance(context_latent, dict) else None
+    if isinstance(samples, comfy.nested_tensor.NestedTensor):
+        samples = samples.unbind()
     if not isinstance(samples, (list, tuple)) or not samples:
         raise MotionFootageError("expected H3 Motion Context Load Latent output")
     video = samples[0]
@@ -1441,8 +1450,8 @@ def _prepare_workbench_motion(owner: Workbench, job: Generation, context_latent:
         video = video.unsqueeze(0)
     if video.shape[0] != 1:
         raise MotionFootageError("motion context requires one video")
-    start, frame_count = motion_tail(video.shape[2])
-    tail = video[:, :, start:].detach().cpu().contiguous()
+    start, frame_count = motion_tail(video.shape[2], job.tail_trim_frames)
+    tail = video[:, :, start : start + video_latent_t(frame_count)].detach().cpu().contiguous()
     if not all(tail.shape) or not torch.isfinite(tail).all():
         raise MotionFootageError("motion context contains empty dimensions or non-finite values")
     digest = hashlib.sha256(tail.detach().float().cpu().contiguous().numpy().tobytes()).hexdigest()
@@ -1508,6 +1517,13 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
                 io.String.Input("prepare_job", default="", optional=True, socketless=True),
                 io.Boolean.Input("motion_enabled", default=True, optional=True, socketless=True),
                 io.String.Input("motion_audio_notes", default="", optional=True, multiline=True, socketless=True),
+                io.Boolean.Input(
+                    "geiru_drop",
+                    optional=True,
+                    lazy=True,
+                    force_input=True,
+                    tooltip="Connect the Boolean primitive that sets Motion Context's Geiru drop. This moves the observed join and the prompt's end deadline 17 frames earlier.",
+                ),
             ],
             outputs=[io.String.Output("prompt")],
         )
@@ -1543,6 +1559,7 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
         prepare_job: str = "",
         motion_enabled: bool = True,
         motion_audio_notes: str = "",
+        geiru_drop: bool = False,
     ) -> io.NodeOutput:
         """Return finalized text; an authorized queue request may prepare context only."""
         if not prepare_job:
@@ -1592,13 +1609,13 @@ class ArisuMiniMaxH3SelfLiftProgressiveSampler(io.ComfyNode):
                 io.Latent.Input(
                     "latent_image",
                     display_name="latent",
-                    tooltip="Target-resolution H3 latent. Its video stream sets the canvas and duration.",
+                    tooltip="Target-resolution H3 latent, including any video and audio masks. For masked hold, use Motion Context's latent output.",
                 ),
                 io.Latent.Input(
                     "context_latent",
                     optional=True,
                     lazy=True,
-                    tooltip="Previous clip used by Motion Context. Connect its trim_frames output too.",
+                    tooltip="Optional previous video for decoding a pinned keyframe run with the preceding frames. Masked holds use the main latent.",
                 ),
                 io.Int.Input(
                     "trim_frames",
@@ -1606,7 +1623,7 @@ class ArisuMiniMaxH3SelfLiftProgressiveSampler(io.ComfyNode):
                     min=0,
                     optional=True,
                     force_input=True,
-                    tooltip="Connect Motion Context's trim_frames output to encode the pinned run together at the low resolution.",
+                    tooltip="Optional overlap length for preparing pinned keyframes at low resolution. Connect trim_frames to Trim for the delivered clip.",
                 ),
                 io.Sampler.Input("sampler", tooltip="Use the standard Euler sampler with s_churn=0."),
                 io.Sigmas.Input("sigmas"),
@@ -1661,7 +1678,14 @@ class ArisuMiniMaxH3SelfLiftProgressiveSampler(io.ComfyNode):
     @classmethod
     def check_lazy_status(cls, trim_frames: int = 0, **inputs: Any) -> List[str]:
         """Only request the previous clip when Motion Context supplies a pinned run."""
-        return ["context_latent"] if trim_frames > 0 and "context_latent" in inputs and inputs["context_latent"] is None else []
+        if (
+            trim_frames
+            and "context_latent" in inputs
+            and inputs["context_latent"] is None
+            and has_pinned_head(inputs["conditioning"], trim_frames)
+        ):
+            return ["context_latent"]
+        return []
 
     @classmethod
     def execute(

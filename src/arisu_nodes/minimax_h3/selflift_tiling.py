@@ -125,8 +125,12 @@ def _tiled_forward(
     for (start, end), window in zip(regions, _tile_windows(regions, length)):
         tile = video.narrow(axis, start, end - start).contiguous()
         payload = _tile_payload(minimax_payload or {}, context, video, audio, axis, start, end)
+        tile_args = kwargs
+        video_mask = kwargs.get("denoise_mask")
+        if video_mask is not None and video_mask.shape[axis] != 1:
+            tile_args = {**kwargs, "denoise_mask": video_mask.narrow(axis, start, end - start)}
         predicted_video, predicted_audio = executor(
-            [tile, audio], timestep, context, transformer_options.copy(), minimax_payload=payload, **kwargs
+            [tile, audio], timestep, context, transformer_options.copy(), minimax_payload=payload, **tile_args
         )
         window_shape = [1] * video.ndim
         window_shape[axis] = end - start

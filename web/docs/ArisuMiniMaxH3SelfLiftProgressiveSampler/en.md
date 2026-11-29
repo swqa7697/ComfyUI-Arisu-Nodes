@@ -5,8 +5,8 @@ Run the first Euler steps on a smaller video latent, then finish at the target r
 ## Wiring
 
 1. Connect your H3 model to `model`. To use a different model for the full-resolution stage, connect it to `model_hires`. Both models must use the same architecture and latent format.
-2. Set **MiniMax H3 Hybrid to Video** to the final canvas size. Connect its `positive` output to `conditioning` and the H3 video VAE to `vae`. Both sampling stages use this single conditioning input at CFG 1.0.
-3. Connect the Hybrid node's `latent` output to the sampler's `latent` input. For a continuation clip, connect `context_latent` and `trim_frames` as described below.
+2. Set **MiniMax H3 Hybrid to Video** to the final canvas size. Use the conditioning that would feed a **Basic Guider** as SelfLift's `conditioning` input, and connect the H3 video VAE to `vae`. Both stages use this conditioning at CFG 1.0. When using Motion Context, its output supplies this conditioning.
+3. Connect the prepared target latent to the sampler's `latent` input. Use Hybrid's output for standalone generation or Motion Context's `latent` output when using its hold settings.
 4. Connect the standard `euler` sampler from **KSamplerSelect** to `sampler` and the model's sigma schedule to `sigmas`. Euler must have `s_churn=0`. Choose a lift mode below and send the output `latent` to the usual H3 video and audio decode path.
 
 ## Lift modes
@@ -33,15 +33,15 @@ Place optional H3 upscaler weights under `models/latent_upscale_models/`. Learne
 | `upscaler_unload` | On | Releases the learned upscaler from VRAM after the lift, before the full-resolution stage. |
 | `highres_tiling` | Off | **Experimental.** Selects 1–8 spatial tiles according to available memory. One tile uses the full frame. With multiple tiles, the final picture and sound can change even with the same seed. Each tile sees the full audio timeline and all references, but only part of the picture. The sampler blends video overlaps and weights each tile's audio prediction by its share of the picture. With Motion Context, this can affect the soundtrack you keep after trimming the pinned frames. Multi-tile sampling does not support ControlNet. |
 
-An initialized latent can carry a noise mask. A value of 1 generates content and 0 preserves the input. The sampler resizes the mask to the latent grid and accepts one mask shared across frames. Disable tiling for masked sampling. For masked VAE correction, keep `rho` or `w_min` below 1. The upstream pure-anchor shortcut requires an unmasked latent.
+An initialized latent can carry one spatial mask or separate video and audio masks. A value of 1 generates content, 0 preserves the input, and intermediate values allow a gradual handover. Both sampling stages use ComfyUI's denoise masks. The low-resolution stage scales the video mask to its spatial grid. The audio mask stays on the original audio timeline through the lift.
 
 ### Continuing a clip with H3 Motion Context
 
-1. Feed the **current** target latent to Motion Context and to SelfLift's `latent` input. Send Motion Context's conditioning output to SelfLift's `conditioning` input.
-2. Feed the **previous** clip's Load Latent output to `context_latent` on **both** nodes. Connect Motion Context's `trim_frames` output to **both** SelfLift and Motion Context Trim. For the first clip, a trim count of zero skips motion-guide preparation.
-3. Decode and trim the sampler output as usual. SelfLift uses the trim count to prepare the guide. Motion Context Trim removes the pinned frames once.
+1. Feed Hybrid's conditioning and target latent to **Motion Context**. Connect **Load Latent** to its `context_latent`. In v0.8, wire Motion Context's `conditioning` and `latent` outputs directly to SelfLift. This works for both `masked` and `pinned`.
+2. Decode the same final latent that you save for the next clip. Connect Motion Context's `trim_frames` and `geiru_drop` outputs to **Motion Context Trim** so picture and sound share the same cut. Geiru drop removes the last 17 frames of every sampled clip. Allow for this tail when timing dialogue or an ending action.
+3. For a **pinned** hold, SelfLift can also use `trim_frames` and the previous `context_latent` to prepare keyframes at low resolution. These inputs are optional. Older pinned workflows that connect Hybrid's latent directly to SelfLift still work. Use Join Match with the pinned, untrimmed tail it was designed to compare. The v0.8 examples bypass Join Match for masked hold.
 
-At the low resolution, SelfLift resizes Arisu Hybrid's fitted first/last images before VAE encoding. For a continuation it resizes the previous clip's decoded tail and encodes the pinned frames together as one video, then places each token at its original frame index. With only `trim_frames` connected, it decodes the pinned guide tokens together to obtain the pixels. Third-party keyframes without source pixels or a declared motion window keep the latent resize. The high-resolution steps use the incoming full-resolution conditioning. Audio timing and guides are preserved throughout.
+At low resolution, SelfLift resizes Arisu Hybrid's fitted first/last images before VAE encoding. When the conditioning contains a recognizable sequence of pinned frames, SelfLift encodes those frames together. If the supplied history contains that sequence, preceding frames warm up the decoder. Otherwise the guide tokens themselves supply the pixels. Other keyframes keep their usual spatial resize. High-resolution steps use the original conditioning.
 
 After a spatial lift, SelfLift uses the known Motion Context overlap to calibrate the lifted video's latent channels before adding noise for the high-resolution steps. This reduces continuation color and contrast changes from low-resolution prediction and upscaling. It adds no VAE encode/decode pass or denoiser evaluation. Calibration is skipped at `lowres_scale=1`, without a motion window, with a noise mask, or when the conditioning does not provide one consistent, varying reference. It changes the video prediction only; subsequent joint sampling can still affect both picture and sound.
 

@@ -73,7 +73,7 @@ JSONC supports comments; omit trailing commas.
   Provide a short `purpose`, a description of its writing `characteristics`, and an `inputs` array listing supported roles from `first`, `last`, `image`, `video`, and `audio`. Use an empty array for text-only writing.
 
 In Prompt Workbench, choose a skill, connect your contexts, and click **Generate prompt**.
-For a first clip, turn off **Motion Context → Enable motion context** to keep the wires
+For a first clip, turn off **Enable motion context** to keep the wires
 connected and generate without waiting for the video queue. Settings and references use
 CPU; enabled motion decoding uses the queued GPU with a separate preparation cache.
 **Agent time** shows elapsed generation time in the node and Generation results, excluding queueing
@@ -84,9 +84,8 @@ Open **Generation results**, review the **Output Prompt** tab, and click **Apply
 to replace the finalized prompt. Use Undo to restore the previous text. Workflow edits and
 switching between open tabs preserve the running job and its result.
 
-Reference videos contribute up to eight stills from the selected clip. With **Motion Context**
-enabled, the agent also sees up to ten stills from the previous clip’s final five seconds,
-in chronological order. The selected context length sets the H3 prompt timing. Use
+Reference videos contribute up to eight stills from the selected clip. For a continuation,
+Prompt Workbench can also provide up to ten stills leading up to the join, in chronological order. Use
 **Visual Notes** for details such as camera movement and **Audio Notes** for sounds to carry
 forward, including background music. To change those sounds, say so in **Requirements**.
 Agents receive audio descriptions as text and are restricted to prompt generation, with
@@ -94,7 +93,7 @@ web search, commands, and file editing disabled.
 
 ### Direct a multi-segment film
 
-Add **MiniMax H3 Director Workbench** to your graph. Connect its `prompt`, `video_settings`, and `resources` outputs to the matching inputs on **MiniMax H3 Hybrid to Video**. The Director render controls also require the **comfyui-h3-motion-context** pack. See the [Director node guide](web/docs/ArisuMiniMaxH3DirectorWorkbench/en.md) for the render chain.
+Add **MiniMax H3 Director Workbench** to your graph. Connect its `prompt`, `video_settings`, and `resources` outputs to the matching inputs on **MiniMax H3 Hybrid to Video**. For render setup, see the [Director node guide](web/docs/ArisuMiniMaxH3DirectorWorkbench/en.md).
 
 Open **Film Setup** to write the **Film Requirements** in plain text or Markdown and set the generation length range. Add reference material to the asset library. Use **Plan the film** to draft the whole sequence in one agent task. Director chooses each segment’s length around the action and the visual details needed in the next segment. The film can run shorter or longer than the optional runtime target.
 
@@ -106,7 +105,7 @@ Render the current segment to inspect its footage, or render the remaining segme
 
 ### Save segments and assemble a film
 
-Replace the final **Save Video** of a graph with **Save Video Segment** and give it a project, typed or linked from **Path Builder**. Each run saves a new take under `<project>/videos/`: a playable MP4 in H.264, H.265 or AV1, a take record, and the sound as float PCM. An earlier take is never replaced, so you can render a segment several times and compare. Use `clip_name` for the file name. Director Workbench renders through Save Video Segment into `<project>/director/<take UUID>/clip.mp4`. Its companion folder holds the continuation latent and the segment identity, position and description.
+Connect the video output of your graph to **Save Video Segment**. Enter a project name or connect **Path Builder**. Each run saves a new take under `<project>/videos/`: a playable MP4 in H.264, H.265 or AV1, a take record, and the sound as float PCM. An earlier take is never replaced, so you can render a segment several times and compare. Use `clip_name` for the file name. Director Workbench renders through Save Video Segment into `<project>/director/<take UUID>/clip.mp4`. Its companion folder holds the continuation latent and the segment identity, position and description.
 
 Add **Assemble Video** to the same workflow or to a workflow of its own. Choose project takes by thumbnail, segment and duration, or browse for an existing video. Click a thumbnail to play the footage in a separate preview dialog. **Import from Director** replaces the entire edit with the selected Director’s current rendered takes in film order. If the edit already contains clips, choose **Replace Edit** to confirm. Import again after a rerender to use the new takes. Replace takes, reorder, exclude, and loop each join with sound. **Check Export** shows the frame count, the duration and what happens to each track before anything is written: compatible video is copied without loss, and sound is rebuilt on one continuous sample timeline and encoded once, so picture and sound stay aligned across every join. **Export** writes a new version under `<project>/exports/` with the film and a record of the sources and decisions that made it. Use **Remove Selected** to keep the files on disk or **Delete Files…** to review and confirm deletion. Deleting a Director take removes its entire UUID folder, including the latent. Deleting an ordinary take removes its video and dedicated `.arisu/` folder. See the [Assemble Video guide](web/docs/ArisuAssembleVideo/en.md).
 
@@ -144,7 +143,7 @@ Click a node name for its full reference, also available through the node's righ
 | [MiniMax H3 Unpack Video Settings](web/docs/ArisuMiniMaxH3UnpackVideoSettings/en.md)       | Extract individual settings, including frame count, from a Director or Video Settings bundle. |
 | [MiniMax H3 SelfLift Progressive Sampler](web/docs/ArisuMiniMaxH3SelfLiftProgressiveSampler/en.md) | Run early Euler steps at low resolution, lift the video, and continue sampling video and audio at the target size. |
 
-The **MiniMax H3 SelfLift Progressive Sampler** uses ComfyUI's native H3 upscaler with your selected checkpoint. Connect the Hybrid or Motion Context conditioning output to `conditioning`. Both stages sample at CFG 1.0. Arisu Hybrid keyframes and Motion Context continuations can use pixel-space guidance during the low-resolution steps. The progressive sampler is adapted from [facok/comfyui-SelfLift](https://github.com/facok/comfyui-SelfLift).
+The **MiniMax H3 SelfLift Progressive Sampler** is a port of the original H3 sampler from [facok/comfyui-SelfLift](https://github.com/facok/comfyui-SelfLift). We thank the upstream contributors for adapting SelfLift to MiniMax H3 audio-video sampling.
 
 See [example workflows](example_workflows) for ready-made graphs and the [changelog](CHANGELOG.md) for release notes.
 

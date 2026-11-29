@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from copy import copy
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import comfy.k_diffusion.sampling
 import comfy.model_management
@@ -72,60 +73,49 @@ def _validate_schedule(sigmas: torch.Tensor, transition_step: int):
         raise ValueError("SelfLift: the high-resolution starting sigma must be less than 1")
 
 
-def _validate_latent_input(latent_image: Dict[str, Any]) -> Optional[torch.Tensor]:
-    """Validate the latent template; returns the normalized noise_mask or None.
-
-    Accepted mask shapes: [B, H, W], [B, 1, H, W], [B, 1, T, H, W] (1 = generate,
-    0 = keep the original content). Spatial dimensions are resized to match the latent. A time
-    length of 1 shares the mask over all frames. Normalized to [B, 1, H, W] for
-    image latents and [B, 1, T|1, H, W] for video latents.
-    """
-    streams, _ = _streams(latent_image["samples"])
+def _noise_masks(mask: Optional[Samples], streams: List[torch.Tensor]) -> Tuple[Optional[Samples], Optional[torch.Tensor]]:
+    """Prepare native denoise masks and the target video mask used by the spatial lift."""
     if not streams or streams[0].ndim not in (4, 5):
         raise ValueError("SelfLift: expected a 4D image or 5D video latent size template")
     for stream in streams:
         if stream.ndim == 0 or any(size == 0 for size in stream.shape) or stream.shape[0] != streams[0].shape[0]:
             raise ValueError("SelfLift: latent streams must be nonempty and have the same batch size")
-    mask = latent_image.get("noise_mask")
     if mask is None:
-        return None
-    video = streams[0].ndim == 5
-    b, H, W = streams[0].shape[0], streams[0].shape[-2], streams[0].shape[-1]
-    if mask.ndim == 3:  # [B, H, W]
-        mask = mask[:, None]
-    if video and mask.ndim == 4:  # [B, 1, H, W] shared over time
-        mask = mask[:, :, None]
-    if mask.ndim != (5 if video else 4) or mask.shape[1] != 1:
-        raise ValueError("SelfLift: noise_mask must have shape [B, H, W], [B, 1, H, W], or [B, 1, T, H, W]")
-    if mask.shape[0] != b:
-        raise ValueError(f"SelfLift: noise_mask batch {mask.shape[0]} does not match the latent batch {b}")
-    if tuple(mask.shape[-2:]) != (H, W):
-        # masks are accepted at any resolution and resized to the latent grid,
-        # matching ComfyUI's Set Latent Noise Mask convention
-        lead = mask.shape[:-2]
-        mask = torch.nn.functional.interpolate(
-            mask.reshape(-1, 1, *mask.shape[-2:]).float(), size=(H, W), mode="bilinear", align_corners=False
-        ).reshape(*lead, H, W)
-    if video and mask.shape[2] not in (1, streams[0].shape[2]):
-        raise ValueError(f"SelfLift: noise_mask time length {mask.shape[2]} does not match the latent frames {streams[0].shape[2]}")
-    if not torch.isfinite(mask).all():
-        raise ValueError("SelfLift: noise_mask must be finite")
-    return mask.float().clamp(0.0, 1.0)
+        return None, None
+    masks, nested = _streams(mask)
+    if not masks or len(masks) > len(streams):
+        raise ValueError("SelfLift: each noise_mask stream must have a corresponding latent stream")
+    for item, stream in zip(masks, streams):
+        if not 2 <= item.ndim <= stream.ndim or not item.numel() or not torch.isfinite(item).all():
+            raise ValueError("SelfLift: noise_mask streams must be nonempty finite spatial or spatiotemporal tensors")
+    masks = [item.float().clamp(0.0, 1.0) for item in masks]
+    video = masks[0]
+    shape = streams[0].shape
+    # The single-mask socket also accepts image masks for a whole batch of videos.
+    # Make its batch axis explicit before ComfyUI scales to each stage's spatial grid.
+    if len(shape) == 5 and video.ndim in (3, 4) and video.shape[0] == shape[0] and (video.ndim == 3 or video.shape[1] == 1):
+        video = video.reshape(shape[0], 1, 1, *video.shape[-2:])
+        masks[0] = video
+    channels = shape[1] if video.ndim == len(shape) and video.shape[1] != 1 else 1
+    full_shape = (shape[0], channels, *shape[2:])
+    full = video if video.shape == full_shape else comfy.utils.reshape_mask(video, full_shape)
+    return _pack(masks, nested), full
 
 
-def _mask_blend_fn(anchor: torch.Tensor, mask: torch.Tensor) -> Callable[[Dict[str, Any]], torch.Tensor]:
-    """post-CFG hook pinning x0 to the clean anchor outside the generate region.
+def _resume_sampler(sampler: comfy.samplers.KSAMPLER, model: comfy.model_patcher.ModelPatcher, state: Samples) -> comfy.samplers.KSAMPLER:
+    """Resume Euler at the lifted state while the native inpaint path receives the original clean latent and noise."""
+    packed = comfy.utils.pack_latents(state.unbind())[0] if state.is_nested else state
 
-    Exact under Euler: with the unmasked x0 pinned to the original latent each
-    step, the unmasked state tracks original + the step's noise exactly.
-    """
+    def resume(denoiser: Any, initial: torch.Tensor, sigmas: torch.Tensor, **options: Any) -> torch.Tensor:
+        # ComfyUI has now selected the high model and its full-resolution latent shapes.
+        # Only the solver's starting point changes. Model conditioning, inpaint injection
+        # and fractional masks retain the same clean anchors across the two stages.
+        initial = model.model.process_latent_in(packed.to(initial))
+        return sampler.sampler_function(denoiser, initial, sigmas, **options)
 
-    def fn(args: Dict[str, Any]) -> torch.Tensor:
-        d = args["denoised"]
-        m = mask.to(device=d.device, dtype=d.dtype)
-        return d * m + anchor.to(device=d.device, dtype=d.dtype) * (1.0 - m)
-
-    return fn
+    resumed = copy(sampler)
+    resumed.sampler_function = resume
+    return resumed
 
 
 def _euler_step(state: torch.Tensor, denoised: torch.Tensor, sigma: torch.Tensor, sigma_next: torch.Tensor) -> torch.Tensor:
@@ -163,9 +153,6 @@ def progressive_sample(
         raise ValueError("SelfLift: rho must be between 0 and 1")
     if not 0.0 <= w_min <= w_max <= 1.0:
         raise ValueError("SelfLift: weights must satisfy 0 <= w_min <= w_max <= 1")
-    noise_mask = _validate_latent_input(latent_image)
-    if highres_tiling and noise_mask is not None:
-        raise ValueError("SelfLift: noise_mask is not compatible with highres_tiling")
 
     model_sampling = model.get_model_object("model_sampling")
     _validate_sampling(model_sampling, sampler)
@@ -178,6 +165,7 @@ def progressive_sample(
             latent_image.get("downscale_ratio_temporal", None),
         )
     )
+    noise_mask, video_mask = _noise_masks(latent_image.get("noise_mask"), streams)
     hires_base = model_hires if model_hires is not None else model
     high_model = selflift_tiling.tiled_model(hires_base, [tuple(stream.shape) for stream in streams]) if highres_tiling else hires_base
     video = streams[0].ndim == 5
@@ -206,34 +194,13 @@ def progressive_sample(
         w_max,
         "skipped" if rho == 1.0 and w_min == 1.0 else "external" if latent_lifter is not None else latent_upsample,
         rho > 0.0 and w_max > 0.0,
-        "none" if noise_mask is None else f"{tuple(noise_mask.shape)}",
+        "none" if video_mask is None else tuple(video_mask.shape),
         "custom" if model_hires is not None else "same",
     )
 
     device = comfy.model_management.intermediate_device()
     source_video = streams[0].to(device)
     audio_streams = [s.to(device) for s in streams[1:]]
-
-    def masked_model(
-        base: comfy.model_patcher.ModelPatcher, video_anchor: torch.Tensor, m: Optional[torch.Tensor]
-    ) -> comfy.model_patcher.ModelPatcher:
-        # pin the unmasked region to the clean anchor via a post-CFG x0 blend;
-        # ComfyUI's denoise_mask path is unusable here: the high-res resume
-        # latent deliberately carries noise, which would contaminate its anchor
-        if m is None:
-            return base
-        patched = base.clone()
-        if nested:
-            flat_mask = m.reshape(b, 1, -1).repeat(1, 1, c).to(video_anchor.device)
-            flat_anchor = video_anchor.reshape(b, 1, -1)
-            for s in audio_streams:
-                flat_mask = torch.cat([flat_mask, torch.ones_like(s.reshape(b, 1, -1))], dim=-1)
-                flat_anchor = torch.cat([flat_anchor, s.reshape(b, 1, -1)], dim=-1)
-            hook = _mask_blend_fn(flat_anchor, flat_mask)
-        else:
-            hook = _mask_blend_fn(video_anchor, m)
-        patched.model_options = comfy.model_patcher.set_model_options_post_cfg_function(patched.model_options, hook)
-        return patched
 
     if video:
         low_video = torch.nn.functional.interpolate(source_video.float(), size=(t, h, w), mode="trilinear", align_corners=False).to(
@@ -243,26 +210,8 @@ def progressive_sample(
         low_video = torch.nn.functional.interpolate(source_video.float(), size=(h, w), mode="bilinear", align_corners=False).to(
             dtype=source_video.dtype
         )
-    m_full = m_low = None
-    if noise_mask is not None:
-        if video and noise_mask.shape[2] == 1 and t > 1:
-            m_full = noise_mask.expand(b, 1, t, H, W)
-        else:
-            m_full = noise_mask
-        if video:
-            m_low = torch.nn.functional.interpolate(
-                m_full.reshape(b * t, 1, H, W).float(), size=(h, w), mode="bilinear", align_corners=False
-            ).reshape(b, 1, t, h, w)
-        else:
-            m_low = torch.nn.functional.interpolate(m_full.float(), size=(h, w), mode="bilinear", align_corners=False)
-        m_low = m_low.clamp(0.0, 1.0)
-    low_anchor = low_video
-    video_anchor = source_video
     low_latent = _pack([low_video] + audio_streams, nested)
-    low_model = masked_model(model, low_anchor, m_low)
-    high_model = masked_model(high_model, video_anchor, m_full)
-    del source_video, low_video
-    del streams
+    del low_video, streams
     noise_low = comfy.sample.prepare_noise(low_latent, seed, latent_image.get("batch_index", None))
 
     total_steps = sigmas.shape[-1] - 1
@@ -305,15 +254,16 @@ def progressive_sample(
     # The final low-resolution model evaluation is the Eq. 3 prediction. Its Euler
     # update is discarded and rebuilt after the resolution transition, preserving NFE.
     resolution_scale = getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1)
-    low_timer = StageTimer("low_resolution", low_model.load_device, (h, w), resolution_scale)
-    log_memory("low_resolution start", low_model.load_device)
-    low_guider = Guider_Basic(low_model)
+    low_timer = StageTimer("low_resolution", model.load_device, (h, w), resolution_scale)
+    log_memory("low_resolution start", model.load_device)
+    low_guider = Guider_Basic(model)
     low_guider.set_conds(conditioning_low)
     low_guider.sample(
         noise_low,
         low_latent,
         sampler,
         sigmas[: transition_step + 1],
+        denoise_mask=noise_mask,
         callback=callback_low,
         disable_pbar=disable_pbar,
         seed=seed,
@@ -334,6 +284,7 @@ def progressive_sample(
     ]
     latent_format = model.get_model_object("latent_format")
     z0_low_vae = latent_format.process_out(x0_streams[0].float()).to(device)
+    audio_noise = _streams(noise_low)[0][1:] if noise_mask is not None else []
     del low_latent, noise_low, low_streams, x0_streams, conditioning_low, low_guider
     transition_timer.mark("prepare_endpoint")
     log_memory("transition endpoint_ready", model.load_device)
@@ -346,13 +297,15 @@ def progressive_sample(
     log_memory("transition lifts_ready", model.load_device)
     z_lat = latent_format.process_in(z_lat_vae) if z_lat_vae is not None else None
     z_pix = latent_format.process_in(z_pix_vae) if z_pix_vae is not None else None
-    z0_high = artifact_aware_consistency_lift(z_lat, z_pix, rho, w_min, w_max, mask=m_full)
-    if video and trim_frames and m_full is None and (h, w) != (H, W):
+    # Rank spatial locations across channels, then restore each channel's own protected values.
+    lift_mask = video_mask.amax(dim=1, keepdim=True) if video_mask is not None else None
+    z0_high = artifact_aware_consistency_lift(z_lat, z_pix, rho, w_min, w_max, mask=lift_mask)
+    if video and trim_frames and video_mask is None and (h, w) != (H, W):
         z0_high = latent_format.process_in(calibrate_motion_lift(latent_format.process_out(z0_high), conditioning, trim_frames))
-    if m_full is not None:
+    if video_mask is not None:
         # restore the keep-region with the true original instead of any lifted estimate
-        m_cast = m_full.to(device=z0_high.device, dtype=z0_high.dtype)
-        z0_high = z0_high * m_cast + video_anchor * (1.0 - m_cast)
+        m_cast = video_mask.to(z0_high)
+        z0_high = z0_high * m_cast + latent_format.process_in(source_video.to(z0_high)) * (1.0 - m_cast)
     if os.environ.get("SELFLIFT_DEBUG", "0") == "1":
         debug_dump(
             vae,
@@ -373,11 +326,19 @@ def progressive_sample(
     video_noise = comfy.sample.prepare_noise(z0_high, (seed + 1) % (1 << 64), latent_image.get("batch_index", None)).to(z0_high)
     video_state = model_sampling.noise_scaling(sigma_k, video_noise, z0_high)
     next_streams = [_euler_step(video_state, z0_high, sigma_k, sigma_next)] + auxiliary_next
-    del z0_high, video_noise, video_state, auxiliary_next
-    resume_streams = [model_sampling.inverse_noise_scaling(sigma_next, s) for s in next_streams]
-    resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
-    resume_noise = _pack([torch.zeros_like(s) for s in resume_streams], nested)
-    del next_streams, resume_streams
+    del z0_high, video_state, auxiliary_next
+    if noise_mask is None:
+        # With no inpaint anchors the standard zero-noise resume needs no extra copy of the lifted state.
+        resume_streams = [model_sampling.inverse_noise_scaling(sigma_next, stream) for stream in next_streams]
+        resume_latent = model.model.process_latent_out(_pack(resume_streams, nested))
+        resume_noise = _pack([torch.zeros_like(stream) for stream in resume_streams], nested)
+        resume_sampler = sampler
+        del resume_streams
+    else:
+        resume_latent = _pack([source_video] + audio_streams, nested)
+        resume_noise = _pack([video_noise] + audio_noise, nested)
+        resume_sampler = _resume_sampler(sampler, high_model, model.model.process_latent_out(_pack(next_streams, nested)))
+    del next_streams, video_noise
     transition_timer.mark("renoise")
     transition_timer.finish()
     log_memory("transition end / high_resolution start", model.load_device)
@@ -402,8 +363,9 @@ def progressive_sample(
     out = high_guider.sample(
         resume_noise,
         resume_latent,
-        sampler,
+        resume_sampler,
         sigmas[transition_step:],
+        denoise_mask=noise_mask,
         callback=callback_high,
         disable_pbar=disable_pbar,
         seed=seed,

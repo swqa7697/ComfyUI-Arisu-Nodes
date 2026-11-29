@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Sequence
 
 import comfy.latent_formats
+import comfy.model_base
 import comfy.model_management
 import comfy.model_patcher
 import comfy.model_sampling
@@ -19,6 +21,7 @@ import pytest
 import torch
 from comfy.ldm.minimax.model import PackedLayout
 from comfy.nested_tensor import NestedTensor
+from comfy_extras.nodes_custom_sampler import Guider_Basic
 
 from src.arisu_nodes.minimax_h3 import nodes as h3
 from src.arisu_nodes.minimax_h3 import selflift_sampling, selflift_tiling, selflift_upscaler
@@ -45,13 +48,38 @@ class VideoVae:
         return self.anchor
 
 
+class CpuH3(comfy.model_base.MiniMaxH3):
+    """Use the host H3 mask and latent scaling code with a small deterministic prediction."""
+
+    def __init__(self, offset: float):
+        torch.nn.Module.__init__(self)
+        self.model_sampling = comfy.model_sampling.CONST()
+        self.model_sampling.sigma_max = 1.0
+        self.latent_format = comfy.latent_formats.MiniMaxH3AV()
+        self.latent_shapes = None
+        self.diffusion_model = SimpleNamespace(patch_size=(1, 2, 2), dtype=torch.float32)
+        self.offset = offset
+
+
 def patcher(offset: float) -> comfy.model_patcher.ModelPatcher:
-    model = torch.nn.Module()
-    model.model_sampling = comfy.model_sampling.CONST()
-    model.latent_format = comfy.latent_formats.MiniMaxH3AV()
-    model.process_latent_out = model.latent_format.process_out
-    model.offset = offset
-    return comfy.model_patcher.ModelPatcher(model, VideoVae.device, VideoVae.device)
+    return comfy.model_patcher.ModelPatcher(CpuH3(offset), VideoVae.device, VideoVae.device)
+
+
+def cpu_euler(guider, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes, record):
+    """Run ComfyUI's mask injection, clean prediction blend, and Euler with a CPU denoiser."""
+    model = guider.inner_model = guider.model_patcher.model
+    model.latent_shapes = latent_shapes
+    guider.predict_noise = lambda state, timestep, model_options, seed: state * 0.5 + model.offset
+
+    def report(step, prediction, state, total):
+        record(model, latent_shapes, denoise_mask, state, prediction)
+        if callback is not None:
+            callback(step, prediction, state, total)
+
+    result = sampler.sample(
+        guider, sigmas, {"seed": seed}, report, noise, model.process_latent_in(latent_image), denoise_mask, disable_pbar=True
+    )
+    return model.process_latent_out(result)
 
 
 def test_progressive_euler_lifts_video_and_continues_audio(
@@ -82,9 +110,7 @@ def test_progressive_euler_lifts_video_and_continues_audio(
         seed: int,
         latent_shapes: List[torch.Size],
     ) -> torch.Tensor:
-        # Replace the heavyweight model evaluation. ComfyUI still packs the streams,
-        # installs the mask hooks, runs Euler and unpacks its callbacks and output.
-        model = guider.model_patcher.model
+        # Inspect the real conditioning at each resolution before the CPU denoiser runs.
         assert guider.cfg == 1.0 and set(guider.conds) == {"positive"}
         key = guider.conds["positive"][0]["minimax_keyframes"][0]["latent"]
         assert key.shape[-2:] == latent_shapes[0][-2:]
@@ -94,20 +120,10 @@ def test_progressive_euler_lifts_video_and_continues_audio(
             # Encode the original fitted pixels at the low resolution, independently of the high latent.
             torch.testing.assert_close(key, torch.full_like(key, 0.6))
 
-        def denoise(state: torch.Tensor, _sigma: torch.Tensor) -> torch.Tensor:
-            prediction = state * 0.5 + model.offset
-            for hook in guider.model_options.get("sampler_post_cfg_function", []):
-                prediction = hook({"denoised": prediction})
-            evaluations.append(
-                (model.offset, comfy.utils.unpack_latents(state, latent_shapes), comfy.utils.unpack_latents(prediction, latent_shapes))
-            )
-            return prediction
+        def record(model, shapes, _mask, state, prediction):
+            evaluations.append((model.offset, comfy.utils.unpack_latents(state, shapes), comfy.utils.unpack_latents(prediction, shapes)))
 
-        def report(step: Dict[str, Any]):
-            callback(step["i"], step["denoised"], step["x"], len(sigmas) - 1)
-
-        state = model.model_sampling.noise_scaling(sigmas[0], noise, latent_image)
-        return sampler.sampler_function(denoise, state, sigmas, callback=report, disable=True)
+        return cpu_euler(guider, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes, record)
 
     def preview(step: int, x0: NestedTensor, _x: NestedTensor, total: int):
         assert x0.unbind()[0].shape == video.shape
@@ -158,7 +174,7 @@ def test_progressive_euler_lifts_video_and_continues_audio(
 
     for overrides, error in [
         ({"rho": 0.0}, "rho"),
-        ({"highres_tiling": True}, "noise_mask"),
+        ({"latent_image": {**latent, "noise_mask": torch.full_like(mask, float("nan"))}}, "noise_mask"),
         ({"transition_step": 4}, "transition_step"),
         ({"sampler": comfy.samplers.sampler_object("heun")}, "Euler"),
     ]:
@@ -167,6 +183,7 @@ def test_progressive_euler_lifts_video_and_continues_audio(
 
     # The outer-sampler double above exercises the transition. Drive the high-resolution
     # diffusion wrapper separately to inspect the conditioning actually seen by each tile.
+    check_masked_audio_video(monkeypatch, sample)
     check_motion_context_tiles()
     check_motion_guides(caplog)
     check_motion_calibration_sampling(monkeypatch)
@@ -211,8 +228,13 @@ def check_motion_guides(caplog: pytest.LogCaptureFixture):
         torch.testing.assert_close(low_keys[i]["latent"], torch.full((1, 3, 1, 2, 4), 17.0 + offset))
         torch.testing.assert_close(keys[i]["latent"], tail[i - 1])
 
-    with pytest.raises(ValueError, match="does not match"):
-        prepare_keyframes(cond, vae, 2, 4, {"samples": [previous + 1, audio]}, 22)
+    # The same pinned rows can come from a window ending before the source's last cycle.
+    earlier = torch.cat([previous, torch.full_like(previous[:, :, :5], 7.0)], dim=2)
+    prepare_keyframes(cond, vae, 2, 4, {"samples": [earlier, audio]}, 22)
+    torch.testing.assert_close(vae.encoded_frames[-1], pixels)
+    # Unrelated history only loses warmup. Decode the actual guide tokens in that case.
+    prepare_keyframes(cond, vae, 2, 4, {"samples": [previous + 1, audio]}, 22)
+    torch.testing.assert_close(vae.encoded_frames[-1][:, 0, 0, 0], torch.arange(22).float())
     prepare_keyframes(cond, vae, 2, 4, None, 22)
     torch.testing.assert_close(vae.encoded_frames[-1][:, 0, 0, 0], torch.arange(22).float())
 
@@ -222,10 +244,12 @@ def check_motion_guides(caplog: pytest.LogCaptureFixture):
     legacy = [(None, {"minimax_keyframes": [keys[1]], "arisu_keyframe_pixels": orphan_pixels})]
     low = prepare_keyframes(legacy, vae, 2, 4, None, 0)
     torch.testing.assert_close(low[0][1]["minimax_keyframes"][0]["latent"].mean((-1, -2)), tail[0].mean((-1, -2)))
-    assert len(vae.encoded_frames) == 2
+    assert len(vae.encoded_frames) == 4
+    assert prepare_keyframes([(None, {})], vae, 2, 4, context, 22) == [(None, {})]
     lazy = h3.ArisuMiniMaxH3SelfLiftProgressiveSampler.check_lazy_status
     assert lazy(trim_frames=22) == lazy(trim_frames=0, context_latent=None) == []
-    assert lazy(trim_frames=22, context_latent=None) == ["context_latent"]
+    assert lazy(trim_frames=22, conditioning=cond, context_latent=None) == ["context_latent"]
+    assert lazy(trim_frames=22, conditioning=[(None, {})], context_latent=None) == []
 
     # Learn a channel transfer only from the overlap and verify the unseen body.
     # Cross-channel mixing prevents a channel-mean-only correction from passing.
@@ -272,6 +296,68 @@ def check_motion_guides(caplog: pytest.LogCaptureFixture):
     torch.testing.assert_close(calibrate_motion_lift(lifted, constant_anchors, 22), lifted, rtol=0, atol=0)
 
 
+def check_masked_audio_video(monkeypatch: pytest.MonkeyPatch, sample: Callable[..., Any]):
+    video = torch.linspace(-1, 1, 3 * 2 * 4 * 8).reshape(1, 3, 2, 4, 8)
+    audio = torch.linspace(-1, 1, 4 * 2 * 8).reshape(1, 4, 2, 8)
+    samples = NestedTensor([video, audio])
+    video_mask = torch.ones_like(video)
+    video_mask[:, :, 0] = 0
+    release = torch.tensor([0, 0, 0.0001, 0.2, 0.6, 0.9, 1, 1]).expand_as(audio).clone()
+    masks = NestedTensor([video_mask, release])
+    model = patcher(0.25)
+    # H3 carries the audio stream in different units inside the sampler.
+    model.model.model_sampling.shift = model.model.model_sampling.audio_scale = 2.0
+    model.model.model_sampling.audio_shift = 1.0
+    schedule = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0])
+    sampler = comfy.samplers.sampler_object("euler")
+    grids = []
+
+    def record(inner, shapes, packed_mask, _state, _prediction):
+        # These are the two mask conditions the actual H3 model passes to its transformer.
+        conditions = inner._denoise_mask_values(packed_mask, shapes)
+        grids.append(conditions["denoise_mask"].shape[-2:])
+        torch.testing.assert_close(conditions["denoise_mask"][:, :, 0], torch.zeros_like(conditions["denoise_mask"][:, :, 0]))
+        torch.testing.assert_close(conditions["audio_denoise_mask"], torch.ceil(release[:, :1] * 256) / 256)
+
+    def outer_sample(*args, **kwargs):
+        return cpu_euler(*args, **kwargs, record=record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(comfy.samplers.CFGGuider, "outer_sample", outer_sample)
+        patch.setattr(latent_preview, "prepare_callback", lambda *_args: lambda *_values: None)
+        result = sample(
+            model=model,
+            conditioning=[(None, {})],
+            vae=VideoVae(),
+            latent_image={"samples": samples, "noise_mask": masks},
+            sampler=sampler,
+            sigmas=schedule,
+            seed=43,
+            transition_step=2,
+            lowres_scale=0.5,
+            rho=1.0,
+            w_min=1.0,
+            w_max=1.0,
+            upscaler_model="none",
+            trim_frames=22,
+        )[0]
+        assert grids == [(2, 4)] * 2 + [(4, 8)] * 2
+        output_video, output_audio = result["samples"].unbind()
+        torch.testing.assert_close(output_video[:, :, 0], video[:, :, 0])
+        torch.testing.assert_close(output_audio[..., :2], audio[..., :2])
+
+        # Audio has no resolution transition. With the same initial noise and an
+        # independent audio prediction it must match an uninterrupted native Euler run,
+        # including every fraction of the handoff, even with H3's audio scaling.
+        low_noise = comfy.sample.prepare_noise(NestedTensor([video[..., ::2, ::2], audio]), 43)
+        noise = NestedTensor([torch.zeros_like(video), low_noise.unbind()[1]])
+        stock = Guider_Basic(model)
+        stock.set_conds([(None, {})])
+        reference = stock.sample(noise, samples, sampler, schedule, denoise_mask=masks, disable_pbar=True, seed=43)
+        torch.testing.assert_close(output_audio, reference.unbind()[1])
+        assert masks.unbind()[0] is video_mask and masks.unbind()[1] is release
+
+
 def check_motion_calibration_sampling(monkeypatch: pytest.MonkeyPatch):
     """The real transition calibrates before re-noising and preserves audio Euler."""
     generator = torch.Generator().manual_seed(63)
@@ -289,23 +375,14 @@ def check_motion_calibration_sampling(monkeypatch: pytest.MonkeyPatch):
     schedule = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0])
     evaluations = []
 
-    def outer_sample(guider, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes):
-        model = guider.model_patcher.model
-
-        def predict(state, sigma):
-            prediction = state * 0.5 + model.offset
-            for hook in guider.model_options.get("sampler_post_cfg_function", []):
-                prediction = hook({"denoised": prediction})
-            evaluations.append((comfy.utils.unpack_latents(state, latent_shapes), comfy.utils.unpack_latents(prediction, latent_shapes)))
-            return prediction
-
-        def report(step):
-            callback(step["i"], step["denoised"], step["x"], len(sigmas) - 1)
-
-        state = model.model_sampling.noise_scaling(sigmas[0], noise, latent_image)
-        return sampler.sampler_function(predict, state, sigmas, callback=report, disable=True)
+    def record(_model, shapes, _mask, state, prediction):
+        evaluations.append((comfy.utils.unpack_latents(state, shapes), comfy.utils.unpack_latents(prediction, shapes)))
 
     with monkeypatch.context() as patch:
+
+        def outer_sample(*args, **kwargs):
+            return cpu_euler(*args, **kwargs, record=record)
+
         patch.setattr(comfy.samplers.CFGGuider, "outer_sample", outer_sample)
         patch.setattr(latent_preview, "prepare_callback", lambda *_args: lambda *_values: None)
         # Guide preparation and learned upscaling have their own scenarios. Here
@@ -387,6 +464,8 @@ def check_motion_context_tiles():
     # need their full allocation, including keyframes that carry both modalities.
     elements = selflift_tiling._condition_elements({"minimax_keyframes": keyframes, "minimax_refs": refs}, 4, 8, 2)
     assert elements == 2 * 4 * 8 + guide_audio.numel() + pinned_audio.numel() + ref_video.numel() + ref_audio.numel()
+    video_mask = torch.linspace(0, 1, width).expand(1, 1, 3, 4, width)
+    sound_mask = torch.linspace(0, 1, 6).expand_as(audio)
 
     def predict(
         streams: Sequence[torch.Tensor],
@@ -394,10 +473,14 @@ def check_motion_context_tiles():
         _context: torch.Tensor,
         _options: Dict[str, Any],
         minimax_payload: Dict[str, Any],
+        denoise_mask: torch.Tensor,
+        audio_denoise_mask: torch.Tensor,
     ) -> List[torch.Tensor]:
         tile, sound = streams
         start = int(tile[0, 0, 0, 0, 0])
         end = start + tile.shape[-1]
+        torch.testing.assert_close(denoise_mask, video_mask[..., start:end])
+        assert audio_denoise_mask is sound_mask
         if tile.shape == video.shape:
             assert minimax_payload is payload
         else:
@@ -417,10 +500,11 @@ def check_motion_context_tiles():
         return [tile + start, sound + start]
 
     args = (predict, [video, audio], torch.tensor(0.5), context, {})
-    single_video, single_audio = selflift_tiling._tiled_forward(*args, minimax_payload=payload, n_tiles=1)
+    options = {"minimax_payload": payload, "denoise_mask": video_mask, "audio_denoise_mask": sound_mask}
+    single_video, single_audio = selflift_tiling._tiled_forward(*args, **options, n_tiles=1)
     torch.testing.assert_close(single_video, video)
     torch.testing.assert_close(single_audio, audio)
-    joined_video, joined_audio = selflift_tiling._tiled_forward(*args, minimax_payload=payload, n_tiles=2)
+    joined_video, joined_audio = selflift_tiling._tiled_forward(*args, **options, n_tiles=2)
     # The tiles span [0, 8) and [4, 13). The four shared cells feather the
     # second prediction in; the unmatched right edge belongs entirely to it.
     offset = torch.tensor([0, 0, 0, 0, 0.5, 1.5, 2.5, 3.5, 4, 4, 4, 4, 4])

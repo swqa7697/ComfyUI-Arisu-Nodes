@@ -1,6 +1,6 @@
 # H3 Motion Context — Prompt Rules
 
-ComfyUI pack: `NikoDemon80/ComfyUI-H3-Motion-Context` (v0.6.x).
+ComfyUI pack: `NikoDemon80/ComfyUI-H3-Motion-Context`.
 These rules change the **written prompt only**. They do not invent new official fields.
 
 Read this file only when `get_context` has `motion.present` true. Do not infer continuation from casual wording in `requirements`.
@@ -16,15 +16,15 @@ Read this file only when `get_context` has `motion.present` true. Do not infer c
 
 ## What the node does (prompt-relevant)
 
-The node pins the previous clip's video+audio latent tail at the **head** of this clip and re-injects it every sampling step. The model renders **prompt ∪ pinned frames**, not replacement.
+The start of the new clip carries picture and sound from the previous join. Both pinned and masked holds give the model this opening.
 
 - Contradictions become unions (extra people, extra props, stacked compositions).
 - `first_frame` anchors are dropped. `last_frame` anchors survive.
-- Pinned audio is a keyframe on this clip's timeline, ending at the join and reaching backward. It is not a Ref2VA `<Audio N>` block.
-- Delivered file is `context_length` frames shorter than the sampled clip (`head` + Trim). At 22 frames that is ~0.92 s.
+- Carried sound supplies continuity for the opening. Only separately bound reference audio gets an `<Audio N>` tag.
+- Trim removes `context_length` frames from the head on continuations. At 22 frames that is ~0.92 s. It also removes `motion.tail_trim_frames` from the end on every clip.
 - Prompt timestamps follow the **sampled** clock (includes the pinned head). After Trim the file clock starts `context_length` frames later.
 
-Use `motion.context_length` and `motion.audio_context_length` from MCP. Do not invent other values.
+Use `motion.context_length` for the picture overlap. `motion.audio_context_length` sets the pinned audio guide length. Masked hold carries sound with the picture and, with Geiru drop on, releases it into the new sound after the join.
 
 ## First frame is absent
 
@@ -41,7 +41,7 @@ When On, treat `keyframes.first` as missing even if MCP lists it and the image i
 Video Settings length is already the sample clock.
 
 - `motion.sample_duration_seconds` is the clock you write `At MM:SS.mmm` against. Fill that duration.
-- `motion.delivered_duration_seconds` is after Trim (`sample` minus `context_length` / 24).
+- `motion.delivered_duration_seconds` is after both cuts. Finish dialogue and required action before `sample_duration_seconds - tail_trim_frames / 24` on the sample clock.
 - Last-frame alignment times use the **sample** end, not the delivered end.
 - A beat the user wants at delivered 4.00 s must be written at `4.00 + context_length/24` (22 frames → 4.92 s).
 
@@ -51,7 +51,7 @@ State neither clock math nor node names in the emitted prompt. Only the timestam
 
 The previous tail is a description aid for Shot 1, not a new first-frame / `<Picture N>` / `<Audio N>` / Hybrid `first_frame`.
 
-Read `motion.stills` from oldest to newest, matching each `asset_id` to its attached image. They sample the final five seconds of the previous clip at half-second intervals, up to ten images. A shorter clip supplies fewer images. Use the sequence to track action and camera movement, and continue from the closing state in the newest image. `motion.notes` supplies any visual details the user added.
+Read `motion.stills` from oldest to newest, matching each `asset_id` to its attached image. They sample up to five seconds ending at the previous clip's delivered join, with at most ten half-second observations. A shorter clip supplies fewer images. Track action and camera movement through the newest image. `motion.notes` supplies any visual details the user added.
 
 The observation window is independent of the pinned head. Only `motion.context_length` sets the video pin and Trim offset. Keep observation timestamps out of the new shot timeline.
 
