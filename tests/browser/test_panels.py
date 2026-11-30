@@ -974,24 +974,28 @@ def test_prompt_workbench():
                     page.get_by_label("Requirements", exact=True).fill("Follow a paper boat across a pond.")
                     page.get_by_label("LoRA Trigger Words", exact=True).fill("paper_art")
                     page.get_by_label("Finalized Prompt", exact=True).fill("Original prompt")
-                    # Reopening a pre-switch workflow preserves positional fields and defaults motion on.
+                    # Both generations of positional workflows keep their references, direction and finalized text.
                     page.evaluate(
                         """id => {
                         const node = window.comfyAPI.app.app.graph.getNodeById(id);
                         const old = node.serialize();
-                        const index = node.widgets.findIndex(widget => widget.name === 'motion_enabled');
-                        old.widgets_values = old.widgets_values.slice(0, index);
-                        old.widgets_values[node.widgets.findIndex(widget => widget.name === 'motion_notes')] = 'Slow pan across the pond';
-                        node.widgets[index].value = false;
-                        node.widgets.find(widget => widget.name === 'motion_audio_notes').value = 'Stale audio';
+                        delete old.widgets_values_named;
+                        old.widgets_values.splice(4, 0, 'Slow pan across the pond');
+                        old.widgets_values[5] = '{"boat":"folded paper"}';
+                        old.widgets_values[10] = false;
+                        old.widgets_values[11] = 'Distant piano';
+                        node.configure(old);
+                        if (node.widgets.find(w => w.name === 'motion_enabled').value !== false) throw Error('Lost disabled switch');
+                        old.widgets_values.length = 10;
                         node.configure(old);
                         if (node.size[0] !== old.size[0] || node.size[1] !== old.size[1]) throw Error('Restoring workflow changed Workbench size');
                     }""",
                         node_id,
                     )
                     assert widget_value(page, node_id, "motion_enabled") is True
-                    assert widget_value(page, node_id, "motion_notes") == "Slow pan across the pond"
-                    assert widget_value(page, node_id, "motion_audio_notes") == ""
+                    assert json.loads(widget_value(page, node_id, "reference_notes")) == {"boat": "folded paper"}
+                    assert widget_value(page, node_id, "trigger_words") == "paper_art"
+                    assert widget_value(page, node_id, "requirements") == "Follow a paper boat across a pond."
                     assert widget_value(page, node_id, "finalized_prompt") == "Original prompt"
                     screenshot(page, name, "editing")
                     generate = page.get_by_role("button", name="Generate Prompt", exact=True)
@@ -1057,8 +1061,8 @@ def test_prompt_workbench():
                     )
                     expect(toggle).to_be_enabled()
                     expect(page.get_by_label("Audio Context Length in Frames")).to_be_enabled()
-                    expect(page.get_by_label("Visual Notes", exact=True)).to_have_value("Slow pan across the pond")
-                    page.get_by_label("Audio Notes", exact=True).fill("Distant piano and splashing water")
+                    expect(page.get_by_label("Visual Notes", exact=True)).to_have_count(0)
+                    expect(page.get_by_label("Audio Notes", exact=True)).to_have_count(0)
                     page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
                     page.locator(".motion-switch span").click()
                     expect(toggle).not_to_be_checked()
@@ -1077,8 +1081,7 @@ def test_prompt_workbench():
                     screenshot(page, name, "motion-disabled")
                     toggle.check()
                     assert widget_value(page, node_id, "motion_enabled") is True
-                    expect(page.get_by_label("Audio Notes", exact=True)).to_have_value("Distant piano and splashing water")
-                    page.get_by_label("Audio Notes", exact=True).scroll_into_view_if_needed()
+                    page.get_by_label("Audio Context Length in Frames").scroll_into_view_if_needed()
                     screenshot(page, name, "motion-expanded")
                     page.locator(".arisu-workbench summary > span").click()
                     assert not page.locator(".arisu-workbench .context").evaluate("element => element.open")

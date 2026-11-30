@@ -40,8 +40,7 @@ automatically when both are connected; click **Motion context** to expand or
 collapse its controls. The **Enable motion context** checkbox at the right of the header
 defaults to on and is available only when both sockets are connected. Clicking the checkbox
 does not expand or collapse the section. Switch it off for a
-first clip without disconnecting either wire; motion settings remain saved, and motion
-frames and notes are omitted from that generation.
+first clip without disconnecting either wire. The Workbench keeps the motion settings for the next continuation.
 
 Settings and reference preparation run on CPU without entering the video queue. Only
 motion preparation joins that queue, using the GPU for VAE decoding after earlier video
@@ -60,13 +59,12 @@ can still cause reloads or recomputation.
   Prompt timestamps include that overlap regardless of how many stills the agent sees.
   For example, at 22 frames, a beat one second after the join is about 1.92 seconds
   into the prompt timeline.
-- **Visual Notes** describe the previous picture, such as where a subject is heading
-  or how the camera is moving. Existing workflows open their saved motion notes here.
-- **Audio Notes** describe the previous soundtrack. The agent carries the described sounds,
-  including background music, into the next clip unless **Requirements** explicitly request
-  a change. For example, ask to fade out the piano while keeping the street ambience.
-- **Audio Frames** describes the audio overlap. **0** follows video length. Workbench uses
-  the written notes for sound and decodes only the video latent.
+- Connect the prompt used by Hybrid to the `prompt` input of **H3 Motion Context Save Latent** when rendering each clip.
+  **Generate prompt** reads the recorded text from the previous clip selected by **Load Latent**.
+  The agent uses it for names, unfinished actions, camera direction and intended sound. The actual tail frames establish the opening picture.
+  A clip saved without a prompt still supplies its tail frames.
+- Describe the new action and any change of sound in **Requirements**. For example, ask to fade out the piano as the door opens.
+  **Audio Frames** describes the audio overlap. **0** follows the video length. The agent receives stills and text only.
 
 ## Agent setup
 
@@ -93,9 +91,11 @@ The existing ComfyUI access boundary is trusted; this feature adds no login.
 Provider credentials remain in dedicated Docker volumes, never workflows.
 Generation requires network access to the provider and may consume account usage.
 
-Bundled skills are **with-ref** (default; Ref2VA / Hybrid) and **no-ref** (T2VA / I2VA / FL2VA /
-L2VA). They share one MCP: `get_context` returns duration,
-aspect, requirements, trigger words, keyframes, grouped references, and motion stills;
+Bundled skills are **with-ref** (default for Ref2VA / Hybrid) and **no-ref** (T2VA / I2VA / FL2VA /
+L2VA). Both Workbenches read the same bundled or custom writing files.
+In `get_context`, `workbench` is `prompt` or `director`. Custom writing rules can use this field to select their instructions.
+Only a Prompt Workbench continuation can include `motion.previous_prompt`.
+The same MCP also supplies duration, aspect, requirements, trigger words, keyframes, grouped references and motion stills.
 `read_skill` serves selected `.md`/`.txt` skill documents. Raster assets include absolute mounted
 paths and unique IDs matching their initial-prompt attachments; image/file readers are disabled.
 MCP never transfers image bytes. Video references are ordered stills; audio is listed with notes

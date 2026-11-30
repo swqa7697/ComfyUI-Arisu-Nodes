@@ -278,6 +278,8 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             def generate_director(agent: str, directory: Path, skill: Path, *_args: Any) -> str:
                 context = json.loads((directory / "context.json").read_bytes())
                 task = context["director"]
+                assert context["workbench"] == "director" and "previous_prompt" not in context["motion"]
+                assert context["motion"]["notes"] == context["motion"]["audio_notes"] == ""
                 calls.append(task["task"])
                 assert set(task["film"]).isdisjoint({"requirements", "triggers", "continuity"})
                 assert context["requirements"] == ""
@@ -309,6 +311,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 assert task["selected"] == "opening" and task["segments"][0]["id"] == "arrival"
                 assert task["film"]["brief"] == document["film"]["brief"] and task["coverage"] == plan["coverage"]
                 assert set(catalog) == {"custom:handwritten"}
+                assert (skill / catalog["custom:handwritten"]["path"]).read_bytes() == (custom / "SKILL.md").read_bytes()
                 assert context["motion"]["present"] == (task["request"] in ("use the footage", "bind the tail"))
                 if context["motion"]["present"]:
                     stills = context["motion"]["stills"]
@@ -356,7 +359,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     "node_id": "d",
                     "workflow": "director",
                     "director": {"task": task, "request": note},
-                    "options": {"requirements": "Stale Prompt Workbench input"},
+                    "options": {"requirements": "Stale Prompt Workbench input", "workbench": "prompt", "previous_prompt": "old shot"},
                     "prompt": {"d": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(document)}}},
                 }
                 if predecessor is not None:

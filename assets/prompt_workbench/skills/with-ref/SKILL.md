@@ -41,7 +41,7 @@ Duration typically 5–15 s. If MCP duration/aspect are null, use 6 seconds and 
    - Optionally place a short base-style alignment instruction as the very first line before the six sections when a first-frame lock remains (Motion Context Off).
 4. **Reference list is not 1:1 with files.** Apply the decision tree below. Character / identity / costume / style / object images are cited inline inside `<Subject N>` and do not get an independent `<Picture N>` item. Standalone `<Picture N>` only when that image is itself a frame, composition, or storyboard anchor.
 5. **Complete H3 prompt hard limit ≤ 7000 characters.** In a Director task, apply this independently to each segment's prompt text before JSON escaping. The complete film JSON has the separate UTF-8 byte budget in `director.limits.max_result_utf8_bytes`. Soft target for each prompt's `detailed_description`: 350–500 English words for generation tasks.
-6. **Background music.** When `motion.present` is true, continue any score described in `motion.audio_notes` unless `requirements` explicitly changes or removes it. Otherwise use `non_diegetic_music: N/A` unless the brief requests music. Diegetic music stays inside `detailed_description`.
+6. **Background music.** When `motion.present` is true, use the score described in `motion.audio_notes` for `director` or an ongoing score described in `motion.previous_prompt` for `prompt`. Continue it unless `requirements` explicitly changes or removes it. Otherwise use `non_diegetic_music: N/A` unless the brief requests music. Diegetic music stays inside `detailed_description`.
 7. Use the response format for the submitted task in `references/mcp.md`.
 
 ## Clip timing
@@ -95,7 +95,7 @@ List every reference the local model will receive, including pure video and audi
 ## Workflow
 
 1. **Parse assets and roles**
-   - Call `get_context`. Apply the Motion Context gate. If Off, ignore continuation stills and notes. If On, treat `keyframes.first` as absent.
+   - Call `get_context` and select writing rules by `workbench`. Apply the Motion Context gate. If Off, ignore continuation stills and notes. If On, treat `keyframes.first` as absent.
    - Route Ref2VA vs Hybrid from remaining keyframes.
    - Inspect attached keyframe images that are still in use, reference images, and video stills using their asset IDs and matching notes.
    - Map remaining Hybrid first/last as true keyframes (outside the reference list).

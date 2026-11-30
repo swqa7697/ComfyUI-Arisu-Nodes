@@ -80,7 +80,7 @@ In **Settings → Arisu Nodes → Workflow**, enable **Save Node Layer Order** t
 Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft with Codex or Grok.
 
 1. For agent generation, set up Docker with Linux container support on the ComfyUI host. Open **Settings → Arisu Nodes → Prompt Workbench → Agents**, build the agent image, sign in, and select a model.
-2. In **Prompt Workbench**, choose a writing skill and enter your **Requirements**. Connect **Video Settings** and **Resource Studio** to supply clip settings and references. For a continuation, use **Visual Notes** and **Audio Notes** to describe what should carry into the next clip.
+2. In **Prompt Workbench**, choose a writing skill and enter your **Requirements**. Connect **Video Settings** and **Resource Studio** to supply clip settings and references. For a continuation, the agent uses the previous clip’s final frames and its saved prompt when available. Describe what happens next in **Requirements**.
 3. Click **Generate prompt**. Review the **Output Prompt** in **Generation results**, then select **Apply to Workbench** to use it.
 
 ### Direct a multi-segment film

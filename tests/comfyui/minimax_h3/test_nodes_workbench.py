@@ -14,9 +14,10 @@ import pytest
 import torch
 from comfy.nested_tensor import NestedTensor
 from PIL import Image
+from safetensors.torch import save_file
 
-from src.arisu_nodes.common.media import revision_for
-from src.arisu_nodes.minimax_h3 import media, nodes, workbench
+from src.arisu_nodes.common.media import MediaRef, revision_for
+from src.arisu_nodes.minimax_h3 import media, nodes, workbench, workbench_execution
 from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, workbench_options
 from src.arisu_nodes.minimax_h3.workbench import Generation, Workbench, job_context, skill_catalog
 from src.arisu_nodes.minimax_h3.workbench_media import stage
@@ -32,7 +33,6 @@ def inputs(**kwargs: Any) -> Dict[str, Any]:
         "skill": "bundled:with-ref",
         "context_length": "22",
         "audio_context_length": 24,
-        "motion_notes": "",
         "reference_notes": "{}",
         "trigger_words": "",
         "requirements": "",
@@ -91,11 +91,22 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
     node.execute(**inputs(prepare_job="first", context_latent=None, video_settings=settings))
     assert first.prepared.is_set() and not first.motion and vae.calls == 0
     first_clock = job_context(first, [], ResourceBundle())["motion"]
-    assert not first_clock["present"] and first_clock["tail_trim_frames"] == 17
+    assert not first_clock["present"] and first_clock["tail_trim_frames"] == 17 and "previous_prompt" not in first_clock
     assert first_clock["delivered_duration_seconds"] == (192 - 17) / 24
     with pytest.raises(ValueError, match="expired"):
         node.execute(**inputs(prepare_job="first"))
+
+    def saved_take(job: Generation, text: str):
+        path = tmp_path / "clip_00001.safetensors"
+        save_file({"video": latent["samples"][0].contiguous(), "audio": torch.zeros(1)}, str(path), metadata={"prompt": text})
+        job.cpu_context = True
+        job.roots = {"input": str(tmp_path)}
+        job.motion_source = MediaRef("input", path.name, revision_for(path.stat()))
+        job.settings = settings
+
+    monkeypatch.setattr(workbench_execution, "vae_identity", lambda job: job.vae_revision)
     continued = job("continued")
+    saved_take(continued, "She reaches for the handle.")
     assert "vae" in node.check_lazy_status(prepare_job="continued", context_latent=latent)
     node.execute(**inputs(prepare_job="continued", context_latent=latent, vae=vae, video_settings=settings))
     assert vae.calls == 1 and len(continued.motion) == 10
@@ -105,11 +116,14 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
         assert asset["sequence_index"] == index and asset["timestamp"] == index / 2
     repeated = job("repeated", 5)
     fresh_vae = Vae()
-    # Stock-format and portable AV latents expose the same delivered tail.
+    # A re-roll with the same visible tail can reuse the stills but has its own saved text.
+    saved_take(repeated, "她的手搭上门把。")
     stock = {"samples": NestedTensor((latent["samples"][0], torch.zeros(1)))}
     node.execute(**inputs(prepare_job="repeated", context_latent=stock, vae=fresh_vae))
     assert repeated.motion == continued.motion and fresh_vae.calls == 0 and vae.calls == 1
     clock = job_context(continued, continued.motion, ResourceBundle())["motion"]
+    assert clock["previous_prompt"] == "She reaches for the handle."
+    assert job_context(repeated, repeated.motion, ResourceBundle())["motion"]["previous_prompt"] == "她的手搭上门把。"
     assert clock["delivered_duration_seconds"] == (192 - 22 - 17) / 24 and len(clock["stills"]) == 10
     revised = job("revised-weights")
     revised.vae_revision = "updated-model"
@@ -298,6 +312,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     assert "custom:director" in skill_catalog(user)
     (custom / "escape").symlink_to(outside)
     assert "custom:director" not in skill_catalog(user)
+    (custom / "escape").unlink()
 
     owner = Workbench(user, tmp_path / "jobs")
     owner.temp.mkdir()
@@ -355,10 +370,14 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
             clock[0] += 59 * 60 - 78
             assert clock[0] < deadline <= clock[0] + 60
         context = json.loads((directory / "context.json").read_text())
-        assert "director" not in context and context["duration_seconds"] == (124 / 24 if index == 0 else None)
+        assert (
+            context["workbench"] == "prompt"
+            and "director" not in context
+            and context["duration_seconds"] == (124 / 24 if index == 0 else None)
+        )
         assert context["version"] == 3 and context["keyframes"] == {"first": None, "last": None}
         assert context["motion"]["present"] is False and context["motion"]["stills"] == []
-        assert context["motion"]["notes"] == context["motion"]["audio_notes"] == "" and "audio_continuity" not in context["motion"]
+        assert context["motion"].keys().isdisjoint({"notes", "audio_notes", "audio_continuity", "previous_prompt"})
         assert context["references"][0]["note"] == ("red coat" if index == 0 else "blue coat")
         assert context["assets"][0]["note"] == context["references"][0]["note"]
         assert context["assets"][0]["attachment_index"] == 1
@@ -367,7 +386,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         assert context["assets"][0]["id"] in context["references"][0]["inspect"]["asset_ids"]
         with Image.open(directory / context["assets"][0]["file"]) as prepared:
             assert prepared.size == (8, 6)
-        assert (skill / "SKILL.md").is_file()
+        assert (skill / "SKILL.md").read_bytes() == (custom / "SKILL.md").read_bytes()
         return "```markdown\nA red coat in the rain.\n```"
 
     monkeypatch.setattr(owner.agents, "generate", generated)
@@ -375,9 +394,8 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         options = workbench_options(
             {
                 "source_id": "studio",
+                "skill": "custom:director",
                 "reference_notes": {"studio:ref:input:reference.png": "red coat" if index == 0 else "blue coat"},
-                "motion_notes": "unused movement",
-                "motion_audio_notes": "unused soundtrack",
             }
         )
         prepared_job = owner.create("w", "active", options, {"w": {"inputs": {}}})
@@ -480,7 +498,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         "grouped",
         "w",
         "active",
-        workbench_options({"source_id": "studio", "motion_notes": "camera still pushing", "motion_audio_notes": "steady background piano"}),
+        workbench_options({"source_id": "studio"}),
         {},
         owner.temp,
         {},
@@ -503,6 +521,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         }
     )
     owner.cache_motion(grouped_job, "mixed-motion", [Image.new("RGB", (16, 16), "blue") for _ in range(4)])
+    grouped_job.previous_prompt = "她伸手去开门。\nThe piano continues."
     grouped_job.options["source_id"] = "studio"
     grouped_job.options["reference_notes"] = {
         "studio:ref:input:reference.png": "red coat",
@@ -517,8 +536,8 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     (mixed / "context.json").write_text(json.dumps(grouped))
     monkeypatch.syspath_prepend(str(workbench.ASSETS))
     validated = importlib.import_module("contract").context(mixed)
-    assert validated["motion"]["notes"] == "camera still pushing" and validated["motion"]["audio_notes"] == "steady background piano"
-    assert "background music" in validated["motion"]["audio_continuity"]
+    assert validated["workbench"] == "prompt" and validated["motion"]["previous_prompt"] == grouped_job.previous_prompt
+    assert validated["motion"].keys().isdisjoint({"notes", "audio_notes", "audio_continuity"})
     assert len(validated["assets"]) == 22 and len({a["id"] for a in validated["assets"]}) == 22
     assert all("selected_clip" not in ref for ref in validated["references"])
     for asset in validated["assets"]:
@@ -526,9 +545,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         assert asset["file"] == asset["id"] + ".webp"
         assert (
             asset["note"]
-            == {"first": "", "ref": "red coat", "video": "slow camera", "second-video": "fast camera", "motion": "camera still pushing"}[
-                asset["resource_id"]
-            ]
+            == {"first": "", "ref": "red coat", "video": "slow camera", "second-video": "fast camera", "motion": ""}[asset["resource_id"]]
         )
     assert grouped["keyframes"]["first"]["asset_id"] == mixed_assets[0]["id"] and grouped["keyframes"]["last"] is None
     assert grouped["motion"]["present"] and len(grouped["motion"]["stills"]) == 4

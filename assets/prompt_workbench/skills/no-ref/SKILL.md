@@ -23,7 +23,7 @@ This skill writes T2VA / I2VA / FL2VA / L2VA only. Keep that field order even if
    - `non_diegetic_music:`
 3. Read `references/base-en.txt` and follow its shot notation, camera vocabulary, speaker IDs, `<d>` dialogue format, and examples exactly.
 4. **Complete H3 prompt hard limit ≤ 7000 characters.** In a Director task, apply this independently to each segment's prompt text before JSON escaping. The complete film JSON has the separate UTF-8 byte budget in `director.limits.max_result_utf8_bytes`. Soft target: keep tight; when keyframe images carry visual load the prompt can be shorter.
-5. **Background music.** When `motion.present` is true, continue any score described in `motion.audio_notes` unless `requirements` explicitly changes or removes it. Otherwise use `non_diegetic_music: N/A` unless the brief requests music. Diegetic music belongs inside the multimodal description.
+5. **Background music.** When `motion.present` is true, use the score described in `motion.audio_notes` for `director` or an ongoing score described in `motion.previous_prompt` for `prompt`. Continue it unless `requirements` explicitly changes or removes it. Otherwise use `non_diegetic_music: N/A` unless the brief requests music. Diegetic music belongs inside the multimodal description.
 6. Use the response format for the submitted task in `references/mcp.md`.
 
 ## Clip timing
@@ -49,7 +49,7 @@ Duration and aspect come from MCP; if null, use 6 seconds and 16:9.
 ## Workflow
 
 1. **Parse mode and constraints**
-   - Call `get_context`. Apply the Motion Context gate. If Off, ignore continuation stills and notes. If On, treat `keyframes.first` as absent.
+   - Call `get_context` and select writing rules by `workbench`. Apply the Motion Context gate. If Off, ignore continuation stills and notes. If On, treat `keyframes.first` as absent.
    - Infer mode from remaining keyframes. Read mounted keyframe images that are still in use, then any useful reference images or video stills.
    - On a continuation clip the previous tail is a Shot 1 description aid, not a new first-frame picture.
 

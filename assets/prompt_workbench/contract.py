@@ -15,6 +15,7 @@ INPUTS = Path("/inputs")
 SKILL = Path("/skill")
 TOOLS = ("get_context", "read_skill")
 MAX_TEXT = 1024 * 1024
+MAX_PROMPT_CHARS = 65536
 # Keep match offsets in the original string. Unicode line separators can be
 # part of the draft itself, including inside JSON strings.
 FENCE_LINE = re.compile(r"(?:^|(?<=\r))[ \t]*(`{3,}|~{3,})([^\r\n]*)(?:\r\n?|\n|\Z)", re.MULTILINE)
@@ -76,6 +77,12 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
     data = json.loads(read_text(path))
     if not isinstance(data, dict) or data.get("version") != 3 or not isinstance(data.get("assets"), list):
         raise ValueError("unsupported context manifest")
+    workbench = data.get("workbench")
+    if workbench == "director":
+        if not isinstance(data.get("director"), dict) or data["director"].get("task") not in ("plan", "refine"):
+            raise ValueError("invalid Director task")
+    elif workbench != "prompt" or "director" in data:
+        raise ValueError("invalid workbench")
     seen = {}
     for index, asset in enumerate(data["assets"], 1):
         if not isinstance(asset, dict) or not isinstance(asset.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", asset["id"]):
@@ -127,10 +134,18 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
         elif entry["kind"] != "audio" or inspection != {"type": "none"}:
             raise ValueError("invalid reference type")
     motion = data.get("motion", {})
-    if bool(motion.get("stills")) != bool(motion.get("present")):
+    if not isinstance(motion, dict) or bool(motion.get("stills")) != bool(motion.get("present")):
         raise ValueError("motion presence mismatch")
+    if "previous_prompt" in motion:
+        previous = motion["previous_prompt"]
+        if workbench != "prompt" or motion.get("present") is not True:
+            raise ValueError("previous prompt requires a Prompt Workbench continuation")
+        if not isinstance(previous, str) or not previous.strip() or len(previous) > MAX_PROMPT_CHARS:
+            raise ValueError("invalid previous prompt")
+    if workbench == "prompt" and any(key in motion for key in ("notes", "audio_notes", "audio_continuity")):
+        raise ValueError("unexpected motion notes")
     for frame in motion.get("stills", []):
-        link(frame["asset_id"], "motion", "motion", motion["notes"])
+        link(frame["asset_id"], "motion", "motion", motion["notes"] if workbench == "director" else "")
     if linked != set(seen):
         raise ValueError("unassociated attachment")
     return data
@@ -174,6 +189,6 @@ def final_response(value: str, director: bool = False) -> str:
         size = len(content.encode("utf-8"))
         if size > 256 * 1024:
             raise DirectorBudgetError(f"Director response is {size} UTF-8 bytes; the output limit is 262144 bytes.")
-    elif len(content) > 65536:
+    elif len(content) > MAX_PROMPT_CHARS:
         raise WorkbenchResponseError("length")
     return content

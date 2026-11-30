@@ -160,14 +160,6 @@
             "max": 240
           }
         ],
-        "motion_notes": [
-          "STRING",
-          {
-            "default": "",
-            "socketless": true,
-            "multiline": true
-          }
-        ],
         "reference_notes": [
           "STRING",
           {
@@ -240,14 +232,6 @@
             "default": true,
             "socketless": true
           }
-        ],
-        "motion_audio_notes": [
-          "STRING",
-          {
-            "default": "",
-            "socketless": true,
-            "multiline": true
-          }
         ]
       },
       "hidden": {
@@ -268,7 +252,6 @@
         "skill",
         "context_length",
         "audio_context_length",
-        "motion_notes",
         "reference_notes",
         "trigger_words",
         "requirements",
@@ -280,8 +263,7 @@
         "context_latent",
         "vae",
         "prepare_job",
-        "motion_enabled",
-        "motion_audio_notes"
+        "motion_enabled"
       ],
       "hidden": [
         "unique_id",

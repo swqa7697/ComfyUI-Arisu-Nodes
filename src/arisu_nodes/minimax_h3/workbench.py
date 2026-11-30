@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from PIL import Image
 
+from ..common.media import MediaRef
 from ..worker import worker_command, worker_environment
 from .agent_docker import ASSETS, AgentBusy, DockerAgents
 from .core import (
@@ -96,6 +97,8 @@ class Generation:
     resources: Optional[ResourceBundle] = None
     settings: Optional[VideoSettings] = None
     motion: List[Dict[str, Any]] = field(default_factory=list)
+    motion_source: Optional[MediaRef] = None
+    previous_prompt: Optional[str] = None
     roots: Dict[str, str] = field(default_factory=dict)
     queue_finished: Optional[Callable[[], bool]] = None
     generation_started: Optional[float] = None
@@ -177,7 +180,6 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
             if film["min_seconds"] <= seconds <= film["max_seconds"]:
                 frames = segment_frames(seconds, film["min_seconds"], film["max_seconds"])
     duration = frames / FPS if frames else None
-    audio_notes = job.options["motion_audio_notes"] if present else ""
     if frames is not None and frames <= overlap + CLIP_FRAME_STEP:
         raise ValueError("the overlap and tail trim leave no delivered frames")
     delivered = (frames - overlap - CLIP_FRAME_STEP) / FPS if frames else None
@@ -200,7 +202,7 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
     attached = []
     notes = {**director_notes, **{entry["id"]: entry["note"] for entry in references}}
     for index, asset in enumerate(assets):
-        note = job.options["motion_notes"] if asset["role"] == "motion" else notes.get(asset.get("resource_id"), "")
+        note = "" if asset["role"] == "motion" else notes.get(asset.get("resource_id"), "")
         attached.append({**asset, "path": "/inputs/" + asset["file"], "attachment_index": index + 1, "note": note})
     motion = {
         "present": present,
@@ -209,16 +211,16 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
         "tail_trim_frames": CLIP_FRAME_STEP,
         "sample_duration_seconds": duration,
         "delivered_duration_seconds": delivered,
-        "notes": job.options["motion_notes"] if present else "",
-        "audio_notes": audio_notes,
         "stills": [{"asset_id": asset["id"], "timestamp": asset.get("timestamp")} for asset in job.motion],
     }
-    if audio_notes.strip():
-        motion["audio_continuity"] = (
-            "Continue the previous segment's described sound, including background music, unless the requirements explicitly request a change."
-        )
+    if job.director:
+        # Existing Director writing skills receive their original motion fields.
+        motion.update(notes="", audio_notes="")
+    elif present and job.previous_prompt is not None:
+        motion["previous_prompt"] = job.previous_prompt
     return {
         "version": 3,
+        "workbench": "director" if job.director else "prompt",
         "duration_seconds": duration,
         "frame_count": frames,
         "aspect_ratio": aspect,

@@ -46,15 +46,20 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
     prompt["w"]["inputs"].update(motion_notes="camera turns", motion_audio_notes=["s", 0])
     disabled_graph = preparation_graph(prompt, "w", False)
     assert set(disabled_graph) == {"w"} and disabled_graph["w"]["inputs"] == {"finalized_prompt": "keep"}
-    prompt["w"]["inputs"]["motion_audio_notes"] = "distant piano"
     assert workbench_options({})["motion_enabled"] is True
-    disabled = workbench_options({"motion_enabled": False, "motion_notes": 123, "motion_audio_notes": 123})
-    assert disabled["motion_notes"] == disabled["motion_audio_notes"] == ""
+    stale = {
+        "motion_notes": "old observation",
+        "motion_audio_notes": "old sound",
+        "previous_prompt": "from client",
+        "workbench": "director",
+    }
+    assert workbench_options(stale).keys().isdisjoint(stale)
     for invalid in ("false", 0, None):
         with pytest.raises(ValueError, match="motion_enabled"):
             workbench_options({"motion_enabled": invalid})
     selected = preparation_graph(prompt, "w")
     assert set(selected) == {"w", "l", "v"}
+    assert selected["w"]["inputs"].keys().isdisjoint({"motion_notes", "motion_audio_notes"})
     selected["w"]["inputs"]["prepare_job"] = "not persisted"
     assert "prepare_job" not in prompt["w"]["inputs"]
     for forbidden in ("KSampler", "SaveImage", "ArisuMiniMaxH3PromptWorkbench"):
@@ -106,7 +111,6 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
         {"audio_context_length": True},
         {"reference_notes": {"x": 2}},
         {"requirements": "\x00"},
-        {"motion_audio_notes": 123},
     ):
         with pytest.raises(ValueError):
             workbench_options(invalid)
@@ -693,6 +697,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     (root / "unlisted.png").write_bytes(original)
     manifest = {
         "version": 3,
+        "workbench": "prompt",
         "requirements": "selected shot",
         "assets": [
             {
@@ -712,7 +717,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     (root / "context.json").write_text(json.dumps(manifest))
     context = module.respond({"method": "tools/call", "params": {"name": "get_context", "arguments": {}}}, root, skill)
     data = json.loads(context["content"][0]["text"])
-    assert data["requirements"] == "selected shot" and data["assets"][0]["path"] == "/inputs/image.webp"
+    assert data["workbench"] == "prompt" and data["requirements"] == "selected shot" and data["assets"][0]["path"] == "/inputs/image.webp"
     assert all(block["type"] == "text" for block in context["content"])
     assert module.call("read_skill", {"path": "SKILL.md"}, root, skill)["content"][0]["text"] == "Use the selected H3 grammar."
     assert not gate.authorize("image", {"path": "/inputs/image.webp"}, root, skill)
@@ -787,6 +792,22 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         invalid["assets"][0].update(change)
         (root / "context.json").write_text(json.dumps(invalid))
         assert module.respond({"method": "tools/call", "params": {"name": "get_context", "arguments": {}}}, root, skill)["isError"]
+    # A shared custom writing document can branch on the host's identity, for both Director operations.
+    for task in ("plan", "refine"):
+        director = {**manifest, "workbench": "director", "director": {"task": task}}
+        (root / "context.json").write_text(json.dumps(director))
+        assert contract.context(root)["workbench"] == "director"
+        assert module.call("read_skill", {"path": "SKILL.md"}, root, skill)["content"][0]["text"] == "Use the selected H3 grammar."
+    for changes in (
+        {"workbench": "unknown"},
+        {"workbench": "director"},
+        {"director": {"task": "plan"}},
+        {"motion": {"present": False, "stills": [], "previous_prompt": "unrelated"}},
+        {"workbench": "director", "director": {"task": "refine"}, "motion": {"previous_prompt": "unrelated"}},
+    ):
+        (root / "context.json").write_text(json.dumps({**manifest, **changes}))
+        with pytest.raises(ValueError):
+            contract.context(root)
     (root / "context.json").write_text(json.dumps(manifest))
 
     # Container validation accepts the enlarged image budget, including its exact boundary.

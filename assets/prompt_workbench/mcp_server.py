@@ -36,7 +36,7 @@ def respond(message: Dict[str, Any], root: Path = ROOT, skill: Path = SKILL) -> 
             "tools": [
                 {
                     "name": "get_context",
-                    "description": "Read duration, aspect, requirements, trigger words, keyframes, grouped references, and motion stills.",
+                    "description": "Read the workbench identity, task settings, references, motion stills, and available continuation context.",
                     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
                 },
                 {

@@ -1455,8 +1455,9 @@ def _prepare_workbench_motion(owner: Workbench, job: Generation, context_latent:
         raise MotionFootageError("motion context contains empty dimensions or non-finite values")
     digest = hashlib.sha256(tail.detach().float().cpu().contiguous().numpy().tobytes()).hexdigest()
     if job.cpu_context:
-        from .workbench_execution import vae_identity
+        from .workbench_execution import vae_identity, verify_motion_prompt
 
+        verify_motion_prompt(job)
         if vae_identity(job) != job.vae_revision:
             raise PreparationError("video VAE changed during preparation; generate again")
     key = motion_key(job, tail.shape, job.vae_revision + digest)
@@ -1508,14 +1509,12 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
                 io.String.Input("skill", default="bundled:with-ref", socketless=True),
                 io.Combo.Input("context_length", options=list(MOTION_WINDOWS), default="22", socketless=True),
                 io.Int.Input("audio_context_length", default=24, min=0, max=240, socketless=True),
-                io.String.Input("motion_notes", default="", multiline=True, socketless=True),
                 io.String.Input("reference_notes", default="{}", socketless=True),
                 io.String.Input("trigger_words", default="", socketless=True),
                 io.String.Input("requirements", default="", multiline=True, socketless=True),
                 io.String.Input("finalized_prompt", default="", multiline=True, socketless=True),
                 io.String.Input("prepare_job", default="", optional=True, socketless=True),
                 io.Boolean.Input("motion_enabled", default=True, optional=True, socketless=True),
-                io.String.Input("motion_audio_notes", default="", optional=True, multiline=True, socketless=True),
             ],
             outputs=[io.String.Output("prompt")],
         )
@@ -1539,7 +1538,6 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
         skill: str,
         context_length: str,
         audio_context_length: int,
-        motion_notes: str,
         reference_notes: str,
         trigger_words: str,
         requirements: str,
@@ -1550,7 +1548,6 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
         vae: Optional[comfy.sd.VAE] = None,
         prepare_job: str = "",
         motion_enabled: bool = True,
-        motion_audio_notes: str = "",
     ) -> io.NodeOutput:
         """Return finalized text; an authorized queue request may prepare context only."""
         if not prepare_job:

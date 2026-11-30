@@ -9,4 +9,4 @@
 - Hard cuts preferred. Soft transitions only on explicit request.
 - Camera language must use the official motion-type + amplitude + speed forms written as natural English inside the shot.
 - LoRA trigger words: place at the very start of `integrated_multimodal_description` (lead with the trigger).
-- H3 Motion Context is opt-in by `motion.present` in MCP. Continuation rules live in `motion-context.md`. Read the ordered stills with the visual notes in `motion.notes`. Continue the sounds described in `motion.audio_notes` unless the brief explicitly changes them. On a continuation clip, treat `keyframes.first` as absent; `keyframes.last` may stay.
+- When `motion.present` is true, read the ordered stills and apply the sound guidance for this `workbench` in `motion-context.md`. Treat `keyframes.first` as absent on a continuation. `keyframes.last` may stay.

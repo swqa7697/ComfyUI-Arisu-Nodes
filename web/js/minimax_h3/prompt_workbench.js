@@ -17,14 +17,12 @@ const FIELDS = [
   'skill',
   'context_length',
   'audio_context_length',
-  'motion_notes',
   'reference_notes',
   'trigger_words',
   'requirements',
   'finalized_prompt',
   'prepare_job',
   'motion_enabled',
-  'motion_audio_notes',
 ];
 
 const STYLE = `
@@ -56,8 +54,7 @@ const STYLE = `
 .arisu-workbench .context summary{cursor:pointer;color:var(--label);padding:2px 0 6px;}
 .arisu-workbench .context summary:focus-visible{outline-offset:-2px;}
 .arisu-workbench .motion{border:1px solid var(--line);margin:0;padding:8px;border-radius:4px;background:color-mix(in srgb,var(--surface) 65%,var(--panel));
- display:flex;flex-direction:column;gap:6px;}.arisu-workbench .motion label:not(.field){display:grid;grid-template-columns:1fr 90px;gap:8px;align-items:center;}
-.arisu-workbench .motion textarea{min-height:64px;}
+ display:flex;flex-direction:column;gap:6px;}.arisu-workbench .motion label{display:grid;grid-template-columns:1fr 90px;gap:8px;align-items:center;}
 .arisu-workbench .generation-fields{border:0;margin:0;display:flex;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:auto;padding:2px 4px 4px;scrollbar-width:thin;}
 .arisu-workbench .footer{flex-shrink:0;}.arisu-workbench fieldset:disabled{opacity:.6;}
 .arisu-workbench .references{border:1px solid var(--line);padding:8px;border-radius:4px;background:var(--surface);display:flex;flex-direction:column;gap:6px;max-height:210px;overflow:auto;}
@@ -207,17 +204,10 @@ function generate(node) {
     const snapshot = sourceSnapshot(node);
     const prompt = captureWorkbenchPrompt(node);
     const options = Object.fromEntries(
-      [
-        'agent',
-        'skill',
-        'context_length',
-        'audio_context_length',
-        'motion_notes',
-        'motion_audio_notes',
-        'trigger_words',
-        'requirements',
-        'motion_enabled',
-      ].map((name) => [name, value(node, name)]),
+      ['agent', 'skill', 'context_length', 'audio_context_length', 'trigger_words', 'requirements', 'motion_enabled'].map((name) => [
+        name,
+        value(node, name),
+      ]),
     );
     options.reference_notes = notes(node);
     options.source_id = snapshot.sourceId;
@@ -286,8 +276,6 @@ function render(node) {
       ]),
       el('label', {}, [el('span', { textContent: 'Audio Frames' }), audio]),
       el('div', { className: 'hint', textContent: 'Frames at 24 fps · audio 0 follows video' }),
-      textField('motion_notes', 'Visual Notes', true, 'Describe the previous action and camera movement…'),
-      textField('motion_audio_notes', 'Audio Notes', true, 'Describe the music, voices, and ambience to continue…'),
     ],
   );
   const motionToggle = el('input', {
@@ -522,13 +510,15 @@ app.registerExtension({
     chain('onConfigure', function (info) {
       const size = info?.size ?? this.size;
       const savedSize = size ? [...size] : null;
-      const enabled = widget(this, 'motion_enabled');
-      if (enabled && Array.isArray(info?.widgets_values) && typeof info.widgets_values[this.widgets.indexOf(enabled)] !== 'boolean') {
-        enabled.value = true;
-      }
-      const audioNotes = widget(this, 'motion_audio_notes');
-      if (audioNotes && Array.isArray(info?.widgets_values) && typeof info.widgets_values[this.widgets.indexOf(audioNotes)] !== 'string') {
-        audioNotes.value = '';
+      const values = info?.widgets_values;
+      // A legacy positional save has prepare_job (text) in today's motion_enabled slot.
+      // Its visual notes preceded the four saved text fields, and its switch was optional.
+      if (Array.isArray(values) && typeof values[9] === 'string') {
+        const named = info.widgets_values_named;
+        for (const [offset, name] of ['reference_notes', 'trigger_words', 'requirements', 'finalized_prompt'].entries()) {
+          widget(this, name).value = named?.[name] ?? values[5 + offset];
+        }
+        widget(this, 'motion_enabled').value = named?.motion_enabled ?? values[10] ?? true;
       }
       const state = nodes.get(this);
       if (!state) return;

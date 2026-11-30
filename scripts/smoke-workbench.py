@@ -72,8 +72,9 @@ with Runtime(agent):
     assert all(block['type'] == 'text' for message in messages[2:] for block in message['result']['content'])
     metadata = json.loads(messages[2]['result']['content'][0]['text'])
     assert metadata['assets'][0]['path'] == '/inputs/pixel.webp'
-    assert metadata['motion']['audio_notes'] == 'wind and a quiet piano score'
-    assert metadata['assets'][-1]['note'] == metadata['motion']['notes'] == 'continue a slow dolly'
+    assert metadata['workbench'] == 'prompt'
+    assert metadata['motion']['previous_prompt'] == 'A slow dolly through the trees. Wind rises over a quiet piano score.'
+    assert metadata['assets'][-1]['note'] == ''
     assert contained_file(pathlib.Path('/inputs'), 'pixel.webp').read_bytes() == pathlib.Path('/inputs/pixel.webp').read_bytes()
     names = ('mcp__workbench__get_context','mcp__workbench__read_skill','view_image','apply_patch','Bash') if agent == 'codex' else ('workbench__get_context','workbench__read_skill','read_file','edit_file','bash')
     cases = [(names[0],{},True),(names[1],{'path':'SKILL.md'},True),(names[2],{'path':'/inputs/pixel.webp'},False),
@@ -120,6 +121,7 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
     asset = {"id": "pixel", "file": "pixel.webp", "mime": "image/webp", "role": "reference", "path": "/inputs/pixel.webp"}
     manifest = {
         "version": 3,
+        "workbench": "prompt",
         "duration_seconds": 6,
         "frame_count": 144,
         "aspect_ratio": "16:9",
@@ -128,7 +130,7 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
         "assets": [asset] if images else [],
         "keyframes": {"first": None, "last": None},
         "references": [],
-        "motion": {"present": False, "stills": [], "notes": "", "audio_notes": ""},
+        "motion": {"present": False, "stills": []},
     }
     if images:
         for identifier, role in (
@@ -170,9 +172,7 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
         manifest["motion"] = {
             "present": True,
             "stills": [{"asset_id": "motion", "timestamp": 0}],
-            "notes": "continue a slow dolly",
-            "audio_notes": "wind and a quiet piano score",
-            "audio_continuity": "Continue the described sounds and score unless the requirements explicitly change them.",
+            "previous_prompt": "A slow dolly through the trees. Wind rises over a quiet piano score.",
             "context_length": 5,
             "audio_context_length": 0,
             "sample_duration_seconds": 6,
@@ -181,8 +181,6 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
     for index, asset in enumerate(manifest["assets"], 1):
         resource_id = "reference" if asset["id"] == "pixel" else asset["id"]
         note = next((r["note"] for r in manifest["references"] if r["id"] == resource_id), "")
-        if asset["role"] == "motion":
-            note = manifest["motion"]["notes"]
         asset.update(attachment_index=index, width=96, height=96, resource_id=resource_id, note=note)
     (directory / "context.json").write_text(json.dumps(manifest))
     return directory

@@ -1000,6 +1000,7 @@ def validate_bundle(bundle: ResourceBundle):
 
 # Prompt Workbench contracts contain descriptions only; authorization and I/O stay in services.
 WORKBENCH_ID = "ArisuMiniMaxH3PromptWorkbench"
+MAX_PROMPT_CHARS = 65536
 MOTION_WINDOWS = ("22", "5", "39", "56")
 MOTION_SAMPLE_LIMIT = 10
 MOTION_SAMPLE_STRIDE = FPS // 2
@@ -1042,7 +1043,7 @@ def finalized_markdown(text: str) -> str:
     content = match[1] if match else ""
     if not content.strip() or "```" in content or re.search(r"(?:^|(?<=\r))[ \t]*~{3,}", content, re.MULTILINE):
         raise ValueError("agent must return one nonempty fenced markdown block")
-    if len(content) > 65536:
+    if len(content) > MAX_PROMPT_CHARS:
         raise ValueError("agent prompt is too large")
     return content
 
@@ -1054,14 +1055,10 @@ def workbench_options(value: Any) -> Dict[str, Any]:
     enabled = value.get("motion_enabled", True)
     if type(enabled) is not bool:
         raise ValueError("invalid motion_enabled")
-    if not enabled:
-        value = {**value, "motion_notes": "", "motion_audio_notes": ""}
     result = {"motion_enabled": enabled}
     for key, default, limit in (
         ("agent", "codex", 16),
         ("skill", "bundled:with-ref", 160),
-        ("motion_notes", "", 16384),
-        ("motion_audio_notes", "", 16384),
         ("trigger_words", "", 16384),
         ("requirements", "", 32768),
         ("source_id", "", 256),
@@ -1146,11 +1143,12 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
     inputs = root.get("inputs", {})
     if not isinstance(inputs, dict):
         raise TypeError("invalid node inputs")
+    # Older workflows can still submit the removed note fields, including links.
+    inputs.pop("motion_notes", None)
+    inputs.pop("motion_audio_notes", None)
     if not motion_enabled or not all(name in inputs for name in ("context_latent", "vae")):
         inputs.pop("context_latent", None)
         inputs.pop("vae", None)
-        inputs.pop("motion_notes", None)
-        inputs.pop("motion_audio_notes", None)
     for name, types in expected.items():
         if name in inputs and follow(inputs[name]) not in types:
             raise ValueError("unsupported source for " + name)
