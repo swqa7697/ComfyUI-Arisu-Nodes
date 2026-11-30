@@ -70,7 +70,7 @@ function addSocket(node, name) {
   });
 }
 
-function applyCount(node, count) {
+function applyCount(node, count, width) {
   const widgets = fieldWidgets(node);
   const clamped = Math.min(Math.max(1, count), widgets.length);
   node.properties[COUNT_PROPERTY] = clamped;
@@ -81,7 +81,8 @@ function applyCount(node, count) {
     if (hidden) removeSocket(node, widget.name);
     else addSocket(node, widget.name);
   }
-  node.setSize(node.computeSize());
+  const [fitWidth, height] = node.computeSize();
+  node.setSize([width ?? fitWidth, height]);
   node.setDirtyCanvas(true, true);
 }
 
@@ -94,8 +95,8 @@ app.registerExtension({
     nodeType.prototype.onNodeCreated = function () {
       onNodeCreated?.apply(this, arguments);
       addButtonRow(this, [
-        { label: '+ Field', onClick: () => applyCount(this, currentCount(this) + 1) },
-        { label: '- Field', onClick: () => applyCount(this, currentCount(this) - 1) },
+        { label: '+ Field', onClick: () => applyCount(this, currentCount(this) + 1, this.size[0]) },
+        { label: '- Field', onClick: () => applyCount(this, currentCount(this) - 1, this.size[0]) },
       ]);
       applyCount(this, 1);
     };

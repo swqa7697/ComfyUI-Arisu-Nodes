@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Prevent repeated activity updates from interrupting long Workbench jobs, preserve large writing references for Grok, and report provider errors when generation fails.
 - Load MiniMax H3 checkpoints with stacked PDD output heads in native mode when the installed ComfyUI loader supports them.
+- Preserve Path Builder's width when adding or removing a field.
 
 ## [1.3.2] - 2026-10-12
 

@@ -105,15 +105,16 @@ test('workflow loads restore independent saved sizes after widget hiding and fro
   });
   path.computeSize = () => [300, 60 + 24 * path.widgets.filter((widget) => !widget.hidden).length];
   Path.prototype.onNodeCreated.call(path);
-  const compact = [...path.size];
+  const compactHeight = path.size[1];
   Path.prototype.onConfigure.call(path, { size: [600, 400] });
   finishLoad(path);
   assert.deepEqual(path.size, [600, 400]);
   const row = path.widgets.at(-1);
   row.mouse({ type: 'pointerdown' }, [20, 0], path);
-  assert.deepEqual(path.size, [300, compact[1] + 24]);
+  assert.deepEqual(path.size, [600, compactHeight + 24]);
+  path.setSize([250, path.size[1]]);
   row.mouse({ type: 'pointerdown' }, [path.size[0] - 20, 0], path);
-  assert.deepEqual(path.size, compact);
+  assert.deepEqual(path.size, [250, compactHeight]);
 
   // The pack-wide hook also covers nodes with no other frontend extension.
   const Plain = { prototype: {} };
