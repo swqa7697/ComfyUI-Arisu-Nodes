@@ -81,7 +81,6 @@ class Generation:
     selection: Dict[str, Any]
     directory: Path
     graph: Dict[str, Any]
-    tail_trim_frames: int = 0
     preparation_deadline: float = field(default_factory=lambda: time.monotonic() + PREPARATION_TIMEOUT)
     cancelled: threading.Event = field(default_factory=threading.Event)
     prepared: threading.Event = field(default_factory=threading.Event)
@@ -179,9 +178,9 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
                 frames = segment_frames(seconds, film["min_seconds"], film["max_seconds"])
     duration = frames / FPS if frames else None
     audio_notes = job.options["motion_audio_notes"] if present else ""
-    if frames is not None and frames <= overlap + job.tail_trim_frames:
+    if frames is not None and frames <= overlap + CLIP_FRAME_STEP:
         raise ValueError("the overlap and tail trim leave no delivered frames")
-    delivered = (frames - overlap - job.tail_trim_frames) / FPS if frames else None
+    delivered = (frames - overlap - CLIP_FRAME_STEP) / FPS if frames else None
     director_notes = {a["id"]: a.get("note", "") for a in job.director.document["assets"]} if job.director else {}
     references = []
     for item in resources.images + resources.videos + resources.audios:
@@ -207,7 +206,7 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
         "present": present,
         "context_length": job.options["context_length"],
         "audio_context_length": job.options["audio_context_length"],
-        "tail_trim_frames": job.tail_trim_frames,
+        "tail_trim_frames": CLIP_FRAME_STEP,
         "sample_duration_seconds": duration,
         "delivered_duration_seconds": delivered,
         "notes": job.options["motion_notes"] if present else "",
@@ -249,12 +248,6 @@ class Workbench:
     ) -> Generation:
         """Reserve the shared agent guard and issue a fresh preparation capability."""
         options = workbench_options(options)
-        if director:
-            drop = director.document["film"].get("geiru_drop", False)
-        else:
-            drop = context_inputs(graph, node_id, {}, ("geiru_drop",)).get("geiru_drop", False)
-        if type(drop) is not bool:
-            raise ValueError("geiru_drop needs a Boolean value")
         if options["skill"] not in skill_catalog(self.directory) or (options["skill"] == DIRECTOR_SKILL and not director):
             raise ValueError("selected skill is unavailable")
         # Let discovery finish, then reserve without another poll taking the guard.
@@ -289,7 +282,6 @@ class Workbench:
                 provider["selection"].copy(),
                 destination,
                 graph,
-                tail_trim_frames=CLIP_FRAME_STEP if drop else 0,
                 director=director,
             )
             if not director:

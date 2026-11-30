@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Use stills from the previous clip’s final five seconds and separate visual and audio notes to guide Prompt Workbench continuations. Account for the optional 17-frame Geiru drop when timing dialogue and action.
+- Use stills from the previous clip’s final five seconds and separate visual and audio notes to guide Prompt Workbench continuations. Prompt Workbench and Director Workbench both reserve the final 17 frames of each clip when timing dialogue and action.
 - Allow Workbench agents up to 60 minutes to generate a draft after input preparation. Identify outdated agent images before generation and show which provider needs **Update CLI**.
 
 ### Fixed

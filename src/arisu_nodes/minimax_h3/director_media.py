@@ -36,7 +36,7 @@ _MAX_TAKE_FRAMES = frames_for_duration(150)
 
 
 def director_video_path(take: str, video: str, project: str) -> str:
-    """Name one saved Director video in the legacy or project layout."""
+    """Locate the saved video in the default or project take directory."""
     if not all(isinstance(value, str) for value in (take, video, project)) or not _TAKE_VIDEO.fullmatch(video):
         raise ValueError("invalid Director take")
     directory = f"{relative_path(project)}/director/{take}" if project else f"arisu_director/{take}"
@@ -169,14 +169,14 @@ def validate_draft_media(document: Dict[str, Any], result: Dict[str, Any], task:
         prompt_tags(segment["prompt"], segment["id"], active, mode)
 
 
-def render_outputs(text: str, roots: Mapping[str, str]) -> Tuple[str, VideoSettings, ResourceBundle, bool]:
+def render_outputs(text: str, roots: Mapping[str, str]) -> Tuple[str, VideoSettings, ResourceBundle]:
     """Emit a consistent snapshot, taking soundtrack ordinals from real source streams."""
     document = parse_document(text)
     segment, settings, bundle = segment_snapshot(document)
     active = _resolve(bundle, roots, settings.aspect_ratio, f"Segment {segment['id']}")
     # Capture associations before probing: a disappeared or silent soundtrack cannot silently retarget another Audio tag.
     prompt = prompt_tags(segment["prompt"], segment["id"], active, document["film"]["frame_picture_tags"])
-    return prompt, settings, active, document["film"]["geiru_drop"]
+    return prompt, settings, active
 
 
 def render_fingerprint(text: str, roots: Mapping[str, str]) -> str:

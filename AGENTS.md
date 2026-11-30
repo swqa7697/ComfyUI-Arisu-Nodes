@@ -145,7 +145,7 @@ The suite was pruned from 102 to 28 collected cases on 2026-09-07 (unit 78 → 1
 ## Node conventions (V3)
 
 - `node_id` is prefixed `Arisu` and globally unique across a ComfyUI install; category `Arisu Nodes/<Family>` (e.g. `Arisu Nodes/MiniMax H3`).
-- `define_schema` and `execute` are both `@classmethod`; input and output ids are unique.
+- `define_schema` and `execute` are both `@classmethod`; input and output ids are unique. Check published release tags before adding workflow compatibility. For unreleased ports, settings, or file layouts, update the implementation, examples, and tests directly. Add migration code only for a shipped contract or an explicitly requested migration.
 - Never define `NODE_CLASS_MAPPINGS`; ComfyUI checks V1 first and would skip the entrypoint.
 - Register every node in its family's `NODES` list (imported by the root `__init__.py`), add `web/docs/<node_id>/en.md`, and extend `EXPECTED_NODE_IDS` in `tests/comfyui/test_pack.py`.
 - **External dependencies and node ports.** When designing or implementing an Arisu Nodes feature that uses an external dependency, delegate operations the dependency already provides to its node or public API. For example, Director Workbench requires correctly wired Motion Context nodes and runs Save Latent alongside the video saver. When the user explicitly requests a node port, as with SelfLift, bring the requested implementation into the pack and adapt it. Keep pack-specific H3 math in `minimax_h3/core.py` and tensor operations in `minimax_h3/nodes.py` on public ComfyUI APIs. Never import private helpers from `comfy_extras/nodes_minimax_h3.py`.

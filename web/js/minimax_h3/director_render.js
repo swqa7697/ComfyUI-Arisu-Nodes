@@ -3,13 +3,13 @@ import { api } from '../../../../scripts/api.js';
 import { app } from '../../../../scripts/app.js';
 import { joinPath, resolveString } from '../common/prompt_paths.js';
 import { resourceId } from '../common/shared.js';
-import { readDocument, timing } from './director_document.js';
+import { readDocument, TAIL_TRIM_FRAMES, timing } from './director_document.js';
 import { executionNodes, executionTarget } from './settings_broadcast.js';
 
 const DIRECTOR = 'ArisuMiniMaxH3DirectorWorkbench';
 const ARISU_SAVER = 'ArisuSaveVideoSegment';
 const SAVERS = ['SaveVideo', ARISU_SAVER];
-const LEGACY = 'arisu_director';
+const DEFAULT_TAKE_ROOT = 'arisu_director';
 const active = new WeakMap();
 // Per node: take id -> the first artifact found missing ('video' or 'latent').
 const missingTakes = new WeakMap();
@@ -63,9 +63,8 @@ function revision(doc, segment) {
     aspect_ratio,
     megapixels,
     frame_picture_tags,
+    TAIL_TRIM_FRAMES,
   ];
-  // With no tail cut the footage and its saved revision are the same as in an older film.
-  if (doc.film.geiru_drop) fields.push(17);
   return JSON.stringify(canonical(fields));
 }
 
@@ -139,14 +138,12 @@ export function takeLocation(take) {
   const dir = String(video.subfolder ?? '');
   const suffix = `/director/${take.id}`;
   let project;
-  if (dir === `${LEGACY}/${take.id}`) project = '';
+  if (dir === `${DEFAULT_TAKE_ROOT}/${take.id}`) project = '';
   else if (dir.endsWith(suffix) && dir.length > suffix.length) project = dir.slice(0, -suffix.length);
   else return null;
   if (take.latent) {
     const { subfolder, filename, type } = take.latent;
-    const upstream = subfolder === dir && filename === 'clip_00001.safetensors';
-    const legacy = video.filename === 'clip.mp4' && subfolder === `${dir}/clip.arisu` && filename === 'latent.safetensors';
-    if (type !== 'output' || (!upstream && !legacy)) return null;
+    if (type !== 'output' || subfolder !== dir || filename !== 'clip_00001.safetensors') return null;
   }
   return { project, dir };
 }
@@ -155,7 +152,6 @@ async function inspect(take, location = takeLocation(take)) {
   if (!location) throw Object.assign(new Error('Saved outputs do not belong to this take.'), { terminal: true });
   const query = new URLSearchParams({ take: take.id, video: take.video.filename });
   if (location.project) query.set('project', location.project);
-  if (take.latent) query.set('latent', `${take.latent.subfolder}/${take.latent.filename}`.slice(location.dir.length + 1));
   return request(`/arisu/resources/director-take?${query}`);
 }
 
@@ -220,7 +216,7 @@ function linked(input, source, slot) {
   return Array.isArray(input) && String(input[0]) === source && input[1] === slot;
 }
 
-function chain(graph, director, node, film) {
+function chain(graph, director, node) {
   const unique = (type) => {
     const matches = Object.entries(graph).filter(([, item]) => item.class_type === type);
     if (matches.length !== 1) throw new Error(`Use the Director workflow with one ${type}.`);
@@ -243,9 +239,8 @@ function chain(graph, director, node, film) {
   const drop = graph[motion].inputs.geiru_drop ?? false;
   const control = Array.isArray(drop) && drop[1] === 0 ? graph[drop[0]] : null;
   const dropValue = control?.class_type === 'PrimitiveBoolean' ? control.inputs.value : drop;
-  if (!linked(drop, director, 3) && dropValue !== (film.geiru_drop ?? false))
-    throw new Error('Connect Director’s geiru_drop output to Motion Context so Film Setup and the rendered tail agree.');
-  if ((graph[trim].inputs.geiru_drop ?? 0) !== (film.geiru_drop ? 17 : 0)) wire(trim, 'geiru_drop', motion, 3);
+  if (dropValue !== true) throw new Error('Enable geiru_drop on Motion Context to match Director’s 17-frame tail trim.');
+  if (graph[trim].inputs.geiru_drop !== TAIL_TRIM_FRAMES) wire(trim, 'geiru_drop', motion, 3);
   const video = unique('CreateVideo');
   const savers = Object.keys(graph).filter((id) => {
     const link = graph[id].inputs?.video;
@@ -306,7 +301,7 @@ function chain(graph, director, node, film) {
   return { motion, loader, saveLatent, saveVideo, saver: graph[saveVideo].class_type };
 }
 
-/** The project of an Arisu saver, read before the run; the stock saver and a blank project keep the legacy layout. */
+/** The project of an Arisu saver, read before the run; the stock saver and a blank project use the default take directory. */
 function projectOf(graph, ids) {
   if (ids.saver !== ARISU_SAVER) return '';
   const project = resolveString(graph, graph[ids.saveVideo].inputs.project_prefix);
@@ -315,7 +310,7 @@ function projectOf(graph, ids) {
   return project.value;
 }
 
-function configureMotion(graph, ids, segment, previous, base = LEGACY) {
+function configureMotion(graph, ids, segment, previous, base = DEFAULT_TAKE_ROOT) {
   Object.assign(graph[ids.loader].inputs, {
     latent_path: previous ?? base,
     clip_index: previous ? 1 : 0,
@@ -344,7 +339,7 @@ export function installDirectorQueue(views) {
       const doc = readDocument(input.inputs.film_json);
       const segment = doc.segments.find((item) => item.id === doc.selected);
       if (!segment) continue;
-      const ids = chain(prompt.output, String(id), node, doc.film);
+      const ids = chain(prompt.output, String(id), node);
       const previous = segment.transition === 'continuation' ? await verifiedPredecessor(node, doc, segment.id) : null;
       configureMotion(prompt.output, ids, segment, previous);
     }
@@ -497,7 +492,7 @@ export async function renderSegments(node, document, remaining, onProgress = () 
     if (graph[director]?.class_type !== DIRECTOR) throw new Error('The selected Director node is absent from this workflow.');
     const directorMetadata = workflowNode(workflow, director);
     const seedHandlers = captureSeedHandlers(prompt);
-    const ids = chain(graph, String(director), node, doc.film);
+    const ids = chain(graph, String(director), node);
     const projectPrefix = projectOf(graph, ids);
     for (const [index, segment] of doc.segments.entries()) {
       if (index < start || (!remaining && index !== start)) continue;
@@ -512,12 +507,12 @@ export async function renderSegments(node, document, remaining, onProgress = () 
         ({ project } = await request(`/arisu/resources/director-project?${query}`));
       }
       const id = resourceId();
-      const prefix = joinPath([project ? `${project}/director` : LEGACY, id, 'clip']);
+      const prefix = joinPath([project ? `${project}/director` : DEFAULT_TAKE_ROOT, id, 'clip']);
       const predecessor = previous ? currentTake(node, doc, index - 1).id : null;
       const snapshotRevision = revision(doc, segment);
       if (snapshotRevision === null) throw new Error(`Segment ${segment.id} needs a generation length within the film limits.`);
       graph[director].inputs.film_json = JSON.stringify({ ...doc, selected: segment.id });
-      configureMotion(graph, ids, segment, previous, project ? `${project}/director` : LEGACY);
+      configureMotion(graph, ids, segment, previous, project ? `${project}/director` : DEFAULT_TAKE_ROOT);
       const identity = {
         uid: segment.uid ?? renderTake(node, segment.id, segment.uid)?.identity?.uid ?? resourceId(),
         order: index + 1,

@@ -100,12 +100,16 @@ def inspect_render_recovery(page: Page, director_id: str, server: FixtureServer)
         director_id: node("ArisuMiniMaxH3DirectorWorkbench"),
         "hybrid": node("ArisuMiniMaxH3HybridToVideo", prompt=[director_id, 0], video_settings=[director_id, 1], resources=[director_id, 2]),
         loader: node("MiniMaxH3MotionContextLoadLatent"),
-        "motion": node("MiniMaxH3MotionContext", context_latent=[loader, 0], conditioning=["hybrid", 0], latent=["hybrid", 1]),
+        "motion": node(
+            "MiniMaxH3MotionContext", context_latent=[loader, 0], conditioning=["hybrid", 0], latent=["hybrid", 1], geiru_drop=True
+        ),
         "sampler": node("KSampler", positive=["motion", 0], latent_image=["hybrid", 1]),
         latent: node("MiniMaxH3MotionContextSaveLatent", latent=["sampler", 0]),
         "picture": node("VAEDecode", samples=["sampler", 0]),
         "sound": node("VAEDecodeAudio", samples=["sampler", 0]),
-        "trim": node("MiniMaxH3MotionContextTrim", images=["picture", 0], audio=["sound", 0], trim_frames=["motion", 1]),
+        "trim": node(
+            "MiniMaxH3MotionContextTrim", images=["picture", 0], audio=["sound", 0], trim_frames=["motion", 1], geiru_drop=["motion", 3]
+        ),
         "video": node("CreateVideo", images=["trim", 0], audio=["trim", 1]),
         save: node("SaveVideo", video=["video", 0]),
     }
@@ -211,36 +215,12 @@ def inspect_render_recovery(page: Page, director_id: str, server: FixtureServer)
             [director_id, save],
         )
         assert len(normal_runs) == 1 and normal_runs[0]["latent_path"] == jobs[2]["previous"]["latent_path"]
-        # Reopen a legacy graph with both old motion wires. Only those Director inputs should disappear.
+        # Resume the continuation from the take recorded in the saved workflow.
         page.evaluate(
-            """async id => {
-                const app = window.comfyAPI.app.app, graph = app.graph, director = graph.getNodeById(id);
-                class LegacyMotion extends LGraphNode {
-                    constructor() {
-                        super();
-                        this.addOutput('latent', 'LATENT'); this.addOutput('vae', 'VAE');
-                        this.addInput('samples', 'LATENT'); this.addInput('prompt', 'STRING');
-                    }
-                }
-                LiteGraph.registerNodeType('FixtureDirectorLegacyMotion', LegacyMotion);
-                const add = () => {
-                    const n = LiteGraph.createNode('FixtureDirectorLegacyMotion');
-                    n.pos = [-1000, -1000]; graph.add(n); return n;
-                };
-                const source = add(), sink = add();
-                director.addInput('context_latent', 'LATENT'); director.addInput('vae', 'VAE');
-                source.connect(0, director, director.findInputSlot('context_latent'));
-                source.connect(1, director, director.findInputSlot('vae'));
-                source.connect(0, sink, 0); director.connect(0, sink, 1);
-                const saved = graph.serialize();
-                await app.loadGraphData(saved, true, true, app.extensionManager.workflow.activeWorkflow);
-                const reopened = app.graph.getNodeById(id), kept = app.graph.getNodeById(sink.id);
-                if (reopened.inputs.some(i => ['context_latent', 'vae'].includes(i.name)) ||
-                    kept.getInputNode(0)?.id !== source.id || kept.getInputNode(1)?.id !== reopened.id ||
-                    app.graph.getNodeById(source.id).outputs.some((o, i) => (o.links?.length ?? 0) !== (i ? 0 : 1)))
-                    throw Error('Legacy motion wires were not removed cleanly');
-            }""",
-            director_id,
+            """async () => {
+                const app = window.comfyAPI.app.app;
+                await app.loadGraphData(app.graph.serialize(), true, true, app.extensionManager.workflow.activeWorkflow);
+            }"""
         )
         # The delivered video is sufficient to revise the continuation after its latent is removed.
         files[saved].pop("latent")
@@ -320,7 +300,7 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
             conditioning=["hybrid", 0],
             latent=["hybrid", 1],
             hold="masked",
-            geiru_drop=[director_id, 3],
+            geiru_drop=True,
         ),
         "sampler": node("KSampler", positive=["motion", 0], latent_image=["motion", 2]),
         latent: node(
@@ -417,10 +397,7 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
         assert follow["previous"]["latent_path"] == f"{project}/director/{launch['id']}/clip_00001.safetensors"
         # The file check names the project, and the take context was written only into the submitted copies.
         mine = [query for query in asked if query["take"][0] in files]
-        assert mine and all(
-            query["project"] == [project] and query["video"] == ["clip.mp4"] and query.get("latent") == ["clip_00001.safetensors"]
-            for query in mine
-        )
+        assert mine and all(query["project"] == [project] and query["video"] == ["clip.mp4"] for query in mine)
         # Receipts of the earlier stock-saver renders are still checked at their original location.
         legacy = [query for query in asked if query["take"][0] not in files]
         assert legacy and all("project" not in query and query["video"] == ["clip_00001_.mp4"] for query in legacy)

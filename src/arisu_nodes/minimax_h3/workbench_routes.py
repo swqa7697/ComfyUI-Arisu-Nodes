@@ -142,7 +142,7 @@ def register_routes(server: Any, owner: Workbench):
             if not director and "context_latent" in graph[node_id]["inputs"]:
                 motion_root = {
                     **graph[node_id],
-                    "inputs": {k: v for k, v in graph[node_id]["inputs"].items() if k not in ("resources", "video_settings", "geiru_drop")},
+                    "inputs": {k: v for k, v in graph[node_id]["inputs"].items() if k not in ("resources", "video_settings")},
                 }
                 motion_graph = preparation_graph({**graph, node_id: motion_root}, node_id)
                 job.graph = motion_graph

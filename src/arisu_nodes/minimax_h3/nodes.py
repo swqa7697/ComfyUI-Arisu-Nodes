@@ -1399,7 +1399,7 @@ class ArisuMiniMaxH3DirectorWorkbench(io.ComfyNode):
 
     @classmethod
     def define_schema(cls) -> io.Schema:
-        """Declare the film document and its Hybrid and Motion Context outputs."""
+        """Declare the film document and the three inputs it supplies to Hybrid."""
         return io.Schema(
             node_id="ArisuMiniMaxH3DirectorWorkbench",
             display_name="MiniMax H3 Director Workbench",
@@ -1409,7 +1409,6 @@ class ArisuMiniMaxH3DirectorWorkbench(io.ComfyNode):
                 io.String.Output("prompt"),
                 _settings_bundle_output(),
                 io.Custom("ARISU_MINIMAX_H3_RESOURCES").Output("resources"),
-                io.Boolean.Output("geiru_drop", tooltip="Connect to Motion Context's geiru_drop to use the tail setting in Film Setup."),
             ],
         )
 
@@ -1450,7 +1449,7 @@ def _prepare_workbench_motion(owner: Workbench, job: Generation, context_latent:
         video = video.unsqueeze(0)
     if video.shape[0] != 1:
         raise MotionFootageError("motion context requires one video")
-    start, frame_count = motion_tail(video.shape[2], job.tail_trim_frames)
+    start, frame_count = motion_tail(video.shape[2])
     tail = video[:, :, start : start + video_latent_t(frame_count)].detach().cpu().contiguous()
     if not all(tail.shape) or not torch.isfinite(tail).all():
         raise MotionFootageError("motion context contains empty dimensions or non-finite values")
@@ -1517,13 +1516,6 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
                 io.String.Input("prepare_job", default="", optional=True, socketless=True),
                 io.Boolean.Input("motion_enabled", default=True, optional=True, socketless=True),
                 io.String.Input("motion_audio_notes", default="", optional=True, multiline=True, socketless=True),
-                io.Boolean.Input(
-                    "geiru_drop",
-                    optional=True,
-                    lazy=True,
-                    force_input=True,
-                    tooltip="Connect the Boolean primitive that sets Motion Context's Geiru drop. This moves the observed join and the prompt's end deadline 17 frames earlier.",
-                ),
             ],
             outputs=[io.String.Output("prompt")],
         )
@@ -1559,7 +1551,6 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
         prepare_job: str = "",
         motion_enabled: bool = True,
         motion_audio_notes: str = "",
-        geiru_drop: bool = False,
     ) -> io.NodeOutput:
         """Return finalized text; an authorized queue request may prepare context only."""
         if not prepare_job:

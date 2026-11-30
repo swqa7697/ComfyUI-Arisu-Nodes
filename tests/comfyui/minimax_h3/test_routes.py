@@ -88,24 +88,13 @@ def test_resource_routes_browse_probe_ranges_and_reject_untrusted_inputs(tmp_pat
             (staged / "clip_00002_.mp4").write_bytes(b"render")
             (staged / "clip_00001.safetensors").write_bytes(b"latent")
             assert set(await (await client.get(endpoint, params=project)).json()) == {"video", "latent"}
-            # Both layouts use clip.mp4. A different latent in the same take cannot stand in for a missing receipt file.
+            # Both video savers share the same Motion Context latent.
             (staged / "clip.mp4").write_bytes(b"render")
             unnumbered = {**project, "video": "clip.mp4"}
-            current = {**unnumbered, "latent": "clip_00001.safetensors"}
-            legacy = {**unnumbered, "latent": "clip.arisu/latent.safetensors"}
-            assert await (await client.get(endpoint, params=current)).json() == files
-            assert await (await client.get(endpoint, params=legacy)).json() == {"video": True}
-            assert await (await client.get(endpoint, params=unnumbered)).json() == {"video": True}
-            # The video stays available for assembly after its latent is removed; continuation needs both.
-            (staged / "clip_00001.safetensors").unlink()
-            (staged / "clip.arisu").mkdir()
-            (staged / legacy["latent"]).write_bytes(b"legacy")
-            assert await (await client.get(endpoint, params=current)).json() == {"video": True}
-            assert await (await client.get(endpoint, params=legacy)).json() == files
             assert await (await client.get(endpoint, params=unnumbered)).json() == files
-            assert set(await (await client.get(endpoint, params=project)).json()) == {"video"}
-            for target in (legacy["latent"], "../../clip_00001.safetensors", "other.safetensors", ""):
-                assert (await client.get(endpoint, params={**project, "latent": target})).status == 400, target
+            (staged / "clip_00001.safetensors").unlink()
+            for source in (project, unnumbered):
+                assert await (await client.get(endpoint, params=source)).json() == {"video": True}
             assert (await client.get(endpoint, params={**project, "project": "../films"})).status == 400
             latent.unlink()
             latent.symlink_to(outside)

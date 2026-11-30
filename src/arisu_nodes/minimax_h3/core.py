@@ -1015,14 +1015,14 @@ class MotionFootageError(PreparationError):
     """The selected latent or saved video cannot supply usable tail images."""
 
 
-def motion_tail(total_steps: int, tail_trim_frames: int = 0) -> Tuple[int, int]:
+def motion_tail(total_steps: int) -> Tuple[int, int]:
     """Select a phase-aligned observation window ending at the delivered join."""
     try:
         total_frames = video_frame_count(total_steps)
     except ValueError as error:
         raise MotionFootageError("context latent has an invalid temporal phase") from error
-    available = total_frames - tail_trim_frames
-    if available < MIN_CLIP_FRAMES or tail_trim_frames < 0 or tail_trim_frames % CLIP_FRAME_STEP:
+    available = total_frames - CLIP_FRAME_STEP
+    if available < MIN_CLIP_FRAMES:
         raise MotionFootageError("context latent has no phase-aligned tail after trimming")
     decoded_frames = min(available, align_frame_count(MOTION_SAMPLE_LIMIT * MOTION_SAMPLE_STRIDE))
     return video_latent_t(available) - video_latent_t(decoded_frames), decoded_frames
@@ -1154,9 +1154,6 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
     for name, types in expected.items():
         if name in inputs and follow(inputs[name]) not in types:
             raise ValueError("unsupported source for " + name)
-    drop = inputs.get("geiru_drop", False)
-    if type(drop) is not bool and (not isinstance(drop, list) or follow(drop) not in ("PrimitiveBoolean", "PrimitiveNode")):
-        raise ValueError("use a Boolean source for geiru_drop")
     prompt = {**prompt, node_id: root}
 
     def visit(key: str):

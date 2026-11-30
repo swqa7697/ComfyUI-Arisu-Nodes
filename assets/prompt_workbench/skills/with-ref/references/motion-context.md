@@ -24,7 +24,7 @@ The start of the new clip carries picture and sound from the previous join. Both
 - Trim removes `context_length` frames from the head on continuations. At 22 frames that is ~0.92 s. It also removes `motion.tail_trim_frames` from the end on every clip.
 - Prompt timestamps follow the **sampled** clock (includes the pinned head). After Trim the file clock starts `context_length` frames later.
 
-Use `motion.context_length` for the picture overlap. `motion.audio_context_length` sets the pinned audio guide length. Masked hold carries sound with the picture and, with Geiru drop on, releases it into the new sound after the join.
+Use `motion.context_length` for the picture overlap. `motion.audio_context_length` sets the pinned audio guide length. Masked hold carries sound with the picture and releases it into the new sound after the join.
 
 ## First frame is absent
 

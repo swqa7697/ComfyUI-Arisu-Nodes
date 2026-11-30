@@ -248,14 +248,6 @@
             "socketless": true,
             "multiline": true
           }
-        ],
-        "geiru_drop": [
-          "BOOLEAN",
-          {
-            "tooltip": "Connect the Boolean primitive that sets Motion Context's Geiru drop. This moves the observed join and the prompt's end deadline 17 frames earlier.",
-            "lazy": true,
-            "forceInput": true
-          }
         ]
       },
       "hidden": {
@@ -289,8 +281,7 @@
         "vae",
         "prepare_job",
         "motion_enabled",
-        "motion_audio_notes",
-        "geiru_drop"
+        "motion_audio_notes"
       ],
       "hidden": [
         "unique_id",
@@ -2268,7 +2259,7 @@
         "film_json": [
           "STRING",
           {
-            "default": "{\"version\":1,\"film\":{\"brief\":\"\",\"aspect_ratio\":\"16:9 (Widescreen)\",\"megapixels\":1.0,\"min_seconds\":5.0,\"max_seconds\":15.0,\"target_runtime\":\"\",\"writing_skill\":\"\",\"frame_picture_tags\":\"after_refs\",\"geiru_drop\":false},\"assets\":[],\"segments\":[],\"selected\":\"\",\"outline\":\"\",\"continuity\":\"\",\"coverage\":{}}",
+            "default": "{\"version\":1,\"film\":{\"brief\":\"\",\"aspect_ratio\":\"16:9 (Widescreen)\",\"megapixels\":1.0,\"min_seconds\":5.0,\"max_seconds\":15.0,\"target_runtime\":\"\",\"writing_skill\":\"\",\"frame_picture_tags\":\"after_refs\"},\"assets\":[],\"segments\":[],\"selected\":\"\",\"outline\":\"\",\"continuity\":\"\",\"coverage\":{}}",
             "socketless": true,
             "multiline": false
           }
@@ -2284,11 +2275,9 @@
     "output": [
       "STRING",
       "ARISU_MINIMAX_H3_VIDEO_SETTINGS",
-      "ARISU_MINIMAX_H3_RESOURCES",
-      "BOOLEAN"
+      "ARISU_MINIMAX_H3_RESOURCES"
     ],
     "output_is_list": [
-      false,
       false,
       false,
       false
@@ -2296,14 +2285,12 @@
     "output_name": [
       "prompt",
       "video_settings",
-      "resources",
-      "geiru_drop"
+      "resources"
     ],
     "output_tooltips": [
       null,
       "Every other output in one bundle, for the hybrid nodes' video_settings input.",
-      null,
-      "Connect to Motion Context's geiru_drop to use the tail setting in Film Setup."
+      null
     ],
     "output_matchtypes": null,
     "name": "ArisuMiniMaxH3DirectorWorkbench",

@@ -281,7 +281,6 @@ function filmView(ui, doc) {
             filmNumber('Megapixels', f.megapixels, { min: '0.1', max: '16', required: true }, update('megapixels')),
           ),
           ...generationRange(ui, f),
-          ui.check('Geiru drop (trim the last 17 frames of each segment)', f.geiru_drop, update('geiru_drop')),
           filmNumber('Target Film Runtime (min, optional)', minutes, { min: '0', placeholder: 'Approximate total length' }, saveTarget),
           ...(legacyTarget ? [legacyTarget] : []),
         ]),
@@ -1104,8 +1103,7 @@ app.registerExtension({
       if (!state) return;
       invalidate(this);
       const linked = this.inputs?.some((input) => input.name === 'film_json' && input.link != null);
-      for (let i = (this.inputs?.length ?? 0) - 1; i >= 0; i--)
-        if (['film_json', 'context_latent', 'vae'].includes(this.inputs[i].name)) this.removeInput(i);
+      for (let i = (this.inputs?.length ?? 0) - 1; i >= 0; i--) if (this.inputs[i].name === 'film_json') this.removeInput(i);
       const w = filmWidget(this);
       if (linked || !preservingSelections() || !app.configuringGraph) {
         w.value = clearLocations(w.value);

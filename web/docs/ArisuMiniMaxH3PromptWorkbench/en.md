@@ -51,8 +51,9 @@ can still cause reloads or recomputation.
 
 - Load index **0** returns no previous context: the first clip needs no VAE decode.
 - The agent sees the previous clip’s last delivered frame and one still every half second going
-  back through its last five seconds. Connect the same Boolean to `geiru_drop` here and on Motion Context
-  to move the join 17 frames earlier and budget that tail in every prompt, including the first clip.
+  back through its last five seconds. Workbench assumes Motion Context will trim 17 frames from the end
+  of every clip, including the first. It samples the previous clip up to that cut and plans dialogue
+  and action to finish before the current clip’s cut. Enable Geiru drop on Motion Context to match.
   Workbench sends the stills from earliest to latest,
   up to ten in total. Shorter clips supply fewer stills.
 - **Video Frames** sets the H3 overlap to **5, 22, 39, or 56** frames at 24 fps.

@@ -1,4 +1,4 @@
-// Director rendering with either video saver: the legacy and the project take directory, the
+// Director rendering with either video saver: the default and project take directories, the
 // project read from the prompt before the run, the saver choice, and what a removed latent leaves usable.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -37,12 +37,12 @@ function chain(saver) {
     1: node(DIRECTOR, { film_json: '' }),
     2: node('ArisuMiniMaxH3HybridToVideo', { prompt: ['1', 0], video_settings: ['1', 1], resources: ['1', 2] }),
     3: node('MiniMaxH3MotionContextLoadLatent'),
-    4: node('MiniMaxH3MotionContext', { context_latent: ['3', 0], conditioning: ['2', 0], latent: ['2', 1] }),
+    4: node('MiniMaxH3MotionContext', { context_latent: ['3', 0], conditioning: ['2', 0], latent: ['2', 1], geiru_drop: true }),
     5: node('KSampler', { positive: ['4', 0], latent_image: ['2', 1] }),
     6: node('MiniMaxH3MotionContextSaveLatent', { latent: ['5', 0] }),
     7: node('VAEDecode', { samples: ['5', 0] }),
     8: node('VAEDecodeAudio', { samples: ['5', 0] }),
-    9: node('MiniMaxH3MotionContextTrim', { trim_frames: ['4', 1], images: ['7', 0], audio: ['8', 0] }),
+    9: node('MiniMaxH3MotionContextTrim', { trim_frames: ['4', 1], geiru_drop: ['4', 3], images: ['7', 0], audio: ['8', 0] }),
     10: node('CreateVideo', { images: ['9', 0], audio: ['9', 1] }),
     11: saver,
   };
@@ -106,7 +106,7 @@ function serve(server) {
   api.responses.push(answer);
 }
 
-test('Director renders through either saver into the legacy or project layout and keeps footage after its latent is removed', async () => {
+test('Director renders through either saver into the default or project directory and keeps footage after its latent is removed', async () => {
   const graph = makeGraph();
   resetApp(graph);
   const director = makeNode({ id: 1, type: DIRECTOR, graph });
@@ -120,21 +120,20 @@ test('Director renders through either saver into the legacy or project layout an
   const last = () => server.prompts.at(-1);
   serve(server);
 
-  // the stock saver keeps the legacy directory: one prefix for both savers, slot 1 for the latent, no project anywhere
+  // the stock saver uses the default directory: one prefix for both savers, slot 1 for the latent, no project anywhere
   output = chain({ class_type: 'SaveVideo', inputs: { video: ['10', 0], filename_prefix: 'video/ComfyUI' } });
   await render('a');
-  const legacy = renderTake(director, 'a');
-  assert.equal(last().prompt_id, legacy.id);
+  const stock = renderTake(director, 'a');
+  assert.equal(last().prompt_id, stock.id);
   assert.equal(last().client_id, 'test-client');
   assert.deepEqual(last().partial_execution_targets, ['11', '6']);
-  assert.deepEqual(last().prompt[11].inputs, { video: ['10', 0], filename_prefix: `arisu_director/${legacy.id}/clip` });
-  assert.deepEqual(last().prompt[6].inputs, { latent: ['5', 0], filename_prefix: `arisu_director/${legacy.id}/clip`, clip_index: 1 });
+  assert.deepEqual(last().prompt[11].inputs, { video: ['10', 0], filename_prefix: `arisu_director/${stock.id}/clip` });
+  assert.deepEqual(last().prompt[6].inputs, { latent: ['5', 0], filename_prefix: `arisu_director/${stock.id}/clip`, clip_index: 1 });
   assert.deepEqual([last().prompt[3].inputs.latent_path, last().prompt[3].inputs.clip_index], ['arisu_director', 0]);
-  assert.deepEqual([legacy.saver, legacy.project], ['SaveVideo', '']);
-  legacy.files = { video: 'legacy fingerprint', latent: 'legacy fingerprint' };
+  assert.deepEqual([stock.saver, stock.project], ['SaveVideo', '']);
   // the receipt is located by its saved directory, whatever counter the video received
-  assert.deepEqual(takeLocation(legacy), { project: '', dir: `arisu_director/${legacy.id}` });
-  assert.deepEqual(server.inspected.at(-1), { take: legacy.id, video: 'clip_00002_.mp4', latent: LATENT });
+  assert.deepEqual(takeLocation(stock), { project: '', dir: `arisu_director/${stock.id}` });
+  assert.deepEqual(server.inspected.at(-1), { take: stock.id, video: 'clip_00002_.mp4' });
   await refresh();
   assert.equal(renderStatus(director, 'a', FILM), 'Rendered');
 
@@ -148,7 +147,7 @@ test('Director renders through either saver into the legacy or project layout an
   const first = renderTake(director, 'a');
   const project = 'motion_context/fixed/37';
   const dir = `${project}/director/${first.id}`;
-  assert.notEqual(first.id, legacy.id);
+  assert.notEqual(first.id, stock.id);
   assert.equal('filename_prefix' in last().prompt[11].inputs, false);
   assert.deepEqual(output[11].inputs.project_prefix, ['12', 0], 'the editable graph keeps the project wire');
   assert.equal(last().prompt[11].inputs.project_prefix, project);
@@ -166,7 +165,7 @@ test('Director renders through either saver into the legacy or project layout an
   assert.equal(output[11].inputs.take_context, '', 'only the submitted copy carries a context');
   assert.deepEqual([first.saver, first.project], ['ArisuSaveVideoSegment', project]);
   assert.deepEqual(takeLocation(first), { project, dir });
-  assert.deepEqual(server.inspected.at(-1), { take: first.id, video: 'clip.mp4', project, latent: LATENT });
+  assert.deepEqual(server.inspected.at(-1), { take: first.id, video: 'clip.mp4', project });
 
   // a continuation loads its predecessor's latent from that take's own directory and names it in the context
   await render('b');
@@ -209,15 +208,9 @@ test('Director renders through either saver into the legacy or project layout an
   assert.equal(renderTake(director, 'b').id, second.id);
   delete server.latentFolder;
 
-  // A saved take from the former combined writer resumes from its recorded companion file.
-  first.latent = { type: 'output', subfolder: `${dir}/clip.arisu`, filename: 'latent.safetensors' };
-  await render('b');
-  assert.equal(last().prompt[3].inputs.latent_path, `${dir}/clip.arisu/latent.safetensors`);
-  assert.ok(server.inspected.some((lookup) => lookup.take === first.id && lookup.latent === 'clip.arisu/latent.safetensors'));
-
   // receipts whose files sit outside their take's directory locate nowhere
   for (const [name, take] of Object.entries({
-    'another take': { ...first, video: { ...first.video, subfolder: `motion_context/fixed/director/${legacy.id}` } },
+    'another take': { ...first, video: { ...first.video, subfolder: `motion_context/fixed/director/${stock.id}` } },
     'no project': { ...first, video: { ...first.video, subfolder: `/director/${first.id}` }, latent: null },
     'stray latent': { ...first, latent: { ...first.latent, subfolder: `arisu_director/${first.id}` } },
     'other latent slot': { ...first, latent: { ...first.latent, filename: 'clip_00002.safetensors' } },
@@ -234,7 +227,7 @@ test('Director renders through either saver into the legacy or project layout an
   assert.equal(server.prompts.length, queued);
   assert.equal(director.properties.directorRenders.pending, null);
 
-  // a blank project keeps the legacy directory, still with the pack's saver and its context
+  // a blank project uses the default directory, still with the pack's saver and its context
   output = chain(arisuSaver(''));
   await render('a');
   const blank = renderTake(director, 'a');
@@ -284,6 +277,7 @@ test('Director renders through either saver into the legacy or project layout an
   delete output[4];
   delete output[5];
   output[9].inputs.trim_frames = [motion, 1];
+  output[9].inputs.geiru_drop = [motion, 3];
   output[sampler] = {
     class_type: 'ArisuMiniMaxH3SelfLiftProgressiveSampler',
     inputs: { conditioning: [motion, 0], latent_image: ['2', 1] },
@@ -395,27 +389,26 @@ test('Director renders through either saver into the legacy or project layout an
   assert.deepEqual(last().prompt[seedId].inputs.seed, ['13', 0], 'a linked seed stays under workflow control');
   assert.equal(seedCalls.length, 2);
 
-  // The same 0.8 graph can carry masked audio and video through SelfLift or the native sampler.
-  // The film switch changes the delivered length of every segment, including the first and hard cuts.
-  const dropping = { ...FILM, film: { ...FILM.film, geiru_drop: true } };
   assert.deepEqual(
-    timeline(dropping).map(({ frames, start, end }) => [frames, start, end]),
+    timeline(FILM).map(({ frames, start, end }) => [frames, start, end]),
     [
       [124, 0, 107],
       [124, 107, 192],
     ],
   );
-  assert.equal(renderStatus(director, 'a', dropping), 'Needs rerender');
+
+  // The same 0.8 graph can carry masked audio and video through SelfLift or the native sampler.
   output = chain(arisuSaver('film'));
-  Object.assign(output[4].inputs, { hold: 'masked', geiru_drop: ['1', 3] });
+  output[4].inputs.hold = 'masked';
   output[9].inputs.geiru_drop = ['4', 3];
   Object.assign(output[6].inputs, { pin_frames: ['4', 1], geiru_drop: ['4', 3], prompt: ['1', 0] });
-  await assert.rejects(renderSegments(director, dropping, true), /held picture and sound/);
+  await assert.rejects(renderSegments(director, FILM, true), /held picture and sound/);
   Object.assign(output[5], {
     class_type: 'ArisuMiniMaxH3SelfLiftProgressiveSampler',
     inputs: { conditioning: ['4', 0], latent_image: ['4', 2] },
   });
-  await renderSegments(director, dropping, true);
+  await render('a');
+  await render('b');
   const take = renderTake(director, 'a');
   assert.equal(renderTake(director, 'b').predecessor, take.id);
   assert.equal(last().prompt[3].inputs.latent_path, take.latent.subfolder + '/' + take.latent.filename);
@@ -427,19 +420,25 @@ test('Director renders through either saver into the legacy or project layout an
       ['4', 3],
     ],
   );
-  assert.equal(renderStatus(director, 'a', FILM), 'Needs rerender');
+  assert.equal(renderStatus(director, 'a', FILM), 'Rendered');
   output[5] = { class_type: 'SamplerCustomAdvanced', inputs: { guider: ['14', 0], latent_image: ['4', 2] } };
   output[14] = { class_type: 'BasicGuider', inputs: { conditioning: ['4', 0] } };
-  await renderSegments(director, dropping, false);
+  await renderSegments(director, FILM, false);
   assert.deepEqual(last().prompt[5], output[5]);
   output[14].inputs.conditioning = ['2', 0];
-  await assert.rejects(renderSegments(director, dropping, false), /BasicGuider.conditioning/);
+  await assert.rejects(renderSegments(director, FILM, false), /BasicGuider.conditioning/);
   output[14] = { class_type: 'CFGGuider', inputs: { positive: ['4', 0], negative: ['2', 0], cfg: 1 } };
-  await renderSegments(director, dropping, false);
+  await renderSegments(director, FILM, false);
   assert.deepEqual(last().prompt[14], output[14]);
   output[9].inputs.geiru_drop = ['4', 1];
-  await assert.rejects(renderSegments(director, dropping, false), /Trim.geiru_drop/);
+  await assert.rejects(renderSegments(director, FILM, false), /Trim.geiru_drop/);
   output[9].inputs.geiru_drop = ['4', 3];
   delete output[4].inputs.geiru_drop;
-  await assert.rejects(renderSegments(director, dropping, false), /Film Setup/);
+  await assert.rejects(render('a'), /Enable geiru_drop on Motion Context/);
+  output[4].inputs.geiru_drop = ['15', 0];
+  output[15] = { class_type: 'PrimitiveBoolean', inputs: { value: false } };
+  await assert.rejects(render('a'), /Enable geiru_drop on Motion Context/);
+  output[15].inputs.value = true;
+  await render('a');
+  assert.deepEqual(last().prompt[4].inputs.geiru_drop, ['15', 0]);
 });

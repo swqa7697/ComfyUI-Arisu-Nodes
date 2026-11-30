@@ -355,17 +355,13 @@ def test_studio_bundles_originals_and_rejects_invalid_or_conflicting_resources(t
     }
     film.update(segments=[segment, second], selected="arrival")
     director = h3.ArisuMiniMaxH3DirectorWorkbench
-    # Saved films from before Motion Context 0.8 deliver the full tail.
-    film["film"].pop("geiru_drop", None)
-    prompt, settings, resources, drop = director.execute(json.dumps(film))
+    assert "geiru_drop" not in film["film"]
+    prompt, settings, resources = director.execute(json.dumps(film))
     assert prompt == "<Picture 1> by the door" and settings.length == 362
-    assert drop is False
     assert [r.id for r in resources.sources()] == ["first"] and resources.first is None
     film.update(selected="inside", assets=list(reversed(film["assets"])))
-    film["film"]["geiru_drop"] = True
-    prompt, settings, resources, drop = director.execute(json.dumps(film))
+    prompt, settings, resources = director.execute(json.dumps(film))
     assert prompt == "<Picture 1> follows <Picture 2>" and resources.first.crop == (1, 2, 10, 9)
-    assert drop is True
     assert [r.id for r in resources.images] == ["ref"]
     # A legacy film can request short generations. The visible predecessor must
     # still supply the overlap, and the next segment must retain a new frame.

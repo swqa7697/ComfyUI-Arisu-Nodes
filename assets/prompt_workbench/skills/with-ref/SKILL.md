@@ -44,14 +44,14 @@ Duration typically 5–15 s. If MCP duration/aspect are null, use 6 seconds and 
 6. **Background music.** When `motion.present` is true, continue any score described in `motion.audio_notes` unless `requirements` explicitly changes or removes it. Otherwise use `non_diegetic_music: N/A` unless the brief requests music. Diegetic music stays inside `detailed_description`.
 7. Use the response format for the submitted task in `references/mcp.md`.
 
+## Clip timing
+
+Write on the full sample clock. Every clip loses its final 17 frames (`motion.tail_trim_frames`), including the first clip and hard cuts. Finish dialogue and required action before the sample end minus 17/24 seconds. Carry the shot's motion and sound through the tail. If a last keyframe is bound, keep its alignment at the sample end.
+
 ## Motion Context gate
 
-Read `references/motion-context.md` only when `motion.present` is true.
-
-On every clip, finish dialogue and required action before the sample end minus `motion.tail_trim_frames / 24`. Continue the shot's movement through the trimmed tail.
-
-- **Off (default).** Follow the rest of this skill unchanged. Keep first-frame / last-frame lock language on Hybrid jobs. Do not insert an airlock.
-- **On.** Apply `motion-context.md`. Prefix `summary` with a task type that includes `video continuation`. Do not add a standalone subject for the pinned head. The pinned head owns 0.00 — treat `keyframes.first` as absent. `keyframes.last` may stay.
+- **Off** (`motion.present` is false). Skip the continuation airlock and keep the applicable first-frame and last-frame locks on Hybrid jobs.
+- **On** (`motion.present` is true). Read `references/motion-context.md` and apply its continuation rules for the opening, overlap and sound. Include `video continuation` in the `summary` prefix. The pinned head owns 0.00 and has no standalone subject label. Treat `keyframes.first` as absent and keep `keyframes.last` if supplied.
 
 ## Reference-list decision tree (mandatory)
 

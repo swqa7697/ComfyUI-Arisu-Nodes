@@ -26,14 +26,14 @@ This skill writes T2VA / I2VA / FL2VA / L2VA only. Keep that field order even if
 5. **Background music.** When `motion.present` is true, continue any score described in `motion.audio_notes` unless `requirements` explicitly changes or removes it. Otherwise use `non_diegetic_music: N/A` unless the brief requests music. Diegetic music belongs inside the multimodal description.
 6. Use the response format for the submitted task in `references/mcp.md`.
 
+## Clip timing
+
+Write on the full sample clock. Every clip loses its final 17 frames (`motion.tail_trim_frames`), including the first clip and hard cuts. Finish dialogue and required action before the sample end minus 17/24 seconds. Carry the shot's motion and sound through the tail. If a last keyframe is bound, keep its alignment at the sample end.
+
 ## Motion Context gate
 
-Read `references/motion-context.md` only when `motion.present` is true.
-
-On every clip, finish dialogue and required action before the sample end minus `motion.tail_trim_frames / 24`. Continue the shot's movement through the trimmed tail.
-
-- **Off (default).** Follow the rest of this skill unchanged. Keep I2VA / FL2VA / L2VA alignment lines. Do not insert an airlock.
-- **On.** Apply `motion-context.md` (union rule, airlock, sample-clock timestamps, first frame absent, continue audio). Use the Base section there.
+- **Off** (`motion.present` is false). Skip the continuation airlock and keep the applicable I2VA / FL2VA / L2VA alignment lines.
+- **On** (`motion.present` is true). Read `references/motion-context.md` and apply its Base continuation rules for the opening, overlap and sound.
 
 ## Infer mode from keyframes
 

@@ -86,7 +86,6 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
         return value
 
     first = job("first")
-    first.tail_trim_frames = 17
     settings = VideoSettings(128, 128, 192, "1:1 (Square)")
     assert node.check_lazy_status(prepare_job="first", context_latent=None) == ["context_latent"]
     node.execute(**inputs(prepare_job="first", context_latent=None, video_settings=settings))
@@ -98,32 +97,25 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
         node.execute(**inputs(prepare_job="first"))
     continued = job("continued")
     assert "vae" in node.check_lazy_status(prepare_job="continued", context_latent=latent)
-    node.execute(**inputs(prepare_job="continued", context_latent=latent, vae=vae))
+    node.execute(**inputs(prepare_job="continued", context_latent=latent, vae=vae, video_settings=settings))
     assert vae.calls == 1 and len(continued.motion) == 10
     for index, asset in enumerate(continued.motion):
         with Image.open(continued.directory / asset["file"]) as image:
-            assert image.getpixel((0, 0)) == (83 + 12 * index,) * 3
+            assert image.getpixel((0, 0)) == (66 + 12 * index,) * 3
         assert asset["sequence_index"] == index and asset["timestamp"] == index / 2
     repeated = job("repeated", 5)
     fresh_vae = Vae()
-    node.execute(**inputs(prepare_job="repeated", context_latent=latent, vae=fresh_vae))
-    assert repeated.motion == continued.motion and fresh_vae.calls == 0 and vae.calls == 1
-    # A shared Geiru switch moves the observation and the delivered clock back
-    # by one complete H3 cycle. Stock-format and portable AV files work alike.
-    dropped = job("dropped")
-    dropped.tail_trim_frames = 17
+    # Stock-format and portable AV latents expose the same delivered tail.
     stock = {"samples": NestedTensor((latent["samples"][0], torch.zeros(1)))}
-    node.execute(**inputs(prepare_job=dropped.id, context_latent=stock, vae=vae, video_settings=settings))
-    for index, asset in enumerate(dropped.motion):
-        with Image.open(dropped.directory / asset["file"]) as image:
-            assert image.getpixel((0, 0)) == (66 + 12 * index,) * 3
-    clock = job_context(dropped, dropped.motion, ResourceBundle())["motion"]
+    node.execute(**inputs(prepare_job="repeated", context_latent=stock, vae=fresh_vae))
+    assert repeated.motion == continued.motion and fresh_vae.calls == 0 and vae.calls == 1
+    clock = job_context(continued, continued.motion, ResourceBundle())["motion"]
     assert clock["delivered_duration_seconds"] == (192 - 22 - 17) / 24 and len(clock["stills"]) == 10
     revised = job("revised-weights")
     revised.vae_revision = "updated-model"
     node.execute(**inputs(prepare_job=revised.id, context_latent=latent, vae=fresh_vae))
     assert fresh_vae.calls == 1
-    for steps, expected in ((2, [4]), (7, [9, 21]), (32, list(range(10, 107, 12)))):
+    for steps, expected in ((7, [4]), (12, [9, 21]), (37, list(range(10, 107, 12)))):
         selected = job("motion-" + str(steps), 56)
         node.execute(**inputs(prepare_job=selected.id, context_latent=source(steps), vae=vae))
         assert len(selected.motion) == len(expected)
@@ -137,8 +129,9 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
 
     for name, context, decoder in (
         ("phase", source(3), vae),
-        ("decode", source(12), SimpleNamespace(decode=fail_decode)),
-        ("shape", source(12), SimpleNamespace(decode=lambda _latent: torch.zeros(1))),
+        ("after trimming", source(2), vae),
+        ("decode", source(17), SimpleNamespace(decode=fail_decode)),
+        ("shape", source(17), SimpleNamespace(decode=lambda _latent: torch.zeros(1))),
     ):
         failed = job(name)
         with pytest.raises(ValueError, match=name):
@@ -540,7 +533,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     assert grouped["keyframes"]["first"]["asset_id"] == mixed_assets[0]["id"] and grouped["keyframes"]["last"] is None
     assert grouped["motion"]["present"] and len(grouped["motion"]["stills"]) == 4
     assert grouped["duration_seconds"] == 145 / 24
-    assert grouped["motion"]["delivered_duration_seconds"] == (145 - 22) / 24
+    assert grouped["motion"]["delivered_duration_seconds"] == (145 - 22 - 17) / 24
     owner.release("active")
     assert not owner.cache
     with pytest.raises(ValueError, match="closed"):

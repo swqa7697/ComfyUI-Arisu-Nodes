@@ -85,7 +85,7 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
     for steps in (0, 1, 23):
         with pytest.raises(ValueError, match="temporal phase"):
             motion_tail(steps)
-    assert motion_tail(37) == (0, 124)
+    assert motion_tail(37) == (0, 107)
     assert motion_samples(124) == list(range(15, 124, 12))
     for label in ("markdown", "text", ""):
         assert finalized_markdown("```" + label + "\nA quiet dolly shot.\n```") == "A quiet dolly shot."

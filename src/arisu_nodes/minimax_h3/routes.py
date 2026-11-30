@@ -142,17 +142,11 @@ def director_project(output_root: str, project: str, aspect_ratio: str, megapixe
     return resolved
 
 
-def director_take(output_root: str, take: str, video: str, project: str = "", latent: Optional[str] = None) -> Dict[str, bool]:
-    """Check the saved video and the exact latent named by its receipt. Older clients infer the latent from the video name."""
+def director_take(output_root: str, take: str, video: str, project: str = "") -> Dict[str, bool]:
+    """Check the selected video and Motion Context's latent in the same take directory."""
     directory = os.path.dirname(director_video_path(take, video, project))
-    motion_latent = "clip_00001.safetensors"
-    default_latent = "clip.arisu/latent.safetensors" if video == "clip.mp4" else motion_latent
-    if latent is None:
-        latent = default_latent
-    elif latent not in (motion_latent, default_latent):
-        raise ValueError("invalid Director latent location")
     available: Dict[str, bool] = {}
-    for kind, filename in (("video", video), ("latent", latent)):
+    for kind, filename in (("video", video), ("latent", "clip_00001.safetensors")):
         path = contained_path(output_root, f"{directory}/{filename}")
         try:
             info = os.stat(path)
@@ -248,7 +242,6 @@ def register_routes(routes: web.RouteTableDef, app: Optional[web.Application] = 
             query.get("take", ""),
             query.get("video", ""),
             query.get("project", ""),
-            query.get("latent"),
         )
         return web.json_response(result, headers={**HEADERS, "Cache-Control": "no-store"})
 

@@ -144,9 +144,9 @@ def inspect_native_nodes(page: Page, name: str):
 
 
 def inspect_saver(page: Page, node_id: str):
-    """Check the saver controls and restore an older graph while preserving its video and project connections."""
+    """The saver shows its own CRF scale per codec, keeps a custom quality, and hides Director's provenance field."""
     page.evaluate(
-        """async id => {
+        """id => {
         const app = window.comfyAPI.app.app, node = app.graph.getNodeById(id);
         const widget = name => node.widgets.find(w => w.name === name);
         const check = (actual, expected, message) => { if (JSON.stringify(actual) !== JSON.stringify(expected)) throw Error(message + ': ' + JSON.stringify(actual)); };
@@ -163,37 +163,6 @@ def inspect_saver(page: Page, node_id: str):
         saved.widgets_values[node.widgets.indexOf(context)] = '{"segment":"typed"}';
         node.configure(saved);
         check(widget('take_context').serializeValue(), '', 'An imported provenance value never reaches a prompt');
-
-        class SaverSource extends LGraphNode {
-            constructor() {
-                super();
-                this.addOutput('video', 'VIDEO'); this.addOutput('path', 'STRING'); this.addOutput('latent', 'LATENT');
-            }
-        }
-        LiteGraph.registerNodeType('FixtureLegacySaverSource', SaverSource);
-        const source = LiteGraph.createNode('FixtureLegacySaverSource');
-        app.graph.add(source);
-        for (const [name, type] of [['director_latent','LATENT'],['director_pin_frames','INT'],['director_prompt','STRING'],['director_geiru_drop','INT']])
-            node.addInput(name, type);
-        const latentInputs = node.inputs.splice(node.findInputSlot('director_latent'), 4);
-        node.inputs.splice(node.findInputSlot('video') + 1, 0, ...latentInputs);
-        source.connect(0, node, node.findInputSlot('video'));
-        source.connect(1, node, node.findInputSlot('project_prefix'));
-        source.connect(2, node, node.findInputSlot('director_latent'));
-        app.canvas.copyToClipboard(new Set([source, node]));
-        await app.loadGraphData(app.graph.serialize(), true, true, app.extensionManager.workflow.activeWorkflow);
-        function checkSavedWires(saver, upstream) {
-            check(saver.inputs.filter(input => input.name.startsWith('director_')).map(input => input.name), [], 'Removed latent inputs');
-            for (const [origin, name] of ['video', 'project_prefix'].entries()) {
-                const slot = saver.findInputSlot(name), link = saver.getInputLink(slot);
-                check([link?.origin_id, link?.origin_slot, link?.target_slot], [upstream.id, origin, slot], name + ' wire restored');
-            }
-            check(upstream.outputs.map(out => out.links?.length ?? 0), [1, 1, 0], 'Saved wires');
-        }
-        checkSavedWires(app.graph.getNodeById(id), app.graph.getNodeById(source.id));
-        app.canvas.pasteFromClipboard();
-        const copies = [...app.canvas.selectedItems];
-        checkSavedWires(copies.find(n => n.type === node.type), copies.find(n => n.type === source.type));
     }""",
         node_id,
     )
@@ -614,6 +583,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     setup.click()
     film = page.get_by_role("dialog", name="Film Setup")
     contained(page, "dialog.arisu-director-dialog")
+    expect(film.get_by_role("checkbox", name="Geiru drop", exact=False)).to_have_count(0)
     expect(film.get_by_text("Applied Plan and Coverage")).to_have_count(0)
     expect(film.locator("textarea")).to_have_count(1)
     brief = film.get_by_label("Film Requirements", exact=True)
@@ -664,6 +634,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     assert not planned["director"].get("request") and "predecessor" not in planned["director"]
     submitted = json.loads(planned["prompt"][planned["node_id"]]["inputs"]["film_json"])["film"]
     assert submitted["brief"] == requirements and submitted["target_runtime"] == "0.2 min"
+    assert "geiru_drop" not in submitted
     assert (submitted["megapixels"], submitted["min_seconds"], submitted["max_seconds"]) == (1.25, 5, 15)
     assert not json.loads(widget_value(page, node_id, "film_json"))["segments"]
     page.get_by_role("button", name="Review Draft", exact=True).click()
@@ -760,6 +731,8 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     expect(panel.locator("input,textarea,select")).to_have_count(0)
     timeline = panel.locator(".timeline")
     cards = timeline.locator(".segment-card")
+    # Both 158-frame generations lose 17 tail frames. The continuation also loses its 22-frame overlap.
+    expect(timeline.locator(".card-time")).to_have_text(["0 s – 5.88 s", "5.88 s – 10.83 s"])
     assert cards.nth(0).bounding_box()["x"] < cards.nth(1).bounding_box()["x"]
     screenshot(page, name, "director-segments")
     page.evaluate("id => window.comfyAPI.app.app.graph.getNodeById(id).setSize([420, 640])", node_id)

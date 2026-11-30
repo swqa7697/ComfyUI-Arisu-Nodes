@@ -15,10 +15,10 @@ Video references contain at most eight distinct ordered frames. Use the frames a
 
 - `duration_seconds`, `frame_count`, `aspect_ratio`: from Video Settings. If null, default 6 seconds and 16:9.
 - `trigger_words`, `requirements`: LoRA tokens and the user's brief (Chinese or English).
+- `motion.sample_duration_seconds` gives the full prompt timeline. `motion.tail_trim_frames` is 17 on every clip. `motion.delivered_duration_seconds` is the runtime after removing that tail and any opening overlap. Only a continuation loses `motion.context_length` frames at the start.
 - `motion.present`: the only continuation switch.
   - False: ignore stills and notes. No airlock. Do not mention Motion Context in the prompt.
   - When true, read `motion-context.md`. Inspect each `motion.stills[].asset_id` in chronological order. These half-second samples cover up to five seconds of the previous clip. Each `timestamp` is in seconds from the earliest attached motion still. `motion.notes` describes the picture and `motion.audio_notes` describes the sound. Follow `motion.audio_continuity` when supplied.
-  - Write shot times on `motion.sample_duration_seconds`. On a continuation, the first `motion.context_length` frames carry the preceding shot. Trim also drops `motion.tail_trim_frames` from the end of every clip, including the first. Finish dialogue and required action before that boundary. `motion.delivered_duration_seconds` gives the duration after both cuts.
 - `keyframes.first` / `keyframes.last`: `{asset_id, name, resource_id}` or null. These are locks, never members of `references`. When `motion.present` is true, ignore `keyframes.first` even if it is listed or attached (the pin owns 0.00); `keyframes.last` is unchanged.
 - `references[]` lists active Studio references for Prompt Workbench. During whole-film planning it describes the available library. For each Director segment, take the timing and bindings from that segment. Use `director.library[].id` in bindings and stable prompt tags. Match a non-motion preview to its source through `assets[].resource_id`.
   - image: `inspect.type` is `image` — inspect the attached image for `asset_ids[0]`.
