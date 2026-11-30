@@ -148,7 +148,7 @@ The suite was pruned from 102 to 28 collected cases on 2026-09-07 (unit 78 → 1
 - `define_schema` and `execute` are both `@classmethod`; input and output ids are unique.
 - Never define `NODE_CLASS_MAPPINGS`; ComfyUI checks V1 first and would skip the entrypoint.
 - Register every node in its family's `NODES` list (imported by the root `__init__.py`), add `web/docs/<node_id>/en.md`, and extend `EXPECTED_NODE_IDS` in `tests/comfyui/test_pack.py`.
-- MiniMax H3 helpers are re-implemented from `comfy_extras/nodes_minimax_h3.py`, never imported from it: its underscore-private names have no stability guarantee. Pure math lives in `minimax_h3/core.py`; the three tensor helpers in `minimax_h3/nodes.py` use only public APIs.
+- **External dependencies and node ports.** When designing or implementing an Arisu Nodes feature that uses an external dependency, delegate operations the dependency already provides to its node or public API. For example, Director Workbench requires correctly wired Motion Context nodes and runs Save Latent alongside the video saver. When the user explicitly requests a node port, as with SelfLift, bring the requested implementation into the pack and adapt it. Keep pack-specific H3 math in `minimax_h3/core.py` and tensor operations in `minimax_h3/nodes.py` on public ComfyUI APIs. Never import private helpers from `comfy_extras/nodes_minimax_h3.py`.
 
 ## Code style
 

@@ -104,21 +104,22 @@ def test_save_video_segment_publishes_measured_takes_and_leaves_nothing_on_failu
     unscoped = record(output, save(video, take_context=context))
     assert unscoped["project"] is None and unscoped["video"]["path"] == f"arisu_director/{TAKE}/clip_00001_.mp4"
 
-    # A new Director render publishes one unnumbered, resumable take with its immutable segment identity.
+    # The upstream latent saver may finish before the video. Each keeps its own files and history entry.
     identity = {"uid": "adee7502-21a3-474d-8b60-e2952dcb5523", "order": 2, "title": "Cross the bridge"}
     current = json.dumps({**json.loads(context), "identity": identity})
-    streams = [torch.zeros(1, 4, 2, 2, 2), torch.ones(1, 2, 3)]
-    options = {"project_prefix": "film", "take_context": current, "director_latent": {"samples": streams}}
-    result = save(video, **options, director_pin_frames=0, director_prompt="Cross the bridge at dusk.", director_geiru_drop=17)
+    take_dir = output / "film" / "director" / TAKE
+    take_dir.mkdir(parents=True)
+    latent = take_dir / "clip_00001.safetensors"
+    latent.write_bytes(b"upstream")
+    options = {"project_prefix": "film", "take_context": current}
+    result = save(video, **options)
     modern = record(output, result)
     assert modern["identity"] == identity and modern["video"]["path"] == f"film/director/{TAKE}/clip.mp4"
-    latent = result["latents"][0]
-    restored, labels = comfy.utils.load_torch_file(str(output / latent["subfolder"] / latent["filename"]), return_metadata=True)
-    assert all(torch.equal(restored[name], tensor) for name, tensor in zip(("video", "audio"), streams))
-    assert labels == {"format": "h3_motion_context_av_v1", "pin_frames": "0", "prompt": "Cross the bridge at dusk.", "geiru_drop": "17"}
+    assert "latents" not in result and latent.read_bytes() == b"upstream"
+    assert {f.name for f in (take_dir / "clip.arisu").iterdir()} == {"take.json", "audio.wav"}
     with pytest.raises(FileExistsError):
         save(video, **options)
-    assert record(output, result) == modern
+    assert record(output, result) == modern and latent.read_bytes() == b"upstream"
 
     # Each encoder honours its own CRF scale: a lower value keeps more of a noisy picture.
     sizes = {}

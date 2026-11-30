@@ -2385,38 +2385,6 @@
         "extra_pnginfo": [
           "EXTRA_PNGINFO"
         ]
-      },
-      "optional": {
-        "director_latent": [
-          "LATENT",
-          {
-            "advanced": true
-          }
-        ],
-        "director_pin_frames": [
-          "INT",
-          {
-            "advanced": true,
-            "forceInput": true,
-            "min": 0
-          }
-        ],
-        "director_prompt": [
-          "STRING",
-          {
-            "advanced": true,
-            "forceInput": true,
-            "multiline": false
-          }
-        ],
-        "director_geiru_drop": [
-          "INT",
-          {
-            "advanced": true,
-            "forceInput": true,
-            "min": 0
-          }
-        ]
       }
     },
     "input_order": {
@@ -2431,12 +2399,6 @@
       "hidden": [
         "prompt",
         "extra_pnginfo"
-      ],
-      "optional": [
-        "director_latent",
-        "director_pin_frames",
-        "director_prompt",
-        "director_geiru_drop"
       ]
     },
     "is_input_list": false,

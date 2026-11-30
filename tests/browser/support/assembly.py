@@ -339,19 +339,19 @@ def inspect_assembly(page: Page, server: FixtureServer, name: str):
 
     # A plain video and Director footage can share a confirmation. Cancel keeps both files and rows.
     panel.get_by_label("Select found.webm", exact=True).check()
-    panel.get_by_label("Select Segment 01", exact=True).check()
+    panel.get_by_label("Select Segment 02", exact=True).check()
     delete.click()
     confirm = page.get_by_role("dialog", name="Delete Files from Disk", exact=True)
     expect(confirm.get_by_role("button", name="Delete 1 Folder and 5 Files", exact=True)).to_be_enabled()
-    director_folder = "output:" + imported[0]["path"].rsplit("/", 1)[0] + "/"
+    director_folder = "output:" + imported[1]["path"].rsplit("/", 1)[0] + "/"
     expect(confirm.get_by_text(director_folder, exact=True)).to_be_visible()
-    expect(confirm).to_contain_text(director_folder + "clip.arisu/latent.safetensors")
-    expect(confirm).to_contain_text("output:" + imported[0]["path"])
+    expect(confirm).to_contain_text(director_folder + "clip_00001.safetensors")
+    expect(confirm).to_contain_text("output:" + imported[1]["path"])
     expect(confirm).to_contain_text("output:" + edit(page, node_id)["entries"][-1]["path"])
     confirm.get_by_role("button", name="Cancel", exact=True).click()
     expect(panel.locator(".entry")).to_have_count(5)
     assert not server.video_deleted
-    panel.get_by_label("Select Segment 01", exact=True).uncheck()
+    panel.get_by_label("Select Segment 02", exact=True).uncheck()
     panel.get_by_label("Select found.webm", exact=True).uncheck()
     panel.get_by_label("Select shot_00002_.mp4", exact=True).check()
     delete.click()

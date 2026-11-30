@@ -251,13 +251,9 @@ class FixtureServer:
                         files.extend([(f"{directory}/take.json", 1200), (f"{directory}/audio.wav", 512044)])
                     elif origin == "director":
                         directory = entry["path"].rsplit("/", 1)[0]
-                        files.extend(
-                            [
-                                (f"{directory}/clip.arisu/latent.safetensors", 128000),
-                                (f"{directory}/clip.arisu/take.json", 1000),
-                                (f"{directory}/clip.arisu/audio.wav", 512044),
-                            ]
-                        )
+                        files.extend([(f"{directory}/clip.arisu/take.json", 1000), (f"{directory}/clip.arisu/audio.wav", 512044)])
+                        if self.director_takes.get(found["take"]["take"], {}).get("latent"):
+                            files.append((f"{directory}/clip_00001.safetensors", 128000))
                     files.append((entry["path"], 2400000))
                 if allowed and body["confirm"]:
                     self.video_deleted.add(entry["path"])
@@ -559,6 +555,8 @@ class FixtureServer:
             return web.json_response(completed)
         if path in ("/arisu/workbench/release", "/arisu/workbench/cancel", "/arisu/workbench/action") and method == "POST":
             return web.json_response({"accepted": True})
+        if path == "/arisu/resources/director-project" and method == "GET" and request.query.get("project") == PROJECT:
+            return web.json_response({"project": PROJECT})
         if path == "/arisu/resources/director-take" and request.query.get("take") in self.director_takes:
             return web.json_response(self.director_takes[request.query["take"]])
         if path.startswith("/arisu/video/"):

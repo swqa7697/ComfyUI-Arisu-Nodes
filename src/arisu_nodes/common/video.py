@@ -209,21 +209,6 @@ def parse_take_context(text: Any) -> Dict[str, Any]:
     return value
 
 
-def director_latent_metadata(pin_frames: Optional[int], prompt: Optional[str], geiru_drop: Optional[int]) -> Dict[str, str]:
-    """Record the connected Save Latent inputs in the H3 safetensors header."""
-    labels = {"format": "h3_motion_context_av_v1"}
-    for name, frames in (("pin_frames", pin_frames), ("geiru_drop", geiru_drop)):
-        if frames is not None:
-            if type(frames) is not int or frames < 0:
-                raise ValueError(f"{name} must be a nonnegative frame count")
-            labels[name] = str(frames)
-    if prompt is not None:
-        if not isinstance(prompt, str):
-            raise ValueError("the Director latent prompt must be text")
-        labels["prompt"] = prompt
-    return labels
-
-
 def legacy_segment(prompt: str, take: str) -> Optional[Dict[str, Any]]:
     """Recover display text from a Director prompt that actually targeted this take, without executing its graph."""
     if not isinstance(prompt, str) or len(prompt) > 2 * 1024 * 1024:

@@ -61,6 +61,7 @@ function arisuSaver(project_prefix) {
  */
 function serve(server) {
   const answer = (route, init) => {
+    api.responses.push(answer);
     if (route === '/prompt') {
       const body = JSON.parse(init.body);
       server.prompts.push(body);
@@ -69,23 +70,28 @@ function serve(server) {
     if (route.startsWith('/history/')) {
       const id = route.slice('/history/'.length);
       const { prompt, partial_execution_targets: targets } = server.prompts.find((body) => body.prompt_id === id);
-      const combined = targets.length === 1;
-      const project = prompt[targets[0]].inputs.project_prefix;
-      const subfolder = combined
-        ? `${project ? 'motion_context/fixed/director' : 'arisu_director'}/${id}`
-        : prompt[targets[1]].inputs.filename_prefix.replace(/\/clip$/, '');
-      const files = { images: [{ filename: combined ? 'clip.mp4' : 'clip_00002_.mp4', subfolder, type: 'output' }], animated: [true] };
-      if (combined) files.latents = [{ filename: 'latent.safetensors', subfolder: subfolder + '/clip.arisu', type: 'output' }];
+      const video = prompt[targets[0]];
+      const segmentSaver = video.class_type === 'ArisuSaveVideoSegment';
+      const project = video.inputs.project_prefix;
+      const subfolder = segmentSaver
+        ? `${project ? `${project}/director` : 'arisu_director'}/${id}`
+        : video.inputs.filename_prefix.replace(/\/clip$/, '');
+      const latentFolder = server.latentFolder ?? prompt[targets[1]].inputs.filename_prefix.replace(/\/clip$/, '');
+      const files = { images: [{ filename: segmentSaver ? 'clip.mp4' : 'clip_00002_.mp4', subfolder, type: 'output' }], animated: [true] };
       return jsonResponse(200, {
         [id]: {
           status: { status_str: 'success', completed: true },
           outputs: {
             // The latent already took counter 1 in this directory, so a stock saver's video is number 2.
             [targets[0]]: files,
-            ...(combined ? {} : { [targets[1]]: { latents: [{ filename: LATENT, subfolder, type: 'output' }] } }),
+            [targets[1]]: { latents: [{ filename: LATENT, subfolder: latentFolder, type: 'output' }] },
           },
         },
       });
+    }
+    if (route.startsWith('/arisu/resources/director-project?')) {
+      const query = new URLSearchParams(route.slice(route.indexOf('?') + 1));
+      return jsonResponse(200, { project: query.get('project').replace('%second%', '37') });
     }
     if (route.startsWith('/arisu/resources/director-take?')) {
       const query = new URLSearchParams(route.slice(route.indexOf('?') + 1));
@@ -97,7 +103,7 @@ function serve(server) {
     throw new Error(`unexpected request ${route}`);
   };
   resetApi();
-  for (let i = 0; i < 64; i++) api.responses.push(answer);
+  api.responses.push(answer);
 }
 
 test('Director renders through either saver into the legacy or project layout and keeps footage after its latent is removed', async () => {
@@ -128,25 +134,28 @@ test('Director renders through either saver into the legacy or project layout an
   legacy.files = { video: 'legacy fingerprint', latent: 'legacy fingerprint' };
   // the receipt is located by its saved directory, whatever counter the video received
   assert.deepEqual(takeLocation(legacy), { project: '', dir: `arisu_director/${legacy.id}` });
-  assert.deepEqual(server.inspected.at(-1), { take: legacy.id, video: 'clip_00002_.mp4' });
+  assert.deepEqual(server.inspected.at(-1), { take: legacy.id, video: 'clip_00002_.mp4', latent: LATENT });
   await refresh();
   assert.equal(renderStatus(director, 'a', FILM), 'Rendered');
 
   // the pack's saver with a project: Director reads it through Path Builder, String Concatenate and a
   // primitive before the run, and both savers write below <project>/director/<take>
   output = chain(arisuSaver(['12', 0]));
-  output[12] = { class_type: 'ArisuPathBuilder', inputs: { segment_2: ['14', 0], segment_1: ' motion_context/', segment_3: '' } };
+  output[12] = { class_type: 'ArisuPathBuilder', inputs: { segment_2: ['14', 0], segment_1: ' motion_context/', segment_3: '%second%' } };
   output[14] = { class_type: 'StringConcatenate', inputs: { string_a: 'fix', string_b: ['13', 0], delimiter: '' } };
   output[13] = { class_type: 'PrimitiveString', inputs: { value: 'ed/' } };
   await render('a');
   const first = renderTake(director, 'a');
-  const dir = `motion_context/fixed/director/${first.id}`;
+  const project = 'motion_context/fixed/37';
+  const dir = `${project}/director/${first.id}`;
   assert.notEqual(first.id, legacy.id);
   assert.equal('filename_prefix' in last().prompt[11].inputs, false);
-  assert.deepEqual(last().prompt[11].inputs.project_prefix, ['12', 0], 'the project wire stays; the server resolves it again');
-  assert.deepEqual(last().partial_execution_targets, ['11']);
-  assert.deepEqual(last().prompt[11].inputs.director_latent, ['5', 0]);
-  assert.equal(last().prompt[3].inputs.latent_path, 'motion_context/fixed/director');
+  assert.deepEqual(output[11].inputs.project_prefix, ['12', 0], 'the editable graph keeps the project wire');
+  assert.equal(last().prompt[11].inputs.project_prefix, project);
+  assert.deepEqual(Object.keys(last().prompt[11].inputs).sort(), Object.keys(output[11].inputs).sort());
+  assert.deepEqual(last().partial_execution_targets, ['11', '6']);
+  assert.deepEqual(last().prompt[6].inputs, { latent: ['5', 0], filename_prefix: `${dir}/clip`, clip_index: 1 });
+  assert.equal(last().prompt[3].inputs.latent_path, `${project}/director`);
   assert.deepEqual(JSON.parse(last().prompt[11].inputs.take_context), {
     take: first.id,
     identity: { uid: first.identity.uid, order: 1, title: 'A' },
@@ -155,14 +164,14 @@ test('Director renders through either saver into the legacy or project layout an
     transition: 'cut',
   });
   assert.equal(output[11].inputs.take_context, '', 'only the submitted copy carries a context');
-  assert.deepEqual([first.saver, first.project], ['ArisuSaveVideoSegment', 'motion_context/fixed']);
-  assert.deepEqual(takeLocation(first), { project: 'motion_context/fixed', dir });
-  assert.deepEqual(server.inspected.at(-1), { take: first.id, video: 'clip.mp4', project: 'motion_context/fixed' });
+  assert.deepEqual([first.saver, first.project], ['ArisuSaveVideoSegment', project]);
+  assert.deepEqual(takeLocation(first), { project, dir });
+  assert.deepEqual(server.inspected.at(-1), { take: first.id, video: 'clip.mp4', project, latent: LATENT });
 
   // a continuation loads its predecessor's latent from that take's own directory and names it in the context
   await render('b');
   const second = renderTake(director, 'b');
-  assert.deepEqual([last().prompt[3].inputs.latent_path, last().prompt[3].inputs.clip_index], [`${dir}/clip.arisu/latent.safetensors`, 1]);
+  assert.deepEqual([last().prompt[3].inputs.latent_path, last().prompt[3].inputs.clip_index], [`${dir}/${LATENT}`, 1]);
   assert.deepEqual(JSON.parse(last().prompt[11].inputs.take_context), {
     take: second.id,
     identity: { uid: second.identity.uid, order: 2, title: 'B' },
@@ -181,7 +190,7 @@ test('Director renders through either saver into the legacy or project layout an
   assert.deepEqual([renderStatus(director, 'a', FILM), renderStatus(director, 'b', FILM)], ['Latent removed', 'Output unavailable']);
   await assert.rejects(render('b'));
   assert.deepEqual(await revisionFootage(director, FILM, 1), {
-    project: 'motion_context/fixed',
+    project,
     take: first.id,
     video: first.video.filename,
     segment: 'a',
@@ -192,6 +201,19 @@ test('Director renders through either saver into the legacy or project layout an
   assert.equal(await revisionFootage(director, FILM, 0), null, 'a cut starts from the film plan');
   server.removed.latent.clear();
   server.removed.video.clear();
+
+  // Two history outputs from different takes cannot complete a render or displace its last usable take.
+  server.latentFolder = 'another/take';
+  await assert.rejects(render('b'), /do not belong/);
+  assert.equal(director.properties.directorRenders.pending, null);
+  assert.equal(renderTake(director, 'b').id, second.id);
+  delete server.latentFolder;
+
+  // A saved take from the former combined writer resumes from its recorded companion file.
+  first.latent = { type: 'output', subfolder: `${dir}/clip.arisu`, filename: 'latent.safetensors' };
+  await render('b');
+  assert.equal(last().prompt[3].inputs.latent_path, `${dir}/clip.arisu/latent.safetensors`);
+  assert.ok(server.inspected.some((lookup) => lookup.take === first.id && lookup.latent === 'clip.arisu/latent.safetensors'));
 
   // receipts whose files sit outside their take's directory locate nowhere
   for (const [name, take] of Object.entries({
@@ -398,7 +420,7 @@ test('Director renders through either saver into the legacy or project layout an
   assert.equal(renderTake(director, 'b').predecessor, take.id);
   assert.equal(last().prompt[3].inputs.latent_path, take.latent.subfolder + '/' + take.latent.filename);
   assert.deepEqual(
-    [last().prompt[11].inputs.director_prompt, last().prompt[11].inputs.director_pin_frames, last().prompt[11].inputs.director_geiru_drop],
+    [last().prompt[6].inputs.prompt, last().prompt[6].inputs.pin_frames, last().prompt[6].inputs.geiru_drop],
     [
       ['1', 0],
       ['4', 1],

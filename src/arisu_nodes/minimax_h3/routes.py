@@ -10,15 +10,24 @@ import os
 import stat
 import threading
 from dataclasses import replace
+from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 import folder_paths
 from aiohttp import web
 
-from ..common.core import PREVIEW_CONTENT_TYPE, browse_directory, contained_path, image_content_type, is_animated_image, relative_path
+from ..common.core import (
+    PREVIEW_CONTENT_TYPE,
+    browse_directory,
+    contained_path,
+    expand_save_prefix,
+    image_content_type,
+    is_animated_image,
+    relative_path,
+)
 from ..common.media import StaleResource, UnsupportedMedia, source_path
 from ..common.paths import image_roots, select_root
-from .core import Resource, media_kind
+from .core import Resource, canvas_from_megapixels, media_kind
 from .director_media import director_video_path
 from .media import metadata, poster
 from .proxies import ProxyBusy, ProxyJob, ProxyManager
@@ -122,15 +131,27 @@ def listing(root: str, path: str, tree: bool) -> Dict[str, Any]:
     }
 
 
-def director_take(output_root: str, take: str, video: str, project: str = "") -> Dict[str, bool]:
-    """Identify the finished artifacts of one Director render inside the output root.
+def director_project(output_root: str, project: str, aspect_ratio: str, megapixels: str) -> str:
+    """Resolve one take's project against the film canvas and the current server time before queueing both savers."""
+    budget = float(megapixels)
+    if not 0.1 <= budget <= 16:
+        raise ValueError("megapixels must be between 0.1 and 16")
+    width, height = canvas_from_megapixels(aspect_ratio, budget)
+    resolved = expand_save_prefix(project, width, height, datetime.now()) if project.strip() else ""
+    contained_path(output_root, f"{resolved}/director" if resolved else "arisu_director")
+    return resolved
 
-    A project selects ``<project>/director/<take>``; without one the original ``arisu_director/<take>`` is read.
-    The video alone keeps a take available for assembly, so a removed latent still reports the video.
-    """
+
+def director_take(output_root: str, take: str, video: str, project: str = "", latent: Optional[str] = None) -> Dict[str, bool]:
+    """Check the saved video and the exact latent named by its receipt. Older clients infer the latent from the video name."""
     directory = os.path.dirname(director_video_path(take, video, project))
+    motion_latent = "clip_00001.safetensors"
+    default_latent = "clip.arisu/latent.safetensors" if video == "clip.mp4" else motion_latent
+    if latent is None:
+        latent = default_latent
+    elif latent not in (motion_latent, default_latent):
+        raise ValueError("invalid Director latent location")
     available: Dict[str, bool] = {}
-    latent = "clip.arisu/latent.safetensors" if video == "clip.mp4" else "clip_00001.safetensors"
     for kind, filename in (("video", video), ("latent", latent)):
         path = contained_path(output_root, f"{directory}/{filename}")
         try:
@@ -206,11 +227,28 @@ def register_routes(routes: web.RouteTableDef, app: Optional[web.Application] = 
 
         return decorate
 
+    @route("GET", "/director-project")
+    async def resolve_director_project(request: web.Request) -> web.Response:
+        query = request.query
+        project = await bounded(
+            director_project,
+            folder_paths.get_output_directory(),
+            query.get("project", ""),
+            query.get("aspect_ratio", ""),
+            query.get("megapixels", ""),
+        )
+        return web.json_response({"project": project}, headers={**HEADERS, "Cache-Control": "no-store"})
+
     @route("GET", "/director-take")
     async def inspect_director_take(request: web.Request) -> web.Response:
         query = request.query
         result = await bounded(
-            director_take, folder_paths.get_output_directory(), query.get("take", ""), query.get("video", ""), query.get("project", "")
+            director_take,
+            folder_paths.get_output_directory(),
+            query.get("take", ""),
+            query.get("video", ""),
+            query.get("project", ""),
+            query.get("latent"),
         )
         return web.json_response(result, headers={**HEADERS, "Cache-Control": "no-store"})
 

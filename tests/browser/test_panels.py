@@ -144,9 +144,9 @@ def inspect_native_nodes(page: Page, name: str):
 
 
 def inspect_saver(page: Page, node_id: str):
-    """The saver shows its own CRF scale per codec, keeps a custom quality, and hides Director's provenance field."""
+    """Check the saver controls and restore an older graph while preserving its video and project connections."""
     page.evaluate(
-        """id => {
+        """async id => {
         const app = window.comfyAPI.app.app, node = app.graph.getNodeById(id);
         const widget = name => node.widgets.find(w => w.name === name);
         const check = (actual, expected, message) => { if (JSON.stringify(actual) !== JSON.stringify(expected)) throw Error(message + ': ' + JSON.stringify(actual)); };
@@ -163,6 +163,37 @@ def inspect_saver(page: Page, node_id: str):
         saved.widgets_values[node.widgets.indexOf(context)] = '{"segment":"typed"}';
         node.configure(saved);
         check(widget('take_context').serializeValue(), '', 'An imported provenance value never reaches a prompt');
+
+        class SaverSource extends LGraphNode {
+            constructor() {
+                super();
+                this.addOutput('video', 'VIDEO'); this.addOutput('path', 'STRING'); this.addOutput('latent', 'LATENT');
+            }
+        }
+        LiteGraph.registerNodeType('FixtureLegacySaverSource', SaverSource);
+        const source = LiteGraph.createNode('FixtureLegacySaverSource');
+        app.graph.add(source);
+        for (const [name, type] of [['director_latent','LATENT'],['director_pin_frames','INT'],['director_prompt','STRING'],['director_geiru_drop','INT']])
+            node.addInput(name, type);
+        const latentInputs = node.inputs.splice(node.findInputSlot('director_latent'), 4);
+        node.inputs.splice(node.findInputSlot('video') + 1, 0, ...latentInputs);
+        source.connect(0, node, node.findInputSlot('video'));
+        source.connect(1, node, node.findInputSlot('project_prefix'));
+        source.connect(2, node, node.findInputSlot('director_latent'));
+        app.canvas.copyToClipboard(new Set([source, node]));
+        await app.loadGraphData(app.graph.serialize(), true, true, app.extensionManager.workflow.activeWorkflow);
+        function checkSavedWires(saver, upstream) {
+            check(saver.inputs.filter(input => input.name.startsWith('director_')).map(input => input.name), [], 'Removed latent inputs');
+            for (const [origin, name] of ['video', 'project_prefix'].entries()) {
+                const slot = saver.findInputSlot(name), link = saver.getInputLink(slot);
+                check([link?.origin_id, link?.origin_slot, link?.target_slot], [upstream.id, origin, slot], name + ' wire restored');
+            }
+            check(upstream.outputs.map(out => out.links?.length ?? 0), [1, 1, 0], 'Saved wires');
+        }
+        checkSavedWires(app.graph.getNodeById(id), app.graph.getNodeById(source.id));
+        app.canvas.pasteFromClipboard();
+        const copies = [...app.canvas.selectedItems];
+        checkSavedWires(copies.find(n => n.type === node.type), copies.find(n => n.type === source.type));
     }""",
         node_id,
     )

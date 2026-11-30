@@ -55,7 +55,6 @@ from .video import (
     EMPTY_EDIT,
     LAYOUTS,
     TAKE_AUDIO,
-    director_latent_metadata,
     director_take_id,
     embedded_samples,
     exact_rate,
@@ -820,10 +819,6 @@ class ArisuSaveVideoSegment(io.ComfyNode):
                 io.Combo.Input("codec", options=list(CODECS), default="h264", tooltip=_CODEC_TOOLTIP),
                 io.Int.Input("crf", default=18, min=0, max=63, tooltip=_CRF_TOOLTIP),
                 io.String.Input("take_context", default="", socketless=True, tooltip="Set by Director renders; leave blank."),
-                io.Latent.Input("director_latent", optional=True, advanced=True),
-                io.Int.Input("director_pin_frames", optional=True, force_input=True, advanced=True, min=0),
-                io.String.Input("director_prompt", optional=True, force_input=True, advanced=True),
-                io.Int.Input("director_geiru_drop", optional=True, force_input=True, advanced=True, min=0),
             ],
             outputs=[io.Video.Output("video", tooltip="The input video, unchanged.")],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
@@ -870,10 +865,6 @@ class ArisuSaveVideoSegment(io.ComfyNode):
         codec: str,
         crf: int,
         take_context: str,
-        director_latent: Optional[Dict[str, Any]] = None,
-        director_pin_frames: Optional[int] = None,
-        director_prompt: Optional[str] = None,
-        director_geiru_drop: Optional[int] = None,
     ) -> io.NodeOutput:
         """Encode, measure and publish one take.
 
@@ -884,10 +875,6 @@ class ArisuSaveVideoSegment(io.ComfyNode):
             codec: ``h264``, ``h265`` or ``av1``.
             crf: The quality on the selected encoder's scale.
             take_context: Optional Director provenance as JSON.
-            director_latent: Sampled H3 video and audio for the next continuation.
-            director_pin_frames: Actual overlap reported for this take.
-            director_prompt: Prompt used to condition this take.
-            director_geiru_drop: Number of frames removed from the tail.
 
         Returns:
             The unchanged video, with the stock video preview and the take summary as ui.
@@ -918,31 +905,8 @@ class ArisuSaveVideoSegment(io.ComfyNode):
         tools = detect_tools()
         encoder = select_encoder(tools, codec)
         target = resolve_take_prefix(project_prefix, clip_name, width, height, datetime.now(), context["take"])
-        if director_latent is not None and not context["take"]:
-            raise ValueError("a Director latent requires a take")
-        labels = director_latent_metadata(director_pin_frames, director_prompt, director_geiru_drop)
-        reservation = reserve_take(
-            folder_paths.get_output_directory(),
-            target.directory,
-            target.stem,
-            directed=bool(context.get("identity") or director_latent is not None),
-        )
+        reservation = reserve_take(folder_paths.get_output_directory(), target.directory, target.stem, directed="identity" in context)
         try:
-            if director_latent is not None:
-                samples = director_latent["samples"]
-                parts = samples.unbind() if hasattr(samples, "unbind") and not isinstance(samples, torch.Tensor) else samples
-                if (
-                    not isinstance(parts, (list, tuple))
-                    or len(parts) != 2
-                    or not all(isinstance(part, torch.Tensor) for part in parts)
-                    or parts[0].ndim != 5
-                ):
-                    raise ValueError("expected a sampled H3 video/audio latent pair")
-                comfy.utils.save_torch_file(
-                    {key: part.detach().cpu().contiguous() for key, part in zip(("video", "audio"), parts)},
-                    reservation.part("latent.safetensors"),
-                    metadata=labels,
-                )
             audio_part = reservation.part("audio.wav.part")
             if waveform is not None:
                 _write_pcm(audio_part, waveform, rate)
@@ -1024,8 +988,6 @@ class ArisuSaveVideoSegment(io.ComfyNode):
             discard_take(reservation)
             raise
         preview = ui.PreviewVideo([ui.SavedResult(reservation.name + ".mp4", target.directory, io.FolderType.output)]).as_dict()
-        if director_latent is not None:
-            preview["latents"] = [{"filename": "latent.safetensors", "subfolder": target.directory + "/clip.arisu", "type": "output"}]
         preview["arisu_take"] = [take_summary(record)]
         return io.NodeOutput(video, ui=preview)
 

@@ -314,12 +314,27 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
         director_id: node("ArisuMiniMaxH3DirectorWorkbench"),
         "hybrid": node("ArisuMiniMaxH3HybridToVideo", prompt=[director_id, 0], video_settings=[director_id, 1], resources=[director_id, 2]),
         loader: node("MiniMaxH3MotionContextLoadLatent"),
-        "motion": node("MiniMaxH3MotionContext", context_latent=[loader, 0], conditioning=["hybrid", 0], latent=["hybrid", 1]),
-        "sampler": node("KSampler", positive=["motion", 0], latent_image=["hybrid", 1]),
-        latent: node("MiniMaxH3MotionContextSaveLatent", latent=["sampler", 0]),
+        "motion": node(
+            "MiniMaxH3MotionContext",
+            context_latent=[loader, 0],
+            conditioning=["hybrid", 0],
+            latent=["hybrid", 1],
+            hold="masked",
+            geiru_drop=[director_id, 3],
+        ),
+        "sampler": node("KSampler", positive=["motion", 0], latent_image=["motion", 2]),
+        latent: node(
+            "MiniMaxH3MotionContextSaveLatent",
+            latent=["sampler", 0],
+            pin_frames=["motion", 1],
+            prompt=[director_id, 0],
+            geiru_drop=["motion", 3],
+        ),
         "picture": node("VAEDecode", samples=["sampler", 0]),
         "sound": node("VAEDecodeAudio", samples=["sampler", 0]),
-        "trim": node("MiniMaxH3MotionContextTrim", images=["picture", 0], audio=["sound", 0], trim_frames=["motion", 1]),
+        "trim": node(
+            "MiniMaxH3MotionContextTrim", images=["picture", 0], audio=["sound", 0], trim_frames=["motion", 1], geiru_drop=["motion", 3]
+        ),
         "video": node("CreateVideo", images=["trim", 0], audio=["trim", 1]),
         "paths": node("ArisuPathBuilder", segment_1="films", segment_2=" night shoot/"),
         save: node(
@@ -344,18 +359,17 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
         body = route.request.post_data_json
         graph, key = body["prompt"], body["prompt_id"]
         subfolder = f"{project}/director/{key}"
-        # The take context locates the video; the latent uses the same project directory.
-        assert "filename_prefix" not in graph[save]["inputs"]
-        assert graph[save]["inputs"]["director_latent"] == graph[latent]["inputs"]["latent"]
-        assert body["partial_execution_targets"] == [save]
+        # Both output nodes save their own artifact under the same take.
+        assert set(body["partial_execution_targets"]) == {save, latent}
+        assert set(graph[save]["inputs"]) == set(output[save]["inputs"])
+        assert graph[save]["inputs"]["project_prefix"] == project
+        assert graph[latent]["inputs"] == {**output[latent]["inputs"], "filename_prefix": subfolder + "/clip", "clip_index": 1}
         jobs.append({"id": key, "previous": graph[loader]["inputs"], "context": json.loads(graph[save]["inputs"]["take_context"])})
         history[key] = {
             "status": {"status_str": "success", "completed": True},
             "outputs": {
-                save: {
-                    "images": [{"type": "output", "subfolder": subfolder, "filename": "clip.mp4"}],
-                    "latents": [{"type": "output", "subfolder": subfolder + "/clip.arisu", "filename": "latent.safetensors"}],
-                },
+                save: {"images": [{"type": "output", "subfolder": subfolder, "filename": "clip.mp4"}]},
+                latent: {"latents": [{"type": "output", "subfolder": subfolder, "filename": "clip_00001.safetensors"}]},
             },
         }
         files[key] = {"video": True, "latent": True}
@@ -400,15 +414,17 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
         assert launch["context"] == {"take": launch["id"], "segment": "launch", "predecessor": None, "transition": "cut"}
         assert follow["context"] == {"take": follow["id"], "segment": "follow", "predecessor": launch["id"], "transition": "continuation"}
         assert launch["previous"]["latent_path"] == f"{project}/director" and launch["previous"]["clip_index"] == 0
-        assert follow["previous"]["latent_path"] == f"{project}/director/{launch['id']}/clip.arisu/latent.safetensors"
+        assert follow["previous"]["latent_path"] == f"{project}/director/{launch['id']}/clip_00001.safetensors"
         # The file check names the project, and the take context was written only into the submitted copies.
         mine = [query for query in asked if query["take"][0] in files]
-        assert mine and all(query["project"] == [project] and query["video"] == ["clip.mp4"] for query in mine)
+        assert mine and all(
+            query["project"] == [project] and query["video"] == ["clip.mp4"] and query.get("latent") == ["clip_00001.safetensors"]
+            for query in mine
+        )
         # Receipts of the earlier stock-saver renders are still checked at their original location.
         legacy = [query for query in asked if query["take"][0] not in files]
         assert legacy and all("project" not in query and query["video"] == ["clip_00001_.mp4"] for query in legacy)
-        assert page.evaluate("id => window.directorProjectGraph[id].inputs", save)["take_context"] == ""
-        assert "filename_prefix" not in page.evaluate("id => window.directorProjectGraph[id].inputs", save)
+        assert page.evaluate("id => window.directorProjectGraph[id].inputs", save) == output[save]["inputs"]
         receipts = page.evaluate("id => window.comfyAPI.app.app.graph.getNodeById(id).properties.directorRenders.takes", director_id)
         assert [(take["project"], take["saver"], take["video"]["subfolder"]) for take in receipts] == [
             (project, "ArisuSaveVideoSegment", f"{project}/director/{launch['id']}"),

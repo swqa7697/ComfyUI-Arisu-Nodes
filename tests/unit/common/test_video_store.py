@@ -110,6 +110,21 @@ def test_takes_and_exports_are_claimed_published_and_deleted_without_touching_ot
         and (videos / "clip_00003_.mp4").read_bytes() == b"someone else's file"
     )
 
+    # A Director video can claim its companion first. A second writer or a late collision must preserve sibling outputs.
+    directory = f"P/director/{JOB}"
+    fixed = reserve_take(str(output), directory, "clip", directed=True)
+    with pytest.raises(FileExistsError):
+        reserve_take(str(output), directory, "clip", directed=True)
+    sibling = output / directory / "clip_00001.safetensors"
+    sibling.write_bytes(b"upstream")
+    Path(fixed.part("video.part")).write_bytes(b"new video")
+    Path(fixed.video).symlink_to(outside / "planted.mp4")
+    with pytest.raises(FileExistsError):
+        publish_take(fixed, False, lambda video, audio: {})
+    discard_take(fixed)
+    assert sibling.read_bytes() == b"upstream" and Path(fixed.video).is_symlink() and not Path(fixed.companion).exists()
+    assert not (outside / "planted.mp4").exists()
+
     first = publish(output, "P/videos", "shot")
     directed = publish(output, f"P/director/{TAKE}", origin="director")
     (output / "P" / "director" / TAKE / "clip_00002_.mp4").write_bytes(b"stock render")

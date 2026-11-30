@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add MiniMax H3 Director Workbench to plan a multi-segment film from a brief and an asset library. Review and revise individual segments, render them in sequence, and resume from a saved Motion Context take.
+- Add MiniMax H3 Director Workbench to plan a multi-segment film from a brief and an asset library. Review and revise individual segments, render them in sequence, and resume from the Motion Context latent saved beside each take's video.
 - Add Save Video Segment to keep each render as a separate project take with an MP4, a take record, and uncompressed audio for editing.
 - Add Assemble Video to arrange saved takes and existing videos, import Director takes in film order, preview joins with sound, and export versioned films. Review and confirm file deletions from configured media directories.
 - Add MiniMax H3 SelfLift Progressive Sampler for low-resolution sampling followed by full-resolution refinement, with optional learned latent upscaling and support for Motion Context v0.8 holds. [Original sampler by facok](https://github.com/facok/comfyui-SelfLift)

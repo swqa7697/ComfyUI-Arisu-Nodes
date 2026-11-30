@@ -97,28 +97,22 @@ def _claim(directory: str, stem: str, counter: int) -> Reservation:
 def reserve_take(output_root: str, directory: str, stem: str, *, directed: bool = False) -> Reservation:
     """Create the take directory inside output and claim the next counter with an exclusive ``mkdir``.
 
-    Containment is checked before the directory is created and again afterwards. The claim is safe across
-    threads and processes; siblings such as ``clip_00001.safetensors`` do not take a number.
+    Containment is checked before creating directories and again afterwards. A Director take shares its
+    directory with other outputs and reserves the fixed video name through its own companion directory.
     """
     if not stem or stem in (".", ".."):
         raise ValueError("video prefix must end in a filename")
     target = contained_path(output_root, directory, allow_empty=True)
-    if directed:
-        # This saver owns both outputs. A previously claimed UUID is never reused, even after a retry.
-        if not director_take_id(directory) or stem != "clip":
-            raise ValueError("invalid Director destination")
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        target = contained_path(output_root, directory)
-        os.mkdir(target)
-        reservation = Reservation(contained_path(output_root, directory), stem, 0)
-        try:
-            os.mkdir(reservation.companion)
-        except OSError:
-            os.rmdir(target)
-            raise
-        return reservation
+    if directed and (not director_take_id(directory) or stem != "clip" or os.path.islink(os.path.join(output_root, directory))):
+        raise ValueError("invalid Director destination")
     os.makedirs(target, exist_ok=True)
     target = contained_path(output_root, directory, allow_empty=True)
+    if directed:
+        reservation = Reservation(target, stem, 0)
+        if os.path.lexists(reservation.video):
+            raise FileExistsError(reservation.video)
+        os.mkdir(reservation.companion)
+        return reservation
     return _claim(target, stem, _next_counter(target, stem))
 
 
@@ -170,7 +164,7 @@ def publish_take(reservation: Reservation, has_audio: bool, build: Callable[[str
 
 def discard_take(reservation: Reservation):
     """Remove one unfinished take: only this job's files, and the companion directory only when it is then empty."""
-    for path in (reservation.published, *(reservation.part(name) for name in (*_PARTS, TAKE_AUDIO, TAKE_RECORD, "latent.safetensors"))):
+    for path in (reservation.published, *(reservation.part(name) for name in (*_PARTS, TAKE_AUDIO, TAKE_RECORD))):
         if path:
             try:
                 os.unlink(path)
@@ -178,8 +172,6 @@ def discard_take(reservation: Reservation):
                 pass
     try:
         os.rmdir(reservation.companion)
-        if not reservation.counter:
-            os.rmdir(reservation.directory)
     except OSError:
         pass
 

@@ -12,6 +12,7 @@ import { hideWidget } from './widgets.js';
 
 const NODE_TYPE = 'ArisuSaveVideoSegment';
 const CONTEXT = 'take_context';
+const LEGACY_LATENT_INPUTS = new Set(['director_latent', 'director_pin_frames', 'director_prompt', 'director_geiru_drop']);
 
 function prepare(node) {
   const context = node.widgets?.find((widget) => widget.name === CONTEXT);
@@ -29,6 +30,22 @@ app.registerExtension({
   name: 'Arisu.Common.SaveVideoSegment',
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== NODE_TYPE) return;
+    const configure = nodeType.prototype.configure;
+    nodeType.prototype.configure = function (info) {
+      // Clipboard links can address sockets by position. Recreate the saved layout until ComfyUI restores those links.
+      for (const [slot, input] of (info.inputs ?? []).entries()) {
+        if (LEGACY_LATENT_INPUTS.has(input.name) && this.findInputSlot(input.name) < 0) this.inputs.splice(slot, 0, input);
+      }
+      return configure.apply(this, arguments);
+    };
+    const configured = nodeType.prototype.onAfterGraphConfigured;
+    nodeType.prototype.onAfterGraphConfigured = function () {
+      const result = configured?.apply(this, arguments);
+      for (let i = this.inputs.length - 1; i >= 0; i--) {
+        if (LEGACY_LATENT_INPUTS.has(this.inputs[i].name)) this.removeInput(i);
+      }
+      return result;
+    };
     for (const hook of ['onNodeCreated', 'onConfigure']) {
       const previous = nodeType.prototype[hook];
       nodeType.prototype[hook] = function () {

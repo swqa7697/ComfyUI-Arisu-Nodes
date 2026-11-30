@@ -142,15 +142,20 @@ export function takeLocation(take) {
   if (dir === `${LEGACY}/${take.id}`) project = '';
   else if (dir.endsWith(suffix) && dir.length > suffix.length) project = dir.slice(0, -suffix.length);
   else return null;
-  const latentPath = video.filename === 'clip.mp4' ? `${dir}/clip.arisu/latent.safetensors` : `${dir}/clip_00001.safetensors`;
-  if (take.latent && `${take.latent.subfolder}/${take.latent.filename}` !== latentPath) return null;
+  if (take.latent) {
+    const { subfolder, filename, type } = take.latent;
+    const upstream = subfolder === dir && filename === 'clip_00001.safetensors';
+    const legacy = video.filename === 'clip.mp4' && subfolder === `${dir}/clip.arisu` && filename === 'latent.safetensors';
+    if (type !== 'output' || (!upstream && !legacy)) return null;
+  }
   return { project, dir };
 }
 
 async function inspect(take, location = takeLocation(take)) {
-  if (!location) throw new Error('Saved outputs do not belong to this take.');
+  if (!location) throw Object.assign(new Error('Saved outputs do not belong to this take.'), { terminal: true });
   const query = new URLSearchParams({ take: take.id, video: take.video.filename });
   if (location.project) query.set('project', location.project);
+  if (take.latent) query.set('latent', `${take.latent.subfolder}/${take.latent.filename}`.slice(location.dir.length + 1));
   return request(`/arisu/resources/director-take?${query}`);
 }
 
@@ -307,7 +312,7 @@ function projectOf(graph, ids) {
   const project = resolveString(graph, graph[ids.saveVideo].inputs.project_prefix);
   if (project.unresolved)
     throw new Error('Director cannot read the project of Save Video Segment before the run. Type it there or connect Path Builder.');
-  return joinPath([project.value]);
+  return project.value;
 }
 
 function configureMotion(graph, ids, segment, previous, base = LEGACY) {
@@ -493,13 +498,19 @@ export async function renderSegments(node, document, remaining, onProgress = () 
     const directorMetadata = workflowNode(workflow, director);
     const seedHandlers = captureSeedHandlers(prompt);
     const ids = chain(graph, String(director), node, doc.film);
-    const project = projectOf(graph, ids);
+    const projectPrefix = projectOf(graph, ids);
     for (const [index, segment] of doc.segments.entries()) {
       if (index < start || (!remaining && index !== start)) continue;
       if (owner.stopped) break;
       const previous = segment.transition === 'continuation' ? await verifiedPredecessor(node, doc, segment.id) : null;
       const prior = currentTake(node, doc, index);
       if (prior && (remaining || prior.id === recovered?.id) && (await available(prior))) continue;
+      let project = '';
+      if (projectPrefix.trim()) {
+        // Both writers need one directory even when a project contains dimensions or a clock placeholder.
+        const query = new URLSearchParams({ project: projectPrefix, aspect_ratio: doc.film.aspect_ratio, megapixels: doc.film.megapixels });
+        ({ project } = await request(`/arisu/resources/director-project?${query}`));
+      }
       const id = resourceId();
       const prefix = joinPath([project ? `${project}/director` : LEGACY, id, 'clip']);
       const predecessor = previous ? currentTake(node, doc, index - 1).id : null;
@@ -515,13 +526,8 @@ export async function renderSegments(node, document, remaining, onProgress = () 
           .slice(0, 320)
           .join(''),
       };
-      const combined = ids.saver === ARISU_SAVER;
-      if (combined) {
-        graph[ids.saveVideo].inputs.director_latent = graph[ids.saveLatent].inputs.latent;
-        for (const name of ['pin_frames', 'prompt', 'geiru_drop']) {
-          const value = graph[ids.saveLatent].inputs[name];
-          if (value != null) graph[ids.saveVideo].inputs[`director_${name}`] = value;
-        }
+      if (ids.saver === ARISU_SAVER) {
+        graph[ids.saveVideo].inputs.project_prefix = project;
         graph[ids.saveVideo].inputs.take_context = JSON.stringify({
           take: id,
           segment: segment.id,
@@ -531,8 +537,8 @@ export async function renderSegments(node, document, remaining, onProgress = () 
         });
       } else {
         graph[ids.saveVideo].inputs.filename_prefix = prefix;
-        Object.assign(graph[ids.saveLatent].inputs, { filename_prefix: prefix, clip_index: 1 });
       }
+      Object.assign(graph[ids.saveLatent].inputs, { filename_prefix: prefix, clip_index: 1 });
       if (owner.stopped) break;
       setWorkflowWidget(directorMetadata, 'film_json', 0, graph[director].inputs.film_json);
       for (const prepareSeed of seedHandlers) prepareSeed();
@@ -543,7 +549,7 @@ export async function renderSegments(node, document, remaining, onProgress = () 
         predecessor,
         saveVideo: ids.saveVideo,
         identity,
-        saveLatent: combined ? ids.saveVideo : ids.saveLatent,
+        saveLatent: ids.saveLatent,
         saver: ids.saver,
         project,
       };
@@ -558,7 +564,7 @@ export async function renderSegments(node, document, remaining, onProgress = () 
             prompt_id: id,
             client_id: api.clientId,
             extra_data: { extra_pnginfo: { workflow } },
-            partial_execution_targets: combined ? [ids.saveVideo] : [ids.saveVideo, ids.saveLatent],
+            partial_execution_targets: [ids.saveVideo, ids.saveLatent],
           }),
         });
         if (response.prompt_id && uuid.test(response.prompt_id) && response.prompt_id !== id) {
