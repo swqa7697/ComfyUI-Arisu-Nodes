@@ -45,7 +45,9 @@ With a **masked** hold, SelfLift decodes the carried picture, resizes it and enc
 
 At low resolution, SelfLift resizes Arisu Hybrid's fitted first/last images before VAE encoding. When the conditioning contains a recognizable sequence of pinned frames, SelfLift encodes those frames together. If the supplied history contains that sequence, preceding frames warm up the decoder. Otherwise the guide tokens themselves supply the pixels. Other keyframes keep their usual spatial resize. High-resolution steps use the original conditioning.
 
-After a spatial lift, SelfLift uses the known Motion Context overlap to calibrate the lifted video's latent channels before adding noise for the high-resolution steps. This reduces continuation color and contrast changes from low-resolution prediction and upscaling. It adds no VAE encode/decode pass or denoiser evaluation. Calibration is skipped at `lowres_scale=1`, without a motion window, with a noise mask, or when the conditioning does not provide one consistent, varying reference. It changes the video prediction only; subsequent joint sampling can still affect both picture and sound.
+With a **masked** hold and a learned upscaler, SelfLift compares the upscaled overlap with the same frames from the original latent. It matches the average level and contrast of each latent channel before full-resolution refinement, then restores the original held frames. A flat channel supplies only a level correction. SelfLift can also recognize the joint video and audio hold without the optional inputs.
+
+With a **pinned** hold, SelfLift takes its color reference from the timed keyframes in the conditioning. Both corrections use existing video latents. They add no VAE pass or denoiser evaluation and apply only when the spatial resolution changes. The audio continues on its original Euler schedule.
 
 If you use Motion Context's optional single-step refine pass, keep SelfLift on the main sampling branch and use the ordinary sampler for refinement.
 

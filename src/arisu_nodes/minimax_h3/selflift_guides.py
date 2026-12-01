@@ -82,6 +82,23 @@ def calibrate_motion_lift(lifted: torch.Tensor, conditioning: Conditioning, trim
     return torch.cat(outputs, dim=0)
 
 
+def match_masked_lift(lifted: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+    """Restore the channel levels and contrast measured on the same held picture at target resolution."""
+    overlap = lifted[:, :, : prefix.shape[2]]
+    axes = (2, 3, 4)
+    source_std, source_mean = torch.std_mean(overlap.detach().to(device="cpu", dtype=torch.float64), dim=axes, unbiased=False, keepdim=True)
+    target_std, target_mean = torch.std_mean(prefix.detach().to(device="cpu", dtype=torch.float64), dim=axes, unbiased=False, keepdim=True)
+    if not all(torch.isfinite(stat).all() for stat in (source_std, source_mean, target_std, target_mean)):
+        raise ValueError("SelfLift: the masked Motion Context overlap contains non-finite latent values")
+    # A nearly flat or poorly reconstructed channel can still anchor its mean.
+    # Do not extrapolate an overlap's gain beyond a factor of two into an unseen shot.
+    ratio = target_std / source_std.clamp_min(1e-4)
+    reliable = (source_std > 1e-4) & (target_std > 1e-4) & (ratio >= 0.5) & (ratio <= 2.0)
+    gain = torch.where(reliable, ratio, 1.0)
+    offset = target_mean - source_mean * gain
+    return (lifted * gain.to(lifted)).add_(offset.to(lifted))
+
+
 def _resize_latent(latent: torch.Tensor, h: int, w: int) -> torch.Tensor:
     """Preserve the spatial-only fallback for guides with no accompanying pixels."""
     frames = latent.transpose(1, 2).flatten(0, 1) if latent.ndim == 5 else latent

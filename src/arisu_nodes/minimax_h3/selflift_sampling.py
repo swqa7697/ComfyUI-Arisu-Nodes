@@ -27,7 +27,14 @@ from comfy_extras.nodes_custom_sampler import Guider_Basic
 
 from . import selflift_tiling
 from .selflift_diagnostics import StageTimer, debug_dump, log_memory
-from .selflift_guides import calibrate_motion_lift, encode_masked_prefix, low_spatial_size, masked_motion_prefix, prepare_keyframes
+from .selflift_guides import (
+    calibrate_motion_lift,
+    encode_masked_prefix,
+    low_spatial_size,
+    masked_motion_prefix,
+    match_masked_lift,
+    prepare_keyframes,
+)
 from .selflift_lift import LatentLifter, artifact_aware_consistency_lift, paired_lifts
 
 _LOGGER = logging.getLogger(__name__)
@@ -201,6 +208,7 @@ def progressive_sample(
     source_video = streams[0].to(device)
     audio_streams = [s.to(device) for s in streams[1:]]
 
+    prefix = None
     if video:
         low_video = torch.nn.functional.interpolate(source_video.float(), size=(t, h, w), mode="trilinear", align_corners=False).to(
             dtype=source_video.dtype
@@ -298,7 +306,13 @@ def progressive_sample(
     z_lat_vae, z_pix_vae = paired_lifts(z0_low_vae, vae, (H, W), latent_upsample, latent_lifter, need_lat=need_lat, need_pix=need_pix)
     transition_timer.mark("paired_lifts")
     log_memory("transition lifts_ready", model.load_device)
-    z_lat = latent_format.process_in(z_lat_vae) if z_lat_vae is not None else None
+    z_lat = z_lat_vae
+    if prefix is not None and latent_lifter is not None and z_lat is not None:
+        # Native inpainting held the same picture on the low grid. Measure the learned
+        # lift on those rows before replacing them with the original high-resolution hold.
+        z_lat = match_masked_lift(z_lat, prefix)
+    if z_lat is not None:
+        z_lat = latent_format.process_in(z_lat)
     z_pix = latent_format.process_in(z_pix_vae) if z_pix_vae is not None else None
     # Rank spatial locations across channels, then restore each channel's own protected values.
     lift_mask = video_mask.amax(dim=1, keepdim=True) if video_mask is not None else None

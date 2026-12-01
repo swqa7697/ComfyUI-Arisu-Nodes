@@ -529,6 +529,54 @@ def check_motion_calibration_sampling(monkeypatch: pytest.MonkeyPatch):
                 torch.testing.assert_close(resumed_lift, torch.where(keep, video, lifted), rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(high_state[1], low_prediction[1] + (low_state[1] - low_prediction[1]) * (0.5 / 0.75))
 
+        # A masked hold supplies the known picture through the latent, with no pinned keyframes.
+        # Give the learned lift a channel cast and reduced contrast. Recover the unseen
+        # body's fine texture and changing levels before the first high Euler update.
+        held_steps = 7
+        truth = truth.clone()
+        truth[:, :, held_steps:] += torch.linspace(-0.5, 0.5, truth.shape[2] - held_steps).view(1, 1, -1, 1, 1)
+        truth[:, 0, :held_steps] = 0.5  # The hold gives this channel no contrast information.
+        truth[:, 2, :held_steps] *= 0.001
+        source = torch.zeros_like(truth)
+        source[:, :, :held_steps] = truth[:, :, :held_steps]
+        video_mask = torch.ones_like(source)
+        video_mask[:, :, :held_steps] = 0
+        joint = {"samples": NestedTensor([source, audio]), "noise_mask": NestedTensor([video_mask, torch.ones_like(audio)])}
+        cast = torch.linspace(-0.4, 0.3, 24).view(1, 24, 1, 1, 1)
+        contrast = torch.linspace(1.0, 0.7, 24).view_as(cast)
+        contrast[:, :3] = 1
+        lifted = truth * contrast + cast
+        # Two unreliable contrast estimates in the hold must leave the body's texture intact.
+        for channel, ratio in ((1, 0.001), (2, 1000)):
+            region = truth[:, channel, :held_steps].double()
+            mean = region.mean()
+            lifted[:, channel, :held_steps] = mean + (region - mean) * ratio + cast[:, channel]
+        patch.setattr(selflift_sampling, "prepare_keyframes", lambda cond, *_: cond)
+        patch.setattr(selflift_sampling, "encode_masked_prefix", lambda prefix, *_: prefix[..., ::2, ::2])
+        patch.setattr(selflift_sampling, "paired_lifts", lambda *args, **kwargs: (lifted, None))
+        evaluations.clear()
+        result = h3.ArisuMiniMaxH3SelfLiftProgressiveSampler.execute(
+            model=patcher(0.1),
+            conditioning=[(None, {})],
+            vae=VideoVae(),
+            latent_image=joint,
+            sampler=comfy.samplers.sampler_object("euler"),
+            sigmas=schedule,
+            seed=17,
+            transition_step=2,
+            lowres_scale=0.5,
+            rho=0.0,
+            w_min=0.5,
+            w_max=1.0,
+            upscaler_model="test.safetensors",
+            trim_frames=22,
+        )[0]
+        assert len(evaluations) == 4
+        high_video = evaluations[2][0][0]
+        recovered = (high_video - 0.5 * comfy.sample.prepare_noise(video, 18)) / 0.5
+        torch.testing.assert_close(recovered[:, :, held_steps:], truth[:, :, held_steps:], rtol=1e-5, atol=2e-6)
+        torch.testing.assert_close(result["samples"].unbind()[0][:, :, :held_steps], source[:, :, :held_steps])
+
 
 def check_motion_context_tiles():
     width = 13
