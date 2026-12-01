@@ -20,13 +20,14 @@ import latent_preview
 import pytest
 import torch
 from comfy.ldm.minimax.model import PackedLayout
+from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
 from comfy.nested_tensor import NestedTensor
 from comfy_extras.nodes_custom_sampler import Guider_Basic
 
 from src.arisu_nodes.minimax_h3 import nodes as h3
 from src.arisu_nodes.minimax_h3 import selflift_sampling, selflift_tiling, selflift_upscaler
 from src.arisu_nodes.minimax_h3.core import video_frame_count
-from src.arisu_nodes.minimax_h3.selflift_guides import calibrate_motion_lift, prepare_keyframes
+from src.arisu_nodes.minimax_h3.selflift_guides import calibrate_motion_lift, encode_masked_prefix, prepare_keyframes
 
 pytestmark = pytest.mark.comfyui
 
@@ -185,17 +186,20 @@ def test_progressive_euler_lifts_video_and_continues_audio(
     # diffusion wrapper separately to inspect the conditioning actually seen by each tile.
     check_masked_audio_video(monkeypatch, sample)
     check_motion_context_tiles()
-    check_motion_guides(caplog)
+    check_motion_guides(caplog, monkeypatch)
     check_motion_calibration_sampling(monkeypatch)
     check_native_learned_lift(tmp_path, monkeypatch)
 
 
-def check_motion_guides(caplog: pytest.LogCaptureFixture):
+def check_motion_guides(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch):
     class MotionVae(VideoVae):
         def __init__(self):
             self.encoded_frames = []
+            self.decoded_latents = []
+            self.latent_channels = 3
 
         def decode(self, latent: torch.Tensor) -> torch.Tensor:
+            self.decoded_latents.append(latent)
             frames = video_frame_count(latent.shape[2])
             pixels = torch.arange(frames, dtype=latent.dtype).view(-1, 1, 1, 1)
             return pixels.expand(frames, *latent.shape[-2:], 3)
@@ -203,7 +207,8 @@ def check_motion_guides(caplog: pytest.LogCaptureFixture):
         def encode(self, pixels: torch.Tensor) -> torch.Tensor:
             self.encoded_frames.append(pixels)
             # Select the first pixel frame of each H3 token in a 22-frame guide.
-            return pixels[[0, 1, 5, 9, 13, 17, 18]].movedim(-1, 0).unsqueeze(0)
+            encoded = pixels[[0, 1, 5, 9, 13, 17, 18]].movedim(-1, 0).unsqueeze(0)
+            return encoded.repeat(1, self.latent_channels // 3, 1, 1, 1)
 
     vae = MotionVae()
     previous = torch.randn(1, 3, 12, 4, 8)
@@ -250,6 +255,102 @@ def check_motion_guides(caplog: pytest.LogCaptureFixture):
     assert lazy(trim_frames=22) == lazy(trim_frames=0, context_latent=None) == []
     assert lazy(trim_frames=22, conditioning=cond, context_latent=None) == ["context_latent"]
     assert lazy(trim_frames=22, conditioning=[(None, {})], context_latent=None) == []
+
+    # The masked hold carries these same 7 tokens from before Geiru's dropped cycle.
+    # Check the actual clean latent entering both native Euler stages, independently of keyframe conditioning.
+    held = previous[:, :, 5:12]
+    video = torch.cat([held, torch.zeros_like(previous[:, :, :10])], dim=2)
+    sound = torch.ones(1, 4, 2, 65)
+    mask = torch.ones_like(video)
+    mask[:, :, :7] = 0
+    latent = {"samples": NestedTensor([video, sound]), "noise_mask": NestedTensor([mask, torch.ones_like(sound)])}
+    inputs = {"trim_frames": 22, "latent_image": latent, "lowres_scale": 0.5, "conditioning": [(None, {})], "vae": vae}
+    assert lazy(**inputs, context_latent=None) == ["context_latent"]
+    assert lazy(**(inputs | {"lowres_scale": 1.0}), context_latent=None) == []
+    mask[:, 2, 7, -1, -1] = 0.25
+    assert lazy(**inputs, context_latent=None) == []
+    mask[:, 2, 7, -1, -1] = 1
+    clean = []
+
+    def inspect_stages(guider, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes):
+        clean.append(comfy.utils.unpack_latents(latent_image, latent_shapes)[0].clone())
+        return cpu_euler(
+            guider, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes, lambda *_: None
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(comfy.samplers.CFGGuider, "outer_sample", inspect_stages)
+        patch.setattr(latent_preview, "prepare_callback", lambda *_args: lambda *_values: None)
+        sampling = {
+            "model": patcher(0.1),
+            "sampler": comfy.samplers.sampler_object("euler"),
+            "sigmas": torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0]),
+            "seed": 17,
+            "transition_step": 2,
+            "rho": 0.5,
+            "w_min": 0.0,
+            "w_max": 0.0,
+            "upscaler_model": "none",
+        }
+        sample = h3.ArisuMiniMaxH3SelfLiftProgressiveSampler.execute
+        output = sample(**inputs, **sampling, context_latent={"samples": [earlier, sound]})[0]
+        torch.testing.assert_close(vae.decoded_latents[-1], earlier)
+        torch.testing.assert_close(vae.encoded_frames[-1], pixels)
+
+        # With neither optional input connected, recognize the full H3 AV hold and decode its own head.
+        full_video = video.repeat(1, 8, 1, 1, 1)
+        full_sound = torch.ones(1, 32, 2, 93)
+        full_mask = mask.repeat(1, 8, 1, 1, 1)
+        release = torch.ones_like(full_sound)
+        release[..., :37] = 0
+        release[..., 37:39] = torch.tensor([0.25, 0.75])
+        joint = {"samples": NestedTensor([full_video, full_sound]), "noise_mask": NestedTensor([full_mask, release])}
+        implicit = {k: v for k, v in inputs.items() if k != "trim_frames"} | {"latent_image": joint}
+        vae.latent_channels = 24
+        assert lazy(**implicit, context_latent=None) == ["context_latent"]
+        sample(**implicit, **sampling)
+        torch.testing.assert_close(vae.decoded_latents[-1], full_video[:, :, :7])
+        torch.testing.assert_close(clean[2][0, 0, :7, 0, 0], torch.tensor(offsets).float())
+        for changed in (full_mask[:, 2, :1, 0, 0], release[:, 0, 0, :1]):
+            changed.fill_(0.5)
+            assert lazy(**implicit, context_latent=None) == []
+            changed.zero_()
+        release.fill_(1)
+        assert lazy(**implicit, context_latent=None) == []
+        assert lazy(**(implicit | {"latent_image": {"samples": full_video, "noise_mask": full_mask}}), context_latent=None) == []
+        vae.latent_channels = 3
+    torch.testing.assert_close(clean[0][:, :, :7], pixels[offsets].movedim(-1, 0).unsqueeze(0))
+    assert not torch.count_nonzero(clean[0][:, :, 7:])
+    torch.testing.assert_close(clean[1], video, rtol=0, atol=0)
+    torch.testing.assert_close(output["samples"].unbind()[0][:, :, :7], held)
+    # An unrelated or absent predecessor must never supply picture or decoder history.
+    for context in ({"samples": [earlier + 1, sound]}, None):
+        encode_masked_prefix(held, vae, context, 2, 4)
+        torch.testing.assert_close(vae.decoded_latents[-1], held)
+        torch.testing.assert_close(vae.encoded_frames[-1][:, 0, 0, 0], torch.arange(22).float())
+
+    # Use the stock temporal decoder's actual chunk/blend schedule. Synthetic chunks expose
+    # their first token, so a missing preceding or following chunk visibly changes the interval.
+    decoder = MiniMaxH3VideoVAE(encoder=False, decoder=False)
+    decoder.vae_ratio = 1
+    decoder.decoder = SimpleNamespace(out_channels=3)
+    decoder._adaptive_decode = lambda z: z.repeat_interleave(4, dim=2) + z[:, :, :1]
+    decoder._finalize_pixels = lambda frames: frames
+    vae.first_stage_model = decoder
+    history = torch.arange(32.0).view(1, 1, 32, 1, 1).expand(1, 3, 32, 4, 8)
+    decoded_lengths = []
+
+    def decode_chunks(latent):
+        decoded_lengths.append(latent.shape[2])
+        return decoder.decode_temporal(latent)[0].movedim(0, -1)
+
+    vae.decode = decode_chunks
+    all_frames = decode_chunks(history)
+    for start in (20, 25):  # Last 22 delivered frames with and without the 17-frame drop.
+        encode_masked_prefix(history[:, :, start : start + 7], vae, {"samples": [history, sound]}, 2, 4)
+        first_frame = start // 5 * 17
+        torch.testing.assert_close(vae.encoded_frames[-1][:, 0, 0], all_frames[first_frame : first_frame + 22, 0, 0])
+    assert decoded_lengths == [32, 17, 12]
 
     # Learn a channel transfer only from the overlap and verify the unseen body.
     # Cross-channel mixing prevents a channel-mean-only correction from passing.

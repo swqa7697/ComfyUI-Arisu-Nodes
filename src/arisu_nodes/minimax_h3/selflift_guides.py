@@ -11,10 +11,11 @@ from comfy.ldm.minimax.vae import MiniMaxH3VideoVAE
 from comfy.nested_tensor import NestedTensor
 from comfy.sd import VAE
 
-from .core import video_frame_count, video_latent_t
+from .core import AUDIO_CHANNELS, AUDIO_LATENT_CHANNELS, MOTION_WINDOWS, VIDEO_LATENT_CHANNELS, video_frame_count, video_latent_t
 
 Conditioning = Sequence[Sequence[Any]]
 _LOGGER = logging.getLogger(__name__)
+_MOTION_STEPS = {int(frames): video_latent_t(int(frames)) for frames in MOTION_WINDOWS}
 
 
 def calibrate_motion_lift(lifted: torch.Tensor, conditioning: Conditioning, trim_frames: int) -> torch.Tensor:
@@ -131,6 +132,56 @@ def has_pinned_head(conditioning: Conditioning, trim_frames: int) -> bool:
     return any(_head_rows(metadata.get("minimax_keyframes") or [], trim_frames) for _, metadata in conditioning)
 
 
+def low_spatial_size(height: int, width: int, scale: float) -> Tuple[int, int]:
+    """Round the low-resolution H3 latent to its spatial patch grid."""
+    return max(2, round(height * scale / 2) * 2), max(2, round(width * scale / 2) * 2)
+
+
+def masked_motion_prefix(latent: Dict[str, Any], trim: int, scale: float, vae: VAE) -> Optional[torch.Tensor]:
+    """Find a full-frame H3 hold; without explicit timing require a matching joint AV mask."""
+    samples, masks = latent.get("samples"), latent.get("noise_mask")
+    if not isinstance(samples, NestedTensor) or not isinstance(masks, NestedTensor):
+        return None
+    streams, denoise_masks = samples.unbind(), masks.unbind()
+    if len(streams) != 2 or len(denoise_masks) != 2:
+        return None
+    video, audio = streams
+    mask, audio_mask = denoise_masks
+    if video.ndim != 5 or video.shape[0] != 1 or not all(video.shape) or mask.shape != video.shape:
+        return None
+    if low_spatial_size(*video.shape[-2:], scale) == video.shape[-2:]:
+        return None
+    model = getattr(vae, "first_stage_model", None)
+    if isinstance(model, MiniMaxH3VideoVAE) and (not hasattr(model, "encoder") or not hasattr(model, "decoder")):
+        return None
+    if trim:
+        steps = _MOTION_STEPS.get(trim, 0)
+    else:
+        if (
+            video.shape[1] != VIDEO_LATENT_CHANNELS
+            or video.shape[2] % 5 != 2
+            or audio.shape[:3] != (1, AUDIO_LATENT_CHANNELS, AUDIO_CHANNELS)
+            or audio.ndim != 4
+            or audio.shape != audio_mask.shape
+            or audio.shape[-1] < 2
+        ):
+            return None
+        steps = int((mask[0, 0, :, 0, 0] == 0).sum().item())
+        if steps not in _MOTION_STEPS.values():
+            return None
+        # Joint holds carry a channel-independent clean audio prefix and release it into generated sound.
+        timeline = audio_mask[0, 0, 0]
+        if not ((timeline[0] == 0) & (timeline[-1] == 1) & (timeline[1:] >= timeline[:-1]).all()) or not torch.equal(
+            audio_mask, timeline.expand_as(audio_mask)
+        ):
+            return None
+    if not 0 < steps < video.shape[2]:
+        return None
+    expected = torch.ones_like(mask[:1, :1, :, :1, :1])
+    expected[:, :, :steps] = 0
+    return video[:, :, :steps] if torch.equal(mask, expected.expand_as(mask)) else None
+
+
 def _previous_video(context_latent: Dict[str, Any]) -> torch.Tensor:
     samples = context_latent.get("samples")
     if isinstance(samples, NestedTensor):
@@ -142,12 +193,20 @@ def _previous_video(context_latent: Dict[str, Any]) -> torch.Tensor:
     return samples.unsqueeze(0) if samples.ndim == 4 else samples[:1]
 
 
-def _history_window(history: torch.Tensor, pinned: torch.Tensor) -> Optional[int]:
+def _history_window(history: torch.Tensor, pinned: torch.Tensor, masked: bool) -> Optional[int]:
     """Find the latest cycle-aligned copy of these exact guide tokens."""
     last = history.shape[2] - pinned.shape[2]
     if last < 0 or history.shape[:2] != pinned.shape[:2] or history.shape[-2:] != pinned.shape[-2:]:
         return None
     pinned = pinned.to(device=history.device)
+    if masked:
+        # Geiru drops one cycle or none. Only use decoder context from a uniquely matching tail.
+        matches = [
+            start
+            for start in (last - 5, last)
+            if start >= 0 and start % 5 == 0 and torch.equal(history.narrow(2, start, pinned.shape[2]).to(pinned.dtype), pinned)
+        ]
+        return matches[0] if len(matches) == 1 else None
     # Compare one scalar per candidate first. Avoid copying the full video or synchronizing the GPU for every token.
     candidates = (history[0, 0, : last + 1 : 5, 0, 0] == pinned[0, 0, 0, 0, 0]).nonzero().flatten().tolist()
     for index in reversed(candidates):
@@ -157,14 +216,15 @@ def _history_window(history: torch.Tensor, pinned: torch.Tensor) -> Optional[int
     return None
 
 
-def _motion_pixels(parts: Sequence[torch.Tensor], vae: VAE, context_latent: Optional[Dict[str, Any]], trim: int) -> torch.Tensor:
-    video = torch.cat(parts, dim=2)
+def _motion_pixels(
+    video: torch.Tensor, vae: VAE, context_latent: Optional[Dict[str, Any]], trim: int, *, masked: bool = False
+) -> torch.Tensor:
+    first_frame = 0
     if context_latent is not None:
         history = _previous_video(context_latent)
-        start = _history_window(history, video)
+        start = _history_window(history, video, masked)
         if start is not None:
-            # A matching history provides decoder warmup. End it at the guide window even when the source has later frames.
-            end = start + len(parts)
+            end = start + video.shape[2]
             model = getattr(vae, "first_stage_model", None)
             stock = (
                 type(model) is MiniMaxH3VideoVAE
@@ -172,14 +232,26 @@ def _motion_pixels(parts: Sequence[torch.Tensor], vae: VAE, context_latent: Opti
                 and getattr(model, "tokens_chunk_size", None) == 5
                 and getattr(model, "token_drop", None) == 3
             )
-            video = history[:, :, max(0, start - 5) if stock else 0 : end]
+            first = max(0, start - 5) if stock else 0
+            if masked:
+                # The stock decoder blends the following chunk into the end of the held window.
+                # Whole-clip decoders can see beyond that chunk when producing the same frames.
+                end = min(history.shape[2], end + 5) if stock else history.shape[2]
+            video = history[:, :, first:end]
+            first_frame = (start - first) // 5 * 17
     expected = 1 if video.shape[2] == 1 else video_frame_count(video.shape[2])
     pixels = vae.decode(video)
     if pixels.ndim == 5 and pixels.shape[0] == 1:
         pixels = pixels[0]
     if pixels.ndim != 4 or pixels.shape[0] != expected or pixels.shape[-1] != 3:
         raise ValueError("SelfLift: the video VAE did not decode the expected Motion Context frames")
-    return pixels[-trim:]
+    return pixels[first_frame : first_frame + trim]
+
+
+def encode_masked_prefix(prefix: torch.Tensor, vae: VAE, context_latent: Optional[Dict[str, Any]], h: int, w: int) -> torch.Tensor:
+    """Encode the held picture at the grid the early denoising steps actually see."""
+    pixels = _motion_pixels(prefix, vae, context_latent, video_frame_count(prefix.shape[2]), masked=True)
+    return _encode_pixels(pixels, vae, h, w, prefix, prefix.shape[2])
 
 
 def prepare_keyframes(
@@ -204,7 +276,7 @@ def prepare_keyframes(
             signature = tuple(id(p) for p in parts)
             if any(p.shape[-2:] != (h, w) for p in parts):
                 if signature not in motion_cache:
-                    pixels = _motion_pixels(parts, vae, context_latent, trim_frames)
+                    pixels = _motion_pixels(torch.cat(parts, dim=2), vae, context_latent, trim_frames)
                     encoded = _encode_pixels(pixels, vae, h, w, parts[0], len(rows))
                     motion_cache[signature] = encoded.split(1, dim=2)
                 replacements = dict(zip(rows, motion_cache[signature], strict=True))

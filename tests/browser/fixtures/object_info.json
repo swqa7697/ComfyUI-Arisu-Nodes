@@ -2153,14 +2153,14 @@
         "context_latent": [
           "LATENT",
           {
-            "tooltip": "Optional previous video for decoding a pinned keyframe run with the preceding frames. Masked holds use the main latent.",
+            "tooltip": "Optional previous video for decoding a pinned or masked overlap in its original temporal context at low resolution.",
             "lazy": true
           }
         ],
         "trim_frames": [
           "INT",
           {
-            "tooltip": "Optional overlap length for preparing pinned keyframes at low resolution. Connect trim_frames to Trim for the delivered clip.",
+            "tooltip": "Optional overlap length for preparing pinned or masked frames at low resolution. Connect trim_frames to Trim for the delivered clip.",
             "default": 0,
             "forceInput": true,
             "min": 0

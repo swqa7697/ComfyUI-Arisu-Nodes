@@ -39,7 +39,9 @@ An initialized latent can carry one spatial mask or separate video and audio mas
 
 1. Feed Hybrid's conditioning and target latent to **Motion Context**. Connect **Load Latent** to its `context_latent`. In v0.8, wire Motion Context's `conditioning` and `latent` outputs directly to SelfLift. This works for both `masked` and `pinned`.
 2. Decode the same final latent that you save for the next clip. Connect Motion Context's `trim_frames` and `geiru_drop` outputs to **Motion Context Trim** so picture and sound share the same cut. Geiru drop removes the last 17 frames of every sampled clip. Allow for this tail when timing dialogue or an ending action.
-3. For a **pinned** hold, SelfLift can also use `trim_frames` and the previous `context_latent` to prepare keyframes at low resolution. These inputs are optional. Older pinned workflows that connect Hybrid's latent directly to SelfLift still work. Use Join Match with the pinned, untrimmed tail it was designed to compare. The v0.8 examples bypass Join Match for masked hold.
+3. For either hold, connect Motion Context's `trim_frames` and Load Latent's `context_latent` to SelfLift to decode the overlap with its original temporal context. Older pinned workflows that connect Hybrid's latent directly to SelfLift still work. Use Join Match with the pinned, untrimmed tail it was designed to compare. The v0.8 examples bypass Join Match for masked hold.
+
+With a **masked** hold, SelfLift decodes the carried picture, resizes it and encodes it at the low-resolution sampling size. This keeps fine lines in the first newly generated frames. The high-resolution stage uses the original held latent. The audio stays on its original grid through both stages.
 
 At low resolution, SelfLift resizes Arisu Hybrid's fitted first/last images before VAE encoding. When the conditioning contains a recognizable sequence of pinned frames, SelfLift encodes those frames together. If the supplied history contains that sequence, preceding frames warm up the decoder. Otherwise the guide tokens themselves supply the pixels. Other keyframes keep their usual spatial resize. High-resolution steps use the original conditioning.
 

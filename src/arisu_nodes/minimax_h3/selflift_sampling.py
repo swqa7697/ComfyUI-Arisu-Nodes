@@ -27,7 +27,7 @@ from comfy_extras.nodes_custom_sampler import Guider_Basic
 
 from . import selflift_tiling
 from .selflift_diagnostics import StageTimer, debug_dump, log_memory
-from .selflift_guides import calibrate_motion_lift, prepare_keyframes
+from .selflift_guides import calibrate_motion_lift, encode_masked_prefix, low_spatial_size, masked_motion_prefix, prepare_keyframes
 from .selflift_lift import LatentLifter, artifact_aware_consistency_lift, paired_lifts
 
 _LOGGER = logging.getLogger(__name__)
@@ -174,8 +174,7 @@ def progressive_sample(
     else:
         b, c, H, W = streams[0].shape
         t = None
-    h = max(2, round(H * lowres_scale / 2) * 2)
-    w = max(2, round(W * lowres_scale / 2) * 2)
+    h, w = low_spatial_size(H, W, lowres_scale)
     low_shape = (b, c, t, h, w) if video else (b, c, h, w)
     _LOGGER.info(
         "[SelfLift plan] low_latent=%s target_latent=%s spatial_lift=(%.4f, %.4f) "
@@ -206,6 +205,10 @@ def progressive_sample(
         low_video = torch.nn.functional.interpolate(source_video.float(), size=(t, h, w), mode="trilinear", align_corners=False).to(
             dtype=source_video.dtype
         )
+        prefix = masked_motion_prefix(latent_image, trim_frames, lowres_scale, vae)
+        if prefix is not None:
+            # Spatial interpolation of compressed features does not encode the same picture on a smaller H3 grid.
+            low_video[:, :, : prefix.shape[2]] = encode_masked_prefix(prefix, vae, context_latent, h, w)
     else:
         low_video = torch.nn.functional.interpolate(source_video.float(), size=(h, w), mode="bilinear", align_corners=False).to(
             dtype=source_video.dtype
