@@ -204,13 +204,11 @@ function generate(node) {
     const snapshot = sourceSnapshot(node);
     const prompt = captureWorkbenchPrompt(node);
     const options = Object.fromEntries(
-      ['agent', 'skill', 'context_length', 'audio_context_length', 'trigger_words', 'requirements', 'motion_enabled'].map((name) => [
-        name,
-        value(node, name),
-      ]),
+      ['agent', 'skill', 'context_length', 'trigger_words', 'requirements', 'motion_enabled'].map((name) => [name, value(node, name)]),
     );
     options.reference_notes = notes(node);
     options.source_id = snapshot.sourceId;
+    options.frame_picture_tags = prompt.framePictureTags;
     return {
       prompt: prompt.output,
       node_id: prompt.nodeId,
@@ -255,17 +253,6 @@ function render(node) {
     value: item.id,
     label: item.name + (item.source === 'custom' ? ' · custom' : ''),
   })) ?? [{ value: 'bundled:with-ref', label: 'with-ref' }];
-  const audio = el('input', {
-    type: 'number',
-    min: '0',
-    max: '240',
-    step: '1',
-    value: String(value(node, 'audio_context_length')),
-    ariaLabel: 'Audio Context Length in Frames',
-  });
-  audio.onchange = () => {
-    edit(node, 'audio_context_length', Math.max(0, Math.min(240, Math.round(Number(audio.value) || 0))));
-  };
   const motion = el(
     'fieldset',
     { className: 'motion', disabled: !value(node, 'motion_enabled') || !linked(node, 'context_latent') || !linked(node, 'vae') },
@@ -274,8 +261,10 @@ function render(node) {
         el('span', { textContent: 'Video Frames' }),
         combo('context_length', ['22', '5', '39', '56'], 'Context Length in Frames'),
       ]),
-      el('label', {}, [el('span', { textContent: 'Audio Frames' }), audio]),
-      el('div', { className: 'hint', textContent: 'Frames at 24 fps · audio 0 follows video' }),
+      el('div', {
+        className: 'hint',
+        textContent: `Masked hold with Geiru drop at 24 fps. Sound carries for ${Number(value(node, 'context_length')) + 17} frames.`,
+      }),
     ],
   );
   const motionToggle = el('input', {

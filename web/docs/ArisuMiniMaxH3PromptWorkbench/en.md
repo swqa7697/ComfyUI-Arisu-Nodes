@@ -54,8 +54,13 @@ can still cause reloads or recomputation.
   of every clip, including the first. It samples the previous clip up to that cut and plans dialogue
   and action to finish before the current clip’s cut. Enable Geiru drop on Motion Context to match.
   Workbench sends the stills from earliest to latest,
-  up to ten in total. Shorter clips supply fewer stills.
-- **Video Frames** sets the H3 overlap to **5, 22, 39, or 56** frames at 24 fps.
+  up to ten in total. Shorter clips supply fewer stills. When Save Latent records the predecessor's
+  `pin_frames`, Workbench also skips that many frames at its start. Older latents without that
+  metadata can include repeated opening frames among the earliest stills.
+- Set Motion Context to **masked** with **Geiru drop** enabled. Connect its `latent` output to the sampler,
+  and its `trim_frames` and `geiru_drop` outputs to both Trim and Save Latent (`pin_frames` and `geiru_drop` on the saver).
+- Set **Video Frames** to match the render's **context_length**. In the MiniMax H3 example, that control is on **Sampling**.
+  The supported overlaps are **5, 22, 39, or 56** frames at 24 fps.
   Prompt timestamps include that overlap regardless of how many stills the agent sees.
   For example, at 22 frames, a beat one second after the join is about 1.92 seconds
   into the prompt timeline.
@@ -64,7 +69,9 @@ can still cause reloads or recomputation.
   The agent uses it for names, unfinished actions, camera direction and intended sound. The actual tail frames establish the opening picture.
   A clip saved without a prompt still supplies its tail frames.
 - Describe the new action and any change of sound in **Requirements**. For example, ask to fade out the piano as the door opens.
-  **Audio Frames** describes the audio overlap. **0** follows the video length. The agent receives stills and text only.
+  The masked hold carries the predecessor's sound through its original end, 17 frames beyond the picture join.
+  With a 22-frame overlap, allow the first 39 sampled frames for that handoff before starting new dialogue.
+  The agent receives stills and text. Its opening follows the last delivered picture, including when a first keyframe is bound.
 
 ## Agent setup
 

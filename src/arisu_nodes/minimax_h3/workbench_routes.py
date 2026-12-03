@@ -120,16 +120,14 @@ def register_routes(server: Any, owner: Workbench):
             workflow = value.get("workflow")
             if not isinstance(node_id, str) or not isinstance(workflow, str) or not 1 <= len(workflow) <= 160:
                 raise ValueError("invalid workflow identity")
-            options = workbench_options(value.get("options"))
+            options = value.get("options")
             director = None
             if "director" in value:
                 skills = await asyncio.to_thread(skill_catalog, owner.directory)
                 director = await asyncio.to_thread(DirectorTask.capture, value["director"], value.get("prompt"), node_id, skills)
                 graph = {}
-                # Director owns the film brief, local request and library notes. Only the
-                # verified tail images contribute observed motion to a revision.
-                options.update(skill=DIRECTOR_SKILL, requirements="", trigger_words="", reference_notes={})
             else:
+                options = workbench_options(options)
                 graph = preparation_graph(value.get("prompt"), node_id, options["motion_enabled"])
             reservation = asyncio.create_task(asyncio.to_thread(owner.create, node_id, workflow, options, graph, director))
             job = await asyncio.shield(reservation)

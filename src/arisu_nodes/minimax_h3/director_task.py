@@ -20,6 +20,7 @@ from .core import (
     RESOURCE_LIMITS,
     ResourceBundle,
     h3_json,
+    min_masked_frames,
 )
 from .director_media import director_video_ref, library_resources, segment_resources, validate_draft_media
 
@@ -237,7 +238,9 @@ class DirectorTask:
                 "fps": FPS,
                 "frame_grid_start": MIN_CLIP_FRAMES,
                 "frame_grid_step": CLIP_FRAME_STEP,
+                "tail_trim_frames": CLIP_FRAME_STEP,
                 "overlap_windows": [int(value) for value in MOTION_WINDOWS],
+                "min_sample_frames_by_overlap": {value: min_masked_frames(int(value)) for value in MOTION_WINDOWS},
                 "max_segments": director.MAX_SEGMENTS,
                 "max_bindings_per_role": {role: RESOURCE_LIMITS.get(role, 1) for role in ROLES},
                 "max_result_utf8_bytes": director.RESULT_LIMIT,

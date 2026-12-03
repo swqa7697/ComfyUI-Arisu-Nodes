@@ -67,7 +67,6 @@ from .core import (
     h3_selection,
     keyframe_canvases,
     latent_size,
-    motion_samples,
     motion_tail,
     order_picture_items,
     parse_resources,
@@ -1449,18 +1448,19 @@ def _prepare_workbench_motion(owner: Workbench, job: Generation, context_latent:
         video = video.unsqueeze(0)
     if video.shape[0] != 1:
         raise MotionFootageError("motion context requires one video")
-    start, frame_count = motion_tail(video.shape[2])
+    previous_head = 0
+    if job.cpu_context:
+        from .workbench_execution import motion_metadata, vae_identity
+
+        job.previous_prompt, previous_head = motion_metadata(job)
+        if vae_identity(job) != job.vae_revision:
+            raise PreparationError("video VAE changed during preparation; generate again")
+    start, frame_count, indices = motion_tail(video.shape[2], job.options["context_length"], previous_head)
     tail = video[:, :, start : start + video_latent_t(frame_count)].detach().cpu().contiguous()
     if not all(tail.shape) or not torch.isfinite(tail).all():
         raise MotionFootageError("motion context contains empty dimensions or non-finite values")
     digest = hashlib.sha256(tail.detach().float().cpu().contiguous().numpy().tobytes()).hexdigest()
-    if job.cpu_context:
-        from .workbench_execution import vae_identity, verify_motion_prompt
-
-        verify_motion_prompt(job)
-        if vae_identity(job) != job.vae_revision:
-            raise PreparationError("video VAE changed during preparation; generate again")
-    key = motion_key(job, tail.shape, job.vae_revision + digest)
+    key = motion_key(job, tail.shape, job.vae_revision + digest, indices)
     if not owner.cache_motion(job, key):
         if job.cancelled.is_set():
             raise PreparationError("generation cancelled")
@@ -1480,7 +1480,6 @@ def _prepare_workbench_motion(owner: Workbench, job: Generation, context_latent:
         if decoded.ndim != 4 or decoded.shape[0] != frame_count or decoded.shape[-1] != 3 or not all(decoded.shape):
             raise MotionFootageError("video VAE returned an unexpected motion shape")
         decoded = decoded.detach().cpu()
-        indices = motion_samples(decoded.shape[0])
         observations = decoded[indices].float()
         if not torch.isfinite(observations).all():
             raise MotionFootageError("video VAE returned non-finite motion pixels")

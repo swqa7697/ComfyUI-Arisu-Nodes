@@ -65,6 +65,9 @@ function revision(doc, segment) {
     frame_picture_tags,
     TAIL_TRIM_FRAMES,
   ];
+  // Earlier receipts identify the Geiru cut, but could come from a pinned continuation.
+  // A hard cut loads no predecessor, so the hold mode has no effect on its take.
+  if (segment.transition === 'continuation') fields.push('masked');
   return JSON.stringify(canonical(fields));
 }
 
@@ -231,17 +234,25 @@ function chain(graph, director, node) {
     if (!linked(graph[target]?.inputs?.[input], source, slot))
       throw new Error(`Restore the Director workflow connection to ${graph[target]?.class_type}.${input}.`);
   }
+  function setting(value, primitive) {
+    const control = Array.isArray(value) && value[1] === 0 ? graph[value[0]] : null;
+    return control?.class_type === primitive ? control.inputs.value : value;
+  }
   for (const [slot, name] of ['prompt', 'video_settings', 'resources'].entries()) wire(hybrid, name, director, slot);
   wire(motion, 'context_latent', loader, 0);
   wire(motion, 'conditioning', hybrid, 0);
   wire(motion, 'latent', hybrid, 1);
+  if (setting(graph[motion].inputs.hold, 'PrimitiveString') !== 'masked') throw new Error('Select masked hold on Motion Context.');
+  if (graph[motion].inputs.context_frames != null) throw new Error('Disconnect context_frames so a hard cut starts with an empty history.');
   wire(trim, 'trim_frames', motion, 1);
-  const drop = graph[motion].inputs.geiru_drop ?? false;
-  const control = Array.isArray(drop) && drop[1] === 0 ? graph[drop[0]] : null;
-  const dropValue = control?.class_type === 'PrimitiveBoolean' ? control.inputs.value : drop;
-  if (dropValue !== true) throw new Error('Enable geiru_drop on Motion Context to match Director’s 17-frame tail trim.');
-  if (graph[trim].inputs.geiru_drop !== TAIL_TRIM_FRAMES) wire(trim, 'geiru_drop', motion, 3);
+  if (setting(graph[motion].inputs.geiru_drop, 'PrimitiveBoolean') !== true)
+    throw new Error('Enable geiru_drop on Motion Context to match Director’s 17-frame tail trim.');
+  wire(trim, 'geiru_drop', motion, 3);
+  wire(saveLatent, 'pin_frames', motion, 1);
+  wire(saveLatent, 'geiru_drop', motion, 3);
   const video = unique('CreateVideo');
+  if (setting(graph[trim].inputs.fps ?? 24, 'PrimitiveFloat') !== 24 || setting(graph[video].inputs.fps, 'PrimitiveFloat') !== 24)
+    throw new Error('Set Motion Context Trim and Create Video to 24 fps for synchronized picture and sound.');
   const savers = Object.keys(graph).filter((id) => {
     const link = graph[id].inputs?.video;
     return SAVERS.includes(graph[id].class_type) && Array.isArray(link) && String(link[0]) === video && link[1] === 0;
@@ -270,12 +281,8 @@ function chain(graph, director, node) {
     if (!('conditioning' in conditioning || 'positive' in conditioning))
       throw new Error(`Connect Motion Context conditioning to the Director sampler or its guider (#${source}).`);
     wire(source, 'conditioning' in conditioning ? 'conditioning' : 'positive', motion, 0);
-    if (!linked(inputs.latent_image, motion, 2)) {
-      // Older pinned workflows receive their entire overlap through conditioning.
-      wire(id, 'latent_image', hybrid, 1);
-      if ((graph[motion].inputs.hold ?? 'pinned') !== 'pinned')
-        throw new Error('Connect Motion Context’s latent output to the sampler to carry its held picture and sound.');
-    }
+    if (!linked(inputs.latent_image, motion, 2))
+      throw new Error('Connect Motion Context’s latent output to the sampler to carry its held picture and sound.');
   }
   const checked = new Map();
   function checkSamplePath(link) {
@@ -288,12 +295,18 @@ function chain(graph, director, node) {
     if (checked.get(id) === false) throw new Error('The Director render latent contains a connection cycle.');
     if (checked.has(id)) return;
     checked.set(id, false);
-    if (type === 'MiniMaxH3JoinMatch') checkSamplePath(inputs.samples);
-    else if (typeof inputs.switch === 'boolean') checkSamplePath(inputs.switch ? inputs.on_true : inputs.on_false);
-    else {
-      // A linked switch is decided during execution. Either branch must produce a Director take.
-      checkSamplePath(inputs.on_false);
-      checkSamplePath(inputs.on_true);
+    if (type === 'MiniMaxH3JoinMatch') {
+      if (inputs.context_latent != null && setting(inputs.strength, 'PrimitiveFloat') !== 0)
+        throw new Error('Bypass H3 Join Match for masked hold. Its correction uses the discarded predecessor tail.');
+      checkSamplePath(inputs.samples);
+    } else {
+      const selected = setting(inputs.switch, 'PrimitiveBoolean');
+      if (typeof selected === 'boolean') checkSamplePath(selected ? inputs.on_true : inputs.on_false);
+      else {
+        // A switch decided during execution can select either render branch.
+        checkSamplePath(inputs.on_false);
+        checkSamplePath(inputs.on_true);
+      }
     }
     checked.set(id, true);
   }

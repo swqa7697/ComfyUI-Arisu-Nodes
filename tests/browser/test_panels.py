@@ -1030,7 +1030,7 @@ def test_prompt_workbench():
                     expect(page.get_by_label("LoRA Trigger Words", exact=True)).to_be_focused()
                     screenshot(page, name, "trigger-focus")
                     page.locator(".arisu-workbench summary").click()
-                    expect(page.get_by_label("Audio Context Length in Frames")).to_be_disabled()
+                    expect(page.get_by_label("Context Length in Frames", exact=True)).to_be_disabled()
                     toggle = page.get_by_role("checkbox", name="Enable motion context")
                     expect(toggle).to_be_checked()
                     expect(toggle).to_be_disabled()
@@ -1060,7 +1060,7 @@ def test_prompt_workbench():
                         [node_id, source_id],
                     )
                     expect(toggle).to_be_enabled()
-                    expect(page.get_by_label("Audio Context Length in Frames")).to_be_enabled()
+                    expect(page.get_by_label("Context Length in Frames", exact=True)).to_be_enabled()
                     expect(page.get_by_label("Visual Notes", exact=True)).to_have_count(0)
                     expect(page.get_by_label("Audio Notes", exact=True)).to_have_count(0)
                     page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
@@ -1081,7 +1081,7 @@ def test_prompt_workbench():
                     screenshot(page, name, "motion-disabled")
                     toggle.check()
                     assert widget_value(page, node_id, "motion_enabled") is True
-                    page.get_by_label("Audio Context Length in Frames").scroll_into_view_if_needed()
+                    page.get_by_label("Context Length in Frames", exact=True).scroll_into_view_if_needed()
                     screenshot(page, name, "motion-expanded")
                     page.locator(".arisu-workbench summary > span").click()
                     assert not page.locator(".arisu-workbench .context").evaluate("element => element.open")

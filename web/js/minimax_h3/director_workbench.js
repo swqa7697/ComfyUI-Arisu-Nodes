@@ -7,7 +7,16 @@ import { moveItem, resourceId } from '../common/shared.js';
 import { registerTakeSource } from '../common/take_sources.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
 import { agentStatus, openAgentSettings } from './agent_settings.js';
-import { ASPECTS, clearLocations, emptyPlan, readDocument, secondsLabel, stableTags, timeline } from './director_document.js';
+import {
+  ASPECTS,
+  clearLocations,
+  emptyPlan,
+  OVERLAP_WINDOWS,
+  readDocument,
+  secondsLabel,
+  stableTags,
+  timeline,
+} from './director_document.js';
 import { assetButton, bindingView, browseAssets, libraryView } from './director_media.js';
 import {
   installDirectorQueue,
@@ -428,7 +437,7 @@ function directionView(ui, doc, seg) {
               ui.select(
                 'Overlap (frames)',
                 String(seg.overlap_frames),
-                [5, 22, 39, 56].map((n) => [String(n), String(n)]),
+                OVERLAP_WINDOWS.map((n) => [String(n), String(n)]),
                 (v) =>
                   modify((s) => {
                     s.overlap_frames = Number(v);
@@ -436,8 +445,8 @@ function directionView(ui, doc, seg) {
               ),
               meta(
                 index
-                  ? 'The previous take carries into this shot. Its overlap is trimmed from picture and sound.'
-                  : 'The first segment has no preceding take; no overlap is trimmed.',
+                  ? 'The previous take supplies the opening. The overlap and 17 frames of carried sound must fit in less than half this generation.'
+                  : 'Start the first segment with a hard cut. A continuation needs a preceding take.',
               ),
             ]
           : [meta('Start a new shot without carrying motion from the previous segment.')]),
@@ -585,11 +594,7 @@ async function generate(ui, task) {
         reselect_skill: !!draft?.reselect && !doc.segments[index]?.skill_locked,
         ...(predecessor && { predecessor }),
       },
-      options: {
-        agent,
-        skill: 'bundled:sequence-director',
-        context_length: String(doc.segments[index]?.overlap_frames || 22),
-      },
+      options: { agent },
     };
   });
   // Keep failed requests for a retry, and preserve edits made while the submitted revision was running.

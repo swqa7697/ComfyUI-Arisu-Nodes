@@ -387,6 +387,15 @@ class FixtureServer:
                 self.userdata.pop(path, None)
             return web.Response(body=self.userdata.get(path, b"{}"), content_type="application/json")
         responses = {
+            "/default_workflow": {
+                "version": 0.4,
+                "last_node_id": 0,
+                "last_link_id": 0,
+                "nodes": [],
+                "links": [],
+                "groups": [],
+                "extra": {},
+            },
             "/queue": {"queue_running": [], "queue_pending": []},
             "/history": {},
             "/prompt": {"exec_info": {"queue_remaining": 0}},

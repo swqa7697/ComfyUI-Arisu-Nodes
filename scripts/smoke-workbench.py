@@ -119,18 +119,29 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
     with Image.open(io.BytesIO(base64.b64decode(PNG))) as image:
         image.save(directory / "pixel.webp", lossless=True)
     asset = {"id": "pixel", "file": "pixel.webp", "mime": "image/webp", "role": "reference", "path": "/inputs/pixel.webp"}
+    frames = 141
+    overlap = 5 if images else 0
     manifest = {
         "version": 3,
         "workbench": "prompt",
-        "duration_seconds": 6,
-        "frame_count": 144,
+        "duration_seconds": frames / 24,
+        "frame_count": frames,
         "aspect_ratio": "16:9",
         "requirements": requirements,
         "trigger_words": "",
         "assets": [asset] if images else [],
         "keyframes": {"first": None, "last": None},
         "references": [],
-        "motion": {"present": False, "stills": []},
+        "motion": {
+            "present": images,
+            "stills": [],
+            "hold": "masked",
+            "context_length": overlap,
+            "audio_context_length": overlap + 17 if overlap else 0,
+            "tail_trim_frames": 17,
+            "sample_duration_seconds": frames / 24,
+            "delivered_duration_seconds": (frames - overlap - 17) / 24,
+        },
     }
     if images:
         for identifier, role in (
@@ -169,15 +180,10 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
             },
             {"id": "audio", "kind": "audio", "name": "sound", "note": "soft wind", "inspect": {"type": "none"}},
         ]
-        manifest["motion"] = {
-            "present": True,
-            "stills": [{"asset_id": "motion", "timestamp": 0}],
-            "previous_prompt": "A slow dolly through the trees. Wind rises over a quiet piano score.",
-            "context_length": 5,
-            "audio_context_length": 0,
-            "sample_duration_seconds": 6,
-            "delivered_duration_seconds": 6 - 5 / 24,
-        }
+        manifest["motion"].update(
+            stills=[{"asset_id": "motion", "timestamp": 0}],
+            previous_prompt="A slow dolly through the trees. Wind rises over a quiet piano score.",
+        )
     for index, asset in enumerate(manifest["assets"], 1):
         resource_id = "reference" if asset["id"] == "pixel" else asset["id"]
         note = next((r["note"] for r in manifest["references"] if r["id"] == resource_id), "")

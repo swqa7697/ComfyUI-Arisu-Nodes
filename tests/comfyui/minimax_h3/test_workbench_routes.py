@@ -258,7 +258,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     "closing": "An open box",
                     "seconds": 6,
                     "transition": "continuation",
-                    "overlap_frames": 22,
+                    "overlap_frames": 39,
                     "prompt": f"The lock on <Picture 1> opens.\u2028Hold <Picture:box> during <Video:{video_id}>.",
                     "bindings": [{"asset_id": "box", "role": "first"}, {"asset_id": video_id, "role": "video"}],
                     "skill": "bundled:with-ref",
@@ -289,6 +289,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 catalog = {row["id"]: row for row in task["writing_skills"]}
                 assert all((skill / row["path"]).is_file() for row in catalog.values())
                 if task["task"] == "plan":
+                    assert context["motion"]["context_length"] == context["motion"]["audio_context_length"] == 0
                     assert (task["segments"], task["outline"], task["continuity"], task["coverage"]) == ([], "", "", {})
                     assert task["film"]["target_runtime"] == "2 min"
                     assert task["film"]["brief"] == (
@@ -313,6 +314,8 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 assert set(catalog) == {"custom:handwritten"}
                 assert (skill / catalog["custom:handwritten"]["path"]).read_bytes() == (custom / "SKILL.md").read_bytes()
                 assert context["motion"]["present"] == (task["request"] in ("use the footage", "bind the tail"))
+                # Refining an unrendered continuation uses the same clock as refining it with footage.
+                assert (context["motion"]["context_length"], context["motion"]["audio_context_length"]) == (39, 56)
                 if context["motion"]["present"]:
                     stills = context["motion"]["stills"]
                     assert [s["timestamp"] for s in stills] == pytest.approx([0, 0.5], abs=0.002)
@@ -352,14 +355,22 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     (root / "replacement.png").replace(root / "prop.png")
                 return "```json\n" + json.dumps({"version": 1, "segment": replacement, "suggestions": ["Hold on the desk."]}) + "\n```"
 
+            # Even invalid single-clip settings cannot select the Director's timing or creative inputs.
+            stale_options = {
+                "context_length": "1",
+                "requirements": "Stale Prompt Workbench input",
+                "workbench": "prompt",
+                "previous_prompt": "old shot",
+            }
+
             async def director_job(
-                task: str, note: str, predecessor: Optional[Dict[str, str]] = None, expected_status: int = 202
+                task: str, note: str, predecessor: Optional[Dict[str, str]] = None, expected_status: int = 202, options: Any = None
             ) -> Dict[str, Any]:
                 value = {
                     "node_id": "d",
                     "workflow": "director",
                     "director": {"task": task, "request": note},
-                    "options": {"requirements": "Stale Prompt Workbench input", "workbench": "prompt", "previous_prompt": "old shot"},
+                    "options": stale_options if options is None else options,
                     "prompt": {"d": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(document)}}},
                 }
                 if predecessor is not None:
@@ -381,6 +392,12 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 local.setattr(owner, "execute", real_execute)
                 local.setattr(workbench_routes, "image_roots", lambda *args: {"input": str(root), "output": str(output)})
                 local.setattr(owner.agents, "generate", generate_director)
+                for options in ([], {"agent": "unknown"}):
+                    assert "error" in await director_job("plan", "", expected_status=400, options=options)
+                invalid_clip = await client.post(
+                    "/arisu/workbench/generate", json={"node_id": "w", "workflow": "tab", "prompt": graph, "options": stale_options}
+                )
+                assert invalid_clip.status == 400 and "context length" in (await invalid_clip.json())["error"]
                 plan["coverage"]["Keep the morning light"] = ["missing"]
                 invalid = await director_job("plan", "")
                 assert invalid["state"] == "failed" and "unknown segment in coverage" in invalid["error"] and not invalid["draft"]

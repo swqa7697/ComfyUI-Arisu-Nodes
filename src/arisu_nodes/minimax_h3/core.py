@@ -1016,8 +1016,28 @@ class MotionFootageError(PreparationError):
     """The selected latent or saved video cannot supply usable tail images."""
 
 
-def motion_tail(total_steps: int) -> Tuple[int, int]:
-    """Select a phase-aligned observation window ending at the delivered join."""
+def min_masked_frames(overlap_frames: int) -> int:
+    """Return the shortest H3 sample that Motion Context can mask with Geiru drop."""
+    if overlap_frames == 0:
+        return align_frame_count(CLIP_FRAME_STEP + 1)
+    if str(overlap_frames) not in MOTION_WINDOWS:
+        raise ValueError("invalid Motion Context overlap")
+    # The mask must occupy less than half of each latent. On the H3 clip grid
+    # the longer audio hold (picture overlap plus the dropped tail) sets the minimum.
+    return align_frame_count(2 * (overlap_frames + CLIP_FRAME_STEP) + 1)
+
+
+def validate_masked_overlap(frame_count: int, overlap_frames: int):
+    """Check sampled duration against the masked picture, sound and tail trim."""
+    minimum = min_masked_frames(overlap_frames)
+    if frame_count <= overlap_frames + CLIP_FRAME_STEP:
+        raise ValueError("the overlap and tail trim leave no delivered frames")
+    if frame_count < minimum:
+        raise ValueError(f"a {overlap_frames}-frame masked hold requires at least {minimum} sampled frames")
+
+
+def motion_tail(total_steps: int, overlap_frames: int, previous_head: int) -> Tuple[int, int, List[int]]:
+    """Select the latent window and chronological stills within the previous clip's delivered picture."""
     try:
         total_frames = video_frame_count(total_steps)
     except ValueError as error:
@@ -1025,14 +1045,14 @@ def motion_tail(total_steps: int) -> Tuple[int, int]:
     available = total_frames - CLIP_FRAME_STEP
     if available < MIN_CLIP_FRAMES:
         raise MotionFootageError("context latent has no phase-aligned tail after trimming")
+    if available < overlap_frames:
+        raise MotionFootageError(f"previous clip has only {available} frames after Geiru drop for a {overlap_frames}-frame masked hold")
+    if available <= previous_head:
+        raise MotionFootageError("the previous clip has no delivered frames after its recorded head and tail trim")
     decoded_frames = min(available, align_frame_count(MOTION_SAMPLE_LIMIT * MOTION_SAMPLE_STRIDE))
-    return video_latent_t(available) - video_latent_t(decoded_frames), decoded_frames
-
-
-def motion_samples(length: int) -> List[int]:
-    """Select half-second observations, oldest first, anchored to the final frame."""
-    stop = max(-1, length - 1 - MOTION_SAMPLE_LIMIT * MOTION_SAMPLE_STRIDE)
-    return list(reversed(range(length - 1, stop, -MOTION_SAMPLE_STRIDE)))
+    visible = min(decoded_frames, available - previous_head, MOTION_SAMPLE_LIMIT * MOTION_SAMPLE_STRIDE)
+    indices = list(reversed(range(decoded_frames - 1, decoded_frames - visible - 1, -MOTION_SAMPLE_STRIDE)))
+    return video_latent_t(available) - video_latent_t(decoded_frames), decoded_frames, indices
 
 
 def finalized_markdown(text: str) -> str:
@@ -1070,10 +1090,12 @@ def workbench_options(value: Any) -> Dict[str, Any]:
     if result["agent"] not in AGENT_IDS:
         raise ValueError("unsupported agent")
     length = str(value.get("context_length", "22"))
-    audio = value.get("audio_context_length", 24)
-    if length not in MOTION_WINDOWS or type(audio) is not int or not 0 <= audio <= 240:
-        raise ValueError("invalid motion lengths")
-    result.update(context_length=int(length), audio_context_length=audio)
+    if length not in MOTION_WINDOWS:
+        raise ValueError("invalid motion context length")
+    result["context_length"] = int(length)
+    picture_tags = value.get("frame_picture_tags")
+    if picture_tags in FRAME_TAG_MODES:
+        result["frame_picture_tags"] = picture_tags
     notes = value.get("reference_notes", {})
     if not isinstance(notes, dict) or len(notes) > 256:
         raise ValueError("invalid reference notes")
@@ -1146,6 +1168,9 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
     # Older workflows can still submit the removed note fields, including links.
     inputs.pop("motion_notes", None)
     inputs.pop("motion_audio_notes", None)
+    # Keep the widget position for saved workflows. Masked hold ignores this pinned-only input.
+    if "audio_context_length" in inputs:
+        inputs["audio_context_length"] = 0
     if not motion_enabled or not all(name in inputs for name in ("context_latent", "vae")):
         inputs.pop("context_latent", None)
         inputs.pop("vae", None)

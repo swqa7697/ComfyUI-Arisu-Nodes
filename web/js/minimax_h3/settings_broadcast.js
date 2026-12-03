@@ -551,6 +551,51 @@ function resolveLegacyOutput(node, slot, seen = new Set()) {
   throw new Error('A virtual input could not be resolved.');
 }
 
+// Compare the controls on the render branch fed by this Workbench. Read scalar
+// values from the graph snapshot without adding the renderer to the preparation job.
+function inspectWorkbenchRenderBranch(entries, output, workbench) {
+  const controls = output[workbench]?.inputs;
+  if (!controls) return undefined;
+  function setting(id, name, seen = new Set()) {
+    if (seen.has(id)) return undefined;
+    seen.add(id);
+    const input = output[id].inputs[name];
+    if (!Array.isArray(input)) return input ?? widget(entries.find((entry) => entry.id === id)?.node ?? {}, name)?.value;
+    const [source, slot] = input;
+    if (slot === 0 && ['PrimitiveBoolean', 'PrimitiveString'].includes(output[source]?.class_type)) return setting(source, 'value', seen);
+    return undefined;
+  }
+  const hybrids = new Set();
+  const pictureModes = new Set();
+  for (const [id, { class_type: type, inputs }] of Object.entries(output)) {
+    if (!['ArisuMiniMaxH3HybridToVideo', 'ArisuMiniMaxH3HybridToVideoAdvanced'].includes(type)) continue;
+    if (!Array.isArray(inputs.prompt) || inputs.prompt[0] !== workbench || inputs.prompt[1] !== 0) continue;
+    hybrids.add(id);
+    // The standard settings nodes carry dimensions and timing only. Other bundle
+    // producers can override the Hybrid widget at execution time.
+    const settings = inputs.video_settings;
+    const usesWidget = settings == null || (settings[1] === 0 && Object.hasOwn(SETTINGS_KEYS, output[settings[0]]?.class_type));
+    pictureModes.add(usesWidget ? setting(id, 'frame_picture_tags') : undefined);
+  }
+  const [mode] = pictureModes;
+  const framePictureTags = pictureModes.size === 1 && ['none', 'before_refs', 'after_refs'].includes(mode) ? mode : undefined;
+  if (!controls.context_latent || !controls.vae) return framePictureTags;
+  for (const [id, item] of Object.entries(output)) {
+    if (item.class_type !== 'MiniMaxH3MotionContext') continue;
+    const conditioning = item.inputs.conditioning;
+    if (!Array.isArray(conditioning)) continue;
+    if (conditioning[1] !== 0 || !hybrids.has(conditioning[0])) continue;
+    const previous = item.inputs.context_latent;
+    if (!Array.isArray(previous) || previous[0] !== controls.context_latent[0] || previous[1] !== controls.context_latent[1])
+      throw new Error('Connect Prompt Workbench and Motion Context to the same Load Latent.');
+    if (setting(id, 'hold') !== 'masked' || setting(id, 'geiru_drop') !== true)
+      throw new Error('Select masked hold and enable Geiru drop on Motion Context for Prompt Workbench.');
+    if (String(setting(id, 'context_length')) !== String(controls.context_length))
+      throw new Error('Set Video Frames in Prompt Workbench to the same context length as Motion Context.');
+  }
+  return framePictureTags;
+}
+
 /** Capture the preparation graph without awaiting widget serializers or rereading live ownership. */
 export function captureWorkbenchPrompt(node) {
   const entries = executionNodes();
@@ -600,7 +645,8 @@ export function captureWorkbenchPrompt(node) {
     }
   }
   visit(targets[0].id);
-  return { output: captured, nodeId: targets[0].id };
+  const framePictureTags = inspectWorkbenchRenderBranch(entries, output, targets[0].id);
+  return { output: captured, nodeId: targets[0].id, framePictureTags };
 }
 
 /** Follow explicit bundle ports across reroutes and subgraph boundaries for UI metadata. */

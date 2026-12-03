@@ -1,6 +1,7 @@
 import { resourceId } from '../common/shared.js';
 
 export const TAIL_TRIM_FRAMES = 17;
+export const OVERLAP_WINDOWS = [5, 22, 39, 56];
 
 // Film document helpers for editing and review. Execution validates the same contract on the host.
 const DEFAULT_FILM = {
@@ -103,17 +104,28 @@ export function timing(film, seconds) {
 
 export function timeline(doc) {
   let end = 0;
+  let previousFrames = 0;
   return doc.segments.map((segment, index) => {
     const frames = timing(doc.film, segment.seconds);
-    const overlap = index && segment.transition === 'continuation' ? segment.overlap_frames : 0;
+    const continuation = segment.transition === 'continuation';
+    const overlap = continuation ? segment.overlap_frames : 0;
     const start = end;
     const delivered = (frames ?? 0) - overlap - TAIL_TRIM_FRAMES;
+    // Masked audio carries the head and the 17-frame release region. On the H3 grid
+    // their combined length must be strictly below half the incoming generation.
+    const fits = continuation
+      ? index > 0 &&
+        OVERLAP_WINDOWS.includes(overlap) &&
+        previousFrames - TAIL_TRIM_FRAMES >= overlap &&
+        2 * (overlap + TAIL_TRIM_FRAMES) < frames
+      : segment.transition === 'cut' && segment.overlap_frames === 0;
+    previousFrames = frames;
     end += Math.max(0, delivered);
     return {
       frames,
       start,
       end,
-      outside: segment.seconds < doc.film.min_seconds || segment.seconds > doc.film.max_seconds || delivered <= 0,
+      outside: !fits || segment.seconds < doc.film.min_seconds || segment.seconds > doc.film.max_seconds || delivered <= 0,
     };
   });
 }

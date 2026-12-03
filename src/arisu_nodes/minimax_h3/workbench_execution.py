@@ -9,7 +9,7 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import execution
 import folder_paths
@@ -17,7 +17,7 @@ import nodes
 
 from ..common.core import contained_path
 from ..common.media import MediaRef, revision_for, source_file, source_path
-from .core import MAX_PROMPT_CHARS
+from .core import MAX_PROMPT_CHARS, MOTION_WINDOWS
 from .workbench_context import context_inputs
 
 logger = logging.getLogger(__name__)
@@ -163,29 +163,34 @@ def _pin_motion_source(job: Any, graph: Dict[str, Any]) -> Dict[str, Any]:
     return {**graph, source: {**entry, "inputs": inputs, "is_changed": [revision]}}
 
 
-def verify_motion_prompt(job: Any):
-    """Read optional safetensors metadata only after this job receives the matching latent."""
-    job.previous_prompt = None
+def motion_metadata(job: Any) -> Tuple[Optional[str], int]:
+    """Read the matched predecessor's optional prompt and trimmed head length."""
     if job.motion_source is None:
-        return
+        return None, 0
+    previous_head = 0
     try:
         # Read the bounded header through a verified descriptor. A slot replaced since the
         # loader ran can still contribute its already-loaded pictures, but never another text.
         with source_file(job.roots, job.motion_source) as handle:
             size = int.from_bytes(handle.read(8), "little")
             if not 0 < size <= 1024 * 1024:
-                return
+                return None, 0
             raw = handle.read(size)
             if len(raw) != size or revision_for(os.fstat(handle.fileno())) != job.motion_source.revision:
-                return
+                return None, 0
         header = json.loads(raw.decode("utf-8"))
         labels = header.get("__metadata__") if isinstance(header, dict) else None
-        value = labels.get("prompt") if isinstance(labels, dict) else None
+        if not isinstance(labels, dict):
+            return None, 0
+        if labels.get("pin_frames") in MOTION_WINDOWS:
+            previous_head = int(labels["pin_frames"])
+        value = labels.get("prompt")
         if isinstance(value, str) and len(value) <= MAX_PROMPT_CHARS and value.strip() and "\x00" not in value:
             value.encode("utf-8")  # JSON can contain escaped, unpaired surrogate code points.
-            job.previous_prompt = value
+            return value, previous_head
     except (OSError, ValueError, RecursionError):
-        return
+        pass
+    return None, previous_head
 
 
 def vae_identity(job: Any) -> str:

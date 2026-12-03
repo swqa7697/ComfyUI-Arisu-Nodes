@@ -133,9 +133,25 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
                 link(frame["asset_id"], "reference_video_frame", entry["id"], entry["note"])
         elif entry["kind"] != "audio" or inspection != {"type": "none"}:
             raise ValueError("invalid reference type")
-    motion = data.get("motion", {})
-    if not isinstance(motion, dict) or bool(motion.get("stills")) != bool(motion.get("present")):
+    motion = data.get("motion")
+    if not isinstance(motion, dict) or not isinstance(motion.get("stills"), list) or motion.get("present") is not bool(motion["stills"]):
         raise ValueError("motion presence mismatch")
+    head = motion.get("context_length")
+    tail = motion.get("tail_trim_frames")
+    audio = motion.get("audio_context_length")
+    if (
+        motion.get("hold") != "masked"
+        or type(tail) is not int
+        or tail != 17
+        or type(head) is not int
+        or head not in (0, 5, 22, 39, 56)
+        or type(audio) is not int
+        or audio != (head + tail if head else 0)
+    ):
+        raise ValueError("invalid masked motion window")
+    # Director can plan or revise a continuation before a previous take exists.
+    if (motion["present"] and not head) or (workbench == "prompt" and bool(head) != motion["present"]):
+        raise ValueError("motion evidence does not match the continuation")
     if "previous_prompt" in motion:
         previous = motion["previous_prompt"]
         if workbench != "prompt" or motion.get("present") is not True:

@@ -37,13 +37,19 @@ function chain(saver) {
     1: node(DIRECTOR, { film_json: '' }),
     2: node('ArisuMiniMaxH3HybridToVideo', { prompt: ['1', 0], video_settings: ['1', 1], resources: ['1', 2] }),
     3: node('MiniMaxH3MotionContextLoadLatent'),
-    4: node('MiniMaxH3MotionContext', { context_latent: ['3', 0], conditioning: ['2', 0], latent: ['2', 1], geiru_drop: true }),
-    5: node('KSampler', { positive: ['4', 0], latent_image: ['2', 1] }),
-    6: node('MiniMaxH3MotionContextSaveLatent', { latent: ['5', 0] }),
+    4: node('MiniMaxH3MotionContext', {
+      context_latent: ['3', 0],
+      conditioning: ['2', 0],
+      latent: ['2', 1],
+      hold: 'masked',
+      geiru_drop: true,
+    }),
+    5: node('KSampler', { positive: ['4', 0], latent_image: ['4', 2] }),
+    6: node('MiniMaxH3MotionContextSaveLatent', { latent: ['5', 0], pin_frames: ['4', 1], geiru_drop: ['4', 3] }),
     7: node('VAEDecode', { samples: ['5', 0] }),
     8: node('VAEDecodeAudio', { samples: ['5', 0] }),
     9: node('MiniMaxH3MotionContextTrim', { trim_frames: ['4', 1], geiru_drop: ['4', 3], images: ['7', 0], audio: ['8', 0] }),
-    10: node('CreateVideo', { images: ['9', 0], audio: ['9', 1] }),
+    10: node('CreateVideo', { images: ['9', 0], audio: ['9', 1], fps: 24 }),
     11: saver,
   };
 }
@@ -128,7 +134,7 @@ test('Director renders through either saver into the default or project director
   assert.equal(last().client_id, 'test-client');
   assert.deepEqual(last().partial_execution_targets, ['11', '6']);
   assert.deepEqual(last().prompt[11].inputs, { video: ['10', 0], filename_prefix: `arisu_director/${stock.id}/clip` });
-  assert.deepEqual(last().prompt[6].inputs, { latent: ['5', 0], filename_prefix: `arisu_director/${stock.id}/clip`, clip_index: 1 });
+  assert.deepEqual(last().prompt[6].inputs, { ...output[6].inputs, filename_prefix: `arisu_director/${stock.id}/clip`, clip_index: 1 });
   assert.deepEqual([last().prompt[3].inputs.latent_path, last().prompt[3].inputs.clip_index], ['arisu_director', 0]);
   assert.deepEqual([stock.saver, stock.project], ['SaveVideo', '']);
   // the receipt is located by its saved directory, whatever counter the video received
@@ -153,7 +159,7 @@ test('Director renders through either saver into the default or project director
   assert.equal(last().prompt[11].inputs.project_prefix, project);
   assert.deepEqual(Object.keys(last().prompt[11].inputs).sort(), Object.keys(output[11].inputs).sort());
   assert.deepEqual(last().partial_execution_targets, ['11', '6']);
-  assert.deepEqual(last().prompt[6].inputs, { latent: ['5', 0], filename_prefix: `${dir}/clip`, clip_index: 1 });
+  assert.deepEqual(last().prompt[6].inputs, { ...output[6].inputs, filename_prefix: `${dir}/clip`, clip_index: 1 });
   assert.equal(last().prompt[3].inputs.latent_path, `${project}/director`);
   assert.deepEqual(JSON.parse(last().prompt[11].inputs.take_context), {
     take: first.id,
@@ -181,6 +187,17 @@ test('Director renders through either saver into the default or project director
   assert.equal(second.predecessor, first.id);
   await refresh();
   assert.deepEqual([renderStatus(director, 'a', FILM), renderStatus(director, 'b', FILM)], ['Rendered', 'Rendered']);
+
+  // Legacy receipts captured the tail cut but no hold mode. Only a continuation needs another render.
+  const legacy = { properties: structuredClone(director.properties) };
+  const legacyCut = renderTake(legacy, 'a');
+  const legacyContinuation = renderTake(legacy, 'b');
+  const oldRevision = (prompt, transition, overlap) =>
+    JSON.stringify([prompt, 124, transition, overlap, [], FILM.film.aspect_ratio, FILM.film.megapixels, FILM.film.frame_picture_tags, 17]);
+  legacyCut.revision = oldRevision('A', 'cut', 0);
+  legacyContinuation.revision = oldRevision('B', 'continuation', 22);
+  assert.deepEqual([renderStatus(legacy, 'a', FILM), renderStatus(legacy, 'b', FILM)], ['Rendered', 'Needs rerender']);
+  assert.deepEqual(takeLocation(legacyContinuation), takeLocation(second), 'existing footage remains available for playback and assembly');
 
   // a removed latent leaves the footage in place but no longer feeds a continuation; a removed video is unavailable
   server.removed.latent.add(first.id);
@@ -266,8 +283,7 @@ test('Director renders through either saver into the default or project director
   await assert.rejects(render('a'));
   assert.deepEqual(saverCandidates(director), [], 'a stale choice list does not outlive the chain it came from');
 
-  // The Sampling subgraph can return SelfLift directly or run Join Match first.
-  // Save the very same switched result that both picture and sound decode.
+  // A masked render can bypass an older Join Match node. A live correction would use the dropped tail.
   output = chain(arisuSaver('film'));
   const motion = '12:4';
   const sampler = '12:5';
@@ -278,9 +294,11 @@ test('Director renders through either saver into the default or project director
   delete output[5];
   output[9].inputs.trim_frames = [motion, 1];
   output[9].inputs.geiru_drop = [motion, 3];
+  output[6].inputs.pin_frames = [motion, 1];
+  output[6].inputs.geiru_drop = [motion, 3];
   output[sampler] = {
     class_type: 'ArisuMiniMaxH3SelfLiftProgressiveSampler',
-    inputs: { conditioning: [motion, 0], latent_image: ['2', 1] },
+    inputs: { conditioning: [motion, 0], latent_image: [motion, 2] },
   };
   output[match] = {
     class_type: 'MiniMaxH3JoinMatch',
@@ -291,6 +309,8 @@ test('Director renders through either saver into the default or project director
   await render('a');
   const cut = renderTake(director, 'a');
   output[toggle].inputs.switch = true;
+  await assert.rejects(render('b'), /Bypass H3 Join Match/);
+  output[match].inputs.strength = 0;
   await render('b');
   const continuation = last().prompt;
   assert.equal(continuation[3].inputs.latent_path, `${cut.latent.subfolder}/${cut.latent.filename}`);
@@ -307,7 +327,7 @@ test('Director renders through either saver into the default or project director
   output[8].inputs.samples = [toggle, 0];
   output[sampler].inputs.latent_image = ['2', 0];
   await assert.rejects(render('a'));
-  output[sampler].inputs.latent_image = ['2', 1];
+  output[sampler].inputs.latent_image = [motion, 2];
   output[match].inputs.samples = [toggle, 0];
   await assert.rejects(render('a'));
   output[match].inputs.samples = [sampler, 0];
@@ -396,12 +416,19 @@ test('Director renders through either saver into the default or project director
       [124, 107, 192],
     ],
   );
+  const longHold = structuredClone(FILM);
+  longHold.segments[1].overlap_frames = 56;
+  assert.equal(timeline(longHold)[1].outside, true, '124 frames cannot hold 56 + 17 frames of sound');
+  longHold.segments[1].seconds = 6;
+  assert.equal(timeline(longHold)[1].outside, false);
 
   // The same 0.8 graph can carry masked audio and video through SelfLift or the native sampler.
   output = chain(arisuSaver('film'));
+  output[4].inputs.hold = 'pinned';
+  await assert.rejects(render('b'), /Select masked hold/);
   output[4].inputs.hold = 'masked';
-  output[9].inputs.geiru_drop = ['4', 3];
-  Object.assign(output[6].inputs, { pin_frames: ['4', 1], geiru_drop: ['4', 3], prompt: ['1', 0] });
+  output[6].inputs.prompt = ['1', 0];
+  output[5].inputs.latent_image = ['2', 1];
   await assert.rejects(renderSegments(director, FILM, true), /held picture and sound/);
   Object.assign(output[5], {
     class_type: 'ArisuMiniMaxH3SelfLiftProgressiveSampler',
@@ -433,6 +460,12 @@ test('Director renders through either saver into the default or project director
   output[9].inputs.geiru_drop = ['4', 1];
   await assert.rejects(renderSegments(director, FILM, false), /Trim.geiru_drop/);
   output[9].inputs.geiru_drop = ['4', 3];
+  delete output[6].inputs.geiru_drop;
+  await assert.rejects(render('a'), /SaveLatent.geiru_drop/);
+  output[6].inputs.geiru_drop = ['4', 3];
+  output[10].inputs.fps = 30;
+  await assert.rejects(render('a'), /24 fps/);
+  output[10].inputs.fps = 24;
   delete output[4].inputs.geiru_drop;
   await assert.rejects(render('a'), /Enable geiru_drop on Motion Context/);
   output[4].inputs.geiru_drop = ['15', 0];

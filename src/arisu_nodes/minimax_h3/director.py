@@ -26,6 +26,7 @@ from .core import (
     media_kind,
     order_picture_items,
     parse_resource,
+    validate_masked_overlap,
 )
 
 DOCUMENT_LIMIT = 1024 * 1024
@@ -304,21 +305,19 @@ def segment_snapshot(doc: Dict[str, Any], segment_id: Optional[str] = None) -> T
     seg, film = segments[index], doc["film"]
     try:
         frames = segment_frames(seg.get("seconds"), film["min_seconds"], film["max_seconds"])
-        delivered = frames - CLIP_FRAME_STEP
         overlap = seg.get("overlap_frames")
         if type(overlap) is not int:
             raise ValueError("invalid overlap frame count")
         if seg.get("transition") == "continuation":
-            if index == 0 or str(overlap) not in MOTION_WINDOWS or overlap >= delivered:
-                raise ValueError("continuation needs a predecessor and a shorter supported Motion Context window")
+            if index == 0 or str(overlap) not in MOTION_WINDOWS:
+                raise ValueError("continuation needs a predecessor and a supported Motion Context window")
             previous_seconds = segments[index - 1].get("seconds")
             previous_frames = segment_frames(previous_seconds, film["min_seconds"], film["max_seconds"])
             if previous_frames - CLIP_FRAME_STEP < overlap:
                 raise ValueError("predecessor has too few frames for this overlap")
         elif seg.get("transition") != "cut" or overlap:
             raise ValueError("a hard cut requires zero overlap")
-        elif delivered <= 0:
-            raise ValueError("Geiru drop would remove the entire segment")
+        validate_masked_overlap(frames, overlap)
         _text(seg.get("prompt"), "finalized prompt", 65536, True)
         bundle = segment_bindings(doc, seg)
     except (TypeError, ValueError) as error:

@@ -32,6 +32,7 @@ from .core import (
     VideoSettings,
     finalized_markdown,
     validate_bundle,
+    validate_masked_overlap,
     workbench_options,
 )
 from .director import segment_frames
@@ -166,7 +167,7 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
     settings = job.settings
     frames = settings.length if settings else None
     present = bool(job.motion)
-    overlap = job.options["context_length"] if present else 0
+    overlap = 0
     aspect = settings.aspect_ratio if settings else None
     if job.director:
         doc = job.director.document
@@ -179,9 +180,11 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
             # A local revision may repair a duration made invalid by tighter film limits.
             if film["min_seconds"] <= seconds <= film["max_seconds"]:
                 frames = segment_frames(seconds, film["min_seconds"], film["max_seconds"])
+    elif present:
+        overlap = job.options["context_length"]
     duration = frames / FPS if frames else None
-    if frames is not None and frames <= overlap + CLIP_FRAME_STEP:
-        raise ValueError("the overlap and tail trim leave no delivered frames")
+    if frames is not None and not job.director:
+        validate_masked_overlap(frames, overlap)
     delivered = (frames - overlap - CLIP_FRAME_STEP) / FPS if frames else None
     director_notes = {a["id"]: a.get("note", "") for a in job.director.document["assets"]} if job.director else {}
     references = []
@@ -206,8 +209,9 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
         attached.append({**asset, "path": "/inputs/" + asset["file"], "attachment_index": index + 1, "note": note})
     motion = {
         "present": present,
-        "context_length": job.options["context_length"],
-        "audio_context_length": job.options["audio_context_length"],
+        "hold": "masked",
+        "context_length": overlap,
+        "audio_context_length": overlap + CLIP_FRAME_STEP if overlap else 0,
         "tail_trim_frames": CLIP_FRAME_STEP,
         "sample_duration_seconds": duration,
         "delivered_duration_seconds": delivered,
@@ -218,7 +222,7 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
         motion.update(notes="", audio_notes="")
     elif present and job.previous_prompt is not None:
         motion["previous_prompt"] = job.previous_prompt
-    return {
+    context = {
         "version": 3,
         "workbench": "director" if job.director else "prompt",
         "duration_seconds": duration,
@@ -231,6 +235,9 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
         "assets": attached,
         "references": references,
     }
+    if not job.director and "frame_picture_tags" in job.options:
+        context["frame_picture_tags"] = job.options["frame_picture_tags"]
+    return context
 
 
 class Workbench:
@@ -249,6 +256,9 @@ class Workbench:
         self, node_id: str, workflow: str, options: Any, graph: Dict[str, Any], director: Optional[DirectorTask] = None
     ) -> Generation:
         """Reserve the shared agent guard and issue a fresh preparation capability."""
+        if director and isinstance(options, dict):
+            # All creative inputs, including timing and writing skills, come from the film snapshot.
+            options = {"agent": options.get("agent", "codex"), "skill": DIRECTOR_SKILL}
         options = workbench_options(options)
         if options["skill"] not in skill_catalog(self.directory) or (options["skill"] == DIRECTOR_SKILL and not director):
             raise ValueError("selected skill is unavailable")
@@ -626,7 +636,9 @@ def service() -> Workbench:
     return _service
 
 
-def motion_key(job: Generation, shape: Any, identity: str) -> str:
+def motion_key(job: Generation, shape: Any, identity: str, indices: List[int]) -> str:
     """Key observations by their source graph, decoded tail and VAE identity."""
     inputs = {key: {k: v for k, v in entry.items() if k != "_meta"} for key, entry in job.graph.items() if key != job.node_id}
-    return hashlib.sha256(json.dumps([inputs, list(shape), identity, PROCESSING], sort_keys=True, default=str).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps([inputs, list(shape), identity, indices, PROCESSING], sort_keys=True, default=str).encode()
+    ).hexdigest()

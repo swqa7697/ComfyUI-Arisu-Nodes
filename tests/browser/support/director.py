@@ -101,16 +101,21 @@ def inspect_render_recovery(page: Page, director_id: str, server: FixtureServer)
         "hybrid": node("ArisuMiniMaxH3HybridToVideo", prompt=[director_id, 0], video_settings=[director_id, 1], resources=[director_id, 2]),
         loader: node("MiniMaxH3MotionContextLoadLatent"),
         "motion": node(
-            "MiniMaxH3MotionContext", context_latent=[loader, 0], conditioning=["hybrid", 0], latent=["hybrid", 1], geiru_drop=True
+            "MiniMaxH3MotionContext",
+            context_latent=[loader, 0],
+            conditioning=["hybrid", 0],
+            latent=["hybrid", 1],
+            hold="masked",
+            geiru_drop=True,
         ),
-        "sampler": node("KSampler", positive=["motion", 0], latent_image=["hybrid", 1]),
-        latent: node("MiniMaxH3MotionContextSaveLatent", latent=["sampler", 0]),
+        "sampler": node("KSampler", positive=["motion", 0], latent_image=["motion", 2]),
+        latent: node("MiniMaxH3MotionContextSaveLatent", latent=["sampler", 0], pin_frames=["motion", 1], geiru_drop=["motion", 3]),
         "picture": node("VAEDecode", samples=["sampler", 0]),
         "sound": node("VAEDecodeAudio", samples=["sampler", 0]),
         "trim": node(
             "MiniMaxH3MotionContextTrim", images=["picture", 0], audio=["sound", 0], trim_frames=["motion", 1], geiru_drop=["motion", 3]
         ),
-        "video": node("CreateVideo", images=["trim", 0], audio=["trim", 1]),
+        "video": node("CreateVideo", images=["trim", 0], audio=["trim", 1], fps=24),
         save: node("SaveVideo", video=["video", 0]),
     }
 
@@ -315,7 +320,7 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
         "trim": node(
             "MiniMaxH3MotionContextTrim", images=["picture", 0], audio=["sound", 0], trim_frames=["motion", 1], geiru_drop=["motion", 3]
         ),
-        "video": node("CreateVideo", images=["trim", 0], audio=["trim", 1]),
+        "video": node("CreateVideo", images=["trim", 0], audio=["trim", 1], fps=24),
         "paths": node("ArisuPathBuilder", segment_1="films", segment_2=" night shoot/"),
         save: node(
             "ArisuSaveVideoSegment",

@@ -26,7 +26,6 @@ from src.arisu_nodes.minimax_h3 import agent_docker
 from src.arisu_nodes.minimax_h3.agent_docker import POLICY_REVISION, AgentExitError, DockerAgents
 from src.arisu_nodes.minimax_h3.core import (
     finalized_markdown,
-    motion_samples,
     motion_tail,
     preparation_graph,
     workbench_options,
@@ -51,6 +50,7 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
         "motion_notes": "old observation",
         "motion_audio_notes": "old sound",
         "previous_prompt": "from client",
+        "audio_context_length": 240,
         "workbench": "director",
     }
     assert workbench_options(stale).keys().isdisjoint(stale)
@@ -89,9 +89,8 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
     assert set(preparation_graph(prompt, "w")) == {"w"}
     for steps in (0, 1, 23):
         with pytest.raises(ValueError, match="temporal phase"):
-            motion_tail(steps)
-    assert motion_tail(37) == (0, 107)
-    assert motion_samples(124) == list(range(15, 124, 12))
+            motion_tail(steps, 22, 0)
+    assert motion_tail(37, 22, 0) == (0, 107, list(range(10, 107, 12)))
     for label in ("markdown", "text", ""):
         assert finalized_markdown("```" + label + "\nA quiet dolly shot.\n```") == "A quiet dolly shot."
     for text in (
@@ -105,10 +104,9 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
     ):
         with pytest.raises(ValueError):
             finalized_markdown(text)
-    assert workbench_options({"audio_context_length": 0})["audio_context_length"] == 0
     for invalid in (
         {"agent": "shell"},
-        {"audio_context_length": True},
+        {"context_length": 0},
         {"reference_notes": {"x": 2}},
         {"requirements": "\x00"},
     ):
@@ -699,6 +697,14 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         "version": 3,
         "workbench": "prompt",
         "requirements": "selected shot",
+        "motion": {
+            "present": False,
+            "stills": [],
+            "hold": "masked",
+            "context_length": 0,
+            "audio_context_length": 0,
+            "tail_trim_frames": 17,
+        },
         "assets": [
             {
                 "id": "image",
@@ -798,12 +804,21 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         (root / "context.json").write_text(json.dumps(director))
         assert contract.context(root)["workbench"] == "director"
         assert module.call("read_skill", {"path": "SKILL.md"}, root, skill)["content"][0]["text"] == "Use the selected H3 grammar."
+    # A planned handoff still has a masked window when its predecessor has not been rendered.
+    handoff = {**manifest["motion"], "context_length": 22, "audio_context_length": 39}
+    revision = {**manifest, "workbench": "director", "director": {"task": "refine"}, "motion": handoff}
+    (root / "context.json").write_text(json.dumps(revision))
+    assert json.loads(module.call("get_context", {}, root, skill)["content"][0]["text"])["motion"] == handoff
     for changes in (
         {"workbench": "unknown"},
         {"workbench": "director"},
         {"director": {"task": "plan"}},
-        {"motion": {"present": False, "stills": [], "previous_prompt": "unrelated"}},
-        {"workbench": "director", "director": {"task": "refine"}, "motion": {"previous_prompt": "unrelated"}},
+        {"motion": handoff},
+        {**revision, "motion": {**handoff, "audio_context_length": 18}},
+        {"motion": {**manifest["motion"], "tail_trim_frames": 0}},
+        {"motion": {**manifest["motion"], "hold": "pinned"}},
+        {"motion": {**manifest["motion"], "previous_prompt": "unrelated"}},
+        {**revision, "motion": {**handoff, "previous_prompt": "unrelated"}},
     ):
         (root / "context.json").write_text(json.dumps({**manifest, **changes}))
         with pytest.raises(ValueError):

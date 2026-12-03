@@ -121,7 +121,7 @@ def test_motion_preparation_preserves_video_cache_on_success_failure_and_interru
         }
         job = Generation("job", "w", "workflow", {}, {}, tmp_path, graph, roots=roots, cpu_context=True)
         pinned = workbench_execution._pin_motion_source(job, graph)
-        workbench_execution.verify_motion_prompt(job)
+        job.previous_prompt, _ = workbench_execution.motion_metadata(job)
         return job, pinned
 
     slot = chain / "approved_00002.safetensors"
@@ -140,7 +140,7 @@ def test_motion_preparation_preserves_video_cache_on_success_failure_and_interru
         OUTPUT_NODE = True
 
         def receive(self, context_latent):
-            workbench_execution.verify_motion_prompt(queued)
+            queued.previous_prompt, _ = workbench_execution.motion_metadata(queued)
             received.append((context_latent["loaded_file"], queued.previous_prompt))
             return ()
 
@@ -160,8 +160,7 @@ def test_motion_preparation_preserves_video_cache_on_success_failure_and_interru
     replacement = chain / "replacement"
     write_header(replacement, "Second take.")
     replacement.replace(slot)
-    workbench_execution.verify_motion_prompt(selected)
-    assert selected.previous_prompt is None
+    assert workbench_execution.motion_metadata(selected) == (None, 0)
     assert capture("clips/" + slot.name)[0].previous_prompt == "Second take."
     assert capture("absent", 0)[0].motion_source is None
     upload = Path(roots["input"]) / "renamed-take"

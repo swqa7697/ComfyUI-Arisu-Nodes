@@ -369,9 +369,14 @@ def test_studio_bundles_originals_and_rejects_invalid_or_conflicting_resources(t
     short["segments"] = [{**segment, "seconds": 0.5}, second]
     assert "predecessor has too few frames" in director.validate_inputs(json.dumps(short))
     short["segments"] = [segment, {**second, "seconds": 1.0}]
-    assert "shorter supported" in director.validate_inputs(json.dumps(short))
+    assert "no delivered frames" in director.validate_inputs(json.dumps(short))
     short.update(selected="arrival", segments=[{**segment, "seconds": 0.2}, second])
-    assert "entire segment" in director.validate_inputs(json.dumps(short))
+    assert "no delivered frames" in director.validate_inputs(json.dumps(short))
+    # At 124 sampled frames, 56 held frames fit in the picture, but 73 frames of carried sound do not.
+    short.update(selected="inside", segments=[segment, {**second, "seconds": 5, "overlap_frames": 56}])
+    assert "158 sampled frames" in director.validate_inputs(json.dumps(short))
+    short["segments"][1]["seconds"] = 6
+    assert director.validate_inputs(json.dumps(short)) is True
     # Unpack emits the selected continuation's full generation length, before its 22-frame trim.
     assert tuple(h3.ArisuMiniMaxH3UnpackVideoSettings.execute(settings)) == (
         settings.width,

@@ -92,13 +92,14 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
     assert first.prepared.is_set() and not first.motion and vae.calls == 0
     first_clock = job_context(first, [], ResourceBundle())["motion"]
     assert not first_clock["present"] and first_clock["tail_trim_frames"] == 17 and "previous_prompt" not in first_clock
+    assert (first_clock["context_length"], first_clock["audio_context_length"]) == (0, 0)
     assert first_clock["delivered_duration_seconds"] == (192 - 17) / 24
     with pytest.raises(ValueError, match="expired"):
         node.execute(**inputs(prepare_job="first"))
 
-    def saved_take(job: Generation, text: str):
+    def saved_take(job: Generation, context: Dict[str, Any], **metadata: str):
         path = tmp_path / "clip_00001.safetensors"
-        save_file({"video": latent["samples"][0].contiguous(), "audio": torch.zeros(1)}, str(path), metadata={"prompt": text})
+        save_file({"video": context["samples"][0].contiguous(), "audio": torch.zeros(1)}, str(path), metadata=metadata)
         job.cpu_context = True
         job.roots = {"input": str(tmp_path)}
         job.motion_source = MediaRef("input", path.name, revision_for(path.stat()))
@@ -106,7 +107,7 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
 
     monkeypatch.setattr(workbench_execution, "vae_identity", lambda job: job.vae_revision)
     continued = job("continued")
-    saved_take(continued, "She reaches for the handle.")
+    saved_take(continued, latent, prompt="She reaches for the handle.")
     assert "vae" in node.check_lazy_status(prepare_job="continued", context_latent=latent)
     node.execute(**inputs(prepare_job="continued", context_latent=latent, vae=vae, video_settings=settings))
     assert vae.calls == 1 and len(continued.motion) == 10
@@ -117,20 +118,34 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
     repeated = job("repeated", 5)
     fresh_vae = Vae()
     # A re-roll with the same visible tail can reuse the stills but has its own saved text.
-    saved_take(repeated, "她的手搭上门把。")
+    saved_take(repeated, latent, prompt="她的手搭上门把。")
     stock = {"samples": NestedTensor((latent["samples"][0], torch.zeros(1)))}
     node.execute(**inputs(prepare_job="repeated", context_latent=stock, vae=fresh_vae))
     assert repeated.motion == continued.motion and fresh_vae.calls == 0 and vae.calls == 1
     clock = job_context(continued, continued.motion, ResourceBundle())["motion"]
     assert clock["previous_prompt"] == "She reaches for the handle."
+    assert (clock["hold"], clock["context_length"], clock["audio_context_length"]) == ("masked", 22, 39)
     assert job_context(repeated, repeated.motion, ResourceBundle())["motion"]["previous_prompt"] == "她的手搭上门把。"
     assert clock["delivered_duration_seconds"] == (192 - 22 - 17) / 24 and len(clock["stills"]) == 10
+    continued.settings = replace(settings, length=73)
+    with pytest.raises(ValueError, match="at least 90 sampled frames"):
+        job_context(continued, continued.motion, ResourceBundle())
+    # Re-saving the same short latent with a different trim may change the visible stills.
+    # The last frame remains at pixel 72; with a 22-frame head the first two stills belong to the previous clip.
+    short_latent = source(27)
+    for head, expected_first, count in ((0, 0, 7), (22, 24, 5)):
+        short = job(f"short-{head}", 22)
+        saved_take(short, short_latent, pin_frames=str(head))
+        node.execute(**inputs(prepare_job=short.id, context_latent=short_latent, vae=vae))
+        assert len(short.motion) == count and short.previous_prompt is None
+        with Image.open(short.directory / short.motion[0]["file"]) as image:
+            assert image.getpixel((0, 0)) == (expected_first,) * 3
     revised = job("revised-weights")
     revised.vae_revision = "updated-model"
     node.execute(**inputs(prepare_job=revised.id, context_latent=latent, vae=fresh_vae))
     assert fresh_vae.calls == 1
-    for steps, expected in ((7, [4]), (12, [9, 21]), (37, list(range(10, 107, 12)))):
-        selected = job("motion-" + str(steps), 56)
+    for steps, window, expected in ((7, 5, [4]), (12, 22, [9, 21]), (37, 56, list(range(10, 107, 12)))):
+        selected = job("motion-" + str(steps), window)
         node.execute(**inputs(prepare_job=selected.id, context_latent=source(steps), vae=vae))
         assert len(selected.motion) == len(expected)
         for index, asset in enumerate(selected.motion):
@@ -144,6 +159,7 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
     for name, context, decoder in (
         ("phase", source(3), vae),
         ("after trimming", source(2), vae),
+        ("masked hold", source(7), vae),
         ("decode", source(17), SimpleNamespace(decode=fail_decode)),
         ("shape", source(17), SimpleNamespace(decode=lambda _latent: torch.zeros(1))),
     ):
@@ -498,7 +514,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         "grouped",
         "w",
         "active",
-        workbench_options({"source_id": "studio"}),
+        workbench_options({"source_id": "studio", "frame_picture_tags": "after_refs"}),
         {},
         owner.temp,
         {},
@@ -528,11 +544,11 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         "studio:video:input:clip.mkv": "slow camera",
         "studio:second-video:input:clip.mkv": "fast camera",
     }
-    grouped = job_context(
-        grouped_job,
-        mixed_assets + grouped_job.motion,
-        ResourceBundle(first=first_image, images=(image,), videos=(video, second_video), audios=(sound,)),
-    )
+    grouped_resources = ResourceBundle(first=first_image, images=(image,), videos=(video, second_video), audios=(sound,))
+    # The Hybrid consuming the prompt may have different settings from the Workbench's inputs.
+    grouped_job.settings = replace(grouped_job.settings, frame_picture_tags="before_refs")
+    grouped = job_context(grouped_job, mixed_assets + grouped_job.motion, grouped_resources)
+    assert grouped["frame_picture_tags"] == "after_refs"
     (mixed / "context.json").write_text(json.dumps(grouped))
     monkeypatch.syspath_prepend(str(workbench.ASSETS))
     validated = importlib.import_module("contract").context(mixed)

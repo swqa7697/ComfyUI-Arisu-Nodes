@@ -91,24 +91,73 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     assert.equal(descendants(panel(node)).find((item) => item.className === 'motion').disabled, false);
     assert.equal(motionContext().open, false);
+    const overlap = find(panel(node), 'Context Length in Frames');
+    overlap.value = '39';
+    overlap.onchange();
     const toggle = find(panel(node), 'Enable motion context');
     assert.equal(toggle.disabled, false);
     assert(!find(panel(node), 'Visual Notes') && !find(panel(node), 'Audio Notes'));
-    const audioFrames = find(panel(node), 'Audio Context Length in Frames');
-    audioFrames.value = '32';
-    audioFrames.onchange();
+    assert(!find(panel(node), 'Audio Context Length in Frames'));
     toggle.checked = false;
     toggle.onchange();
     assert.equal(descendants(panel(node)).find((item) => item.className === 'motion').disabled, true);
     assert.equal(latentInput.link, 990);
     assert.equal(vaeInput.link, 991);
-    assert.equal(widget(node, 'context_length').value, '22');
-    assert.equal(widget(node, 'audio_context_length').value, 32);
+    assert.equal(widget(node, 'context_length').value, '39');
     const noMotion = captureWorkbenchPrompt(node);
     assert.equal(noMotion.output['1'].inputs.context_latent, undefined);
     assert.equal(noMotion.output['1'].inputs.vae, undefined);
+    assert.equal(noMotion.framePictureTags, undefined);
     toggle.checked = true;
     toggle.onchange();
+    // The Workbench and its consuming Hybrid share the render chain's loader and overlap.
+    const loader = makeNode({ id: 990, type: 'MiniMaxH3MotionContextLoadLatent', graph });
+    const vae = makeNode({ id: 991, type: 'VAELoader', graph });
+    const hybrid = makeNode({
+      id: 992,
+      type: 'ArisuMiniMaxH3HybridToVideo',
+      graph,
+      inputs: [{ name: 'prompt', link: 992 }],
+      widgets: [{ name: 'frame_picture_tags', value: 'before_refs' }],
+    });
+    const motion = makeNode({
+      id: 993,
+      type: 'MiniMaxH3MotionContext',
+      graph,
+      inputs: [
+        { name: 'context_latent', link: 990 },
+        { name: 'conditioning', link: 993 },
+      ],
+      widgets: [
+        { name: 'context_length', value: '22' },
+        { name: 'hold', value: 'masked' },
+        { name: 'geiru_drop', value: true },
+      ],
+    });
+    graph.links = Object.fromEntries(
+      [
+        [990, loader],
+        [991, vae],
+        [992, node],
+        [993, hybrid],
+      ].map(([link, origin]) => [link, { origin_id: origin.id, origin_slot: 0 }]),
+    );
+    assert.throws(() => captureWorkbenchPrompt(node), /context length/i);
+    widget(motion, 'context_length').value = '39';
+    const matching = captureWorkbenchPrompt(node);
+    assert.deepEqual(Object.keys(matching.output).sort(), ['1', '990', '991']);
+    assert.equal(matching.framePictureTags, 'before_refs');
+    const alternate = makeNode({
+      id: 994,
+      type: 'ArisuMiniMaxH3HybridToVideoAdvanced',
+      graph,
+      inputs: [{ name: 'prompt', link: 992 }],
+      widgets: [{ name: 'frame_picture_tags', value: 'none' }],
+    });
+    assert.equal(captureWorkbenchPrompt(node).framePictureTags, undefined);
+    widget(motion, 'geiru_drop').value = false;
+    assert.throws(() => captureWorkbenchPrompt(node), /Geiru drop/);
+    graph.nodes = graph.nodes.filter((n) => ![loader, vae, hybrid, motion, alternate].includes(n));
     delete latentInput.link;
     definition.prototype.onConnectionsChange.call(node);
     assert.equal(find(panel(node), 'Enable motion context').disabled, true);
@@ -245,7 +294,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
         return { origin_id: this.id, origin_slot: slot };
       }
       resolveInput(index) {
-        const id = { resources: '2', video_settings: '3' }[this.node.inputs[index].name];
+        const id = { resources: '2', video_settings: '3', prompt: '20:1', frame_picture_tags: '24' }[this.node.inputs[index].name];
         if (!id) return null;
         const source = this.executionMap.get(id);
         if (!source) throw new Error(`No output node DTO found for id [${id}]`);
@@ -253,6 +302,16 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       }
     }
     scope.getInnerNodes = (executionMap) => [new ExecutionDTO(node, [20], executionMap)];
+    makeNode({
+      id: 23,
+      type: 'ArisuMiniMaxH3HybridToVideo',
+      graph,
+      inputs: [
+        { name: 'prompt', link: 520 },
+        { name: 'frame_picture_tags', link: 521 },
+      ],
+    });
+    makeNode({ id: 24, type: 'PrimitiveString', graph, widgets: [{ name: 'value', value: 'after_refs' }] });
     inner.links = { 50: { originIsIoNode: true, origin_slot: 0 }, 51: { originIsIoNode: true, origin_slot: 1 } };
     node.inputs.find((item) => item.name === 'video_settings').link = 51;
     node.inputs.find((item) => item.name === 'resources').link = 50;
@@ -368,6 +427,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     assert(!find(panel(node), 'Generation Results').disabled);
     const captured = JSON.parse(api.calls.findLast((call) => call.route === '/arisu/workbench/generate').init.body);
+    assert.equal(captured.options.frame_picture_tags, 'after_refs');
+    assert(!captured.prompt['23'] && !captured.prompt['24']);
     const releases = () => api.calls.filter((call) => call.route === '/arisu/workbench/release').length;
     const beforeEdits = releases();
     find(panel(node), 'Requirements').value = 'Changed for the next run';
@@ -380,7 +441,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert.equal(releases(), beforeEdits);
     assert(find(panel(node), 'Generate Prompt').disabled);
     assert.equal(captured.options.motion_enabled, true);
-    assert.equal(captured.options.audio_context_length, 32);
+    assert.equal(captured.options.context_length, '39');
+    assert(!Object.hasOwn(captured.options, 'audio_context_length'));
     assert(!Object.hasOwn(captured.options, 'motion_notes') && !Object.hasOwn(captured.options, 'motion_audio_notes'));
     const motionSwitch = find(panel(node), 'Enable motion context');
     motionSwitch.checked = false;
