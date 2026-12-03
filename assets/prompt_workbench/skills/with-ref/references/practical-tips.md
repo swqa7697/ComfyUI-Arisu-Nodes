@@ -2,12 +2,12 @@
 
 - H3 prompts are timelines with stated [Shot N] and cut times, not free-form descriptions.
 - Always fill the full requested duration with observable change (action, camera, light, micro-motion). Empty seconds cause drift.
-- Audio is generated in the same pass; write overall_soundscape and non_diegetic_music in full. Default non_diegetic_music to N/A.
+- Audio is generated in the same pass. Fill both audio fields. Use `non_diegetic_music: N/A` unless the brief requests a score or a previous score continues.
 - Spell every word that must be readable on screen; otherwise the model produces letter-shaped noise.
 - Negative constraints (no subtitles, no watermarks, no soft dissolves, keep live-action texture) are free and high-leverage.
-- When a reference image is present, let it carry visual description; keep the text focused on motion path and sound.
-- Character / identity / costume / style images: cite `<Picture N>` only inside `<Subject N>`. Never add a standalone picture line for them, and never delete the inline source keyword. Standalone `<Picture N>` is only for real frame or storyboard anchors. Identity-only pictures also get no `retention_analysis` row.
-- Hard cuts preferred. Soft transitions only on explicit request.
+- When a reference image is bound to this clip, let it carry visual description and keep the text focused on motion and sound.
+- Cite a bound character, costume or style picture inside its `<Subject N>` definition, using the Workbench's tag for that picture. Reserve standalone picture entries and their retention rows for reference images serving as frame or storyboard anchors.
+- Prefer hard cuts between shots within a clip unless the brief requests a soft transition. Keep the clip's chosen incoming transition and opening.
 - Camera language must use the official motion-type + amplitude + speed forms written as natural English inside the shot.
-- LoRA trigger words: place at the very start of `detailed_description` (lead with the trigger).
-- H3 Motion Context is opt-in by `motion.present` in MCP. Continuation rules live in `motion-context.md`. Closing state = `motion.stills` + `motion.notes`. On a continuation clip, treat `keyframes.first` as absent; `keyframes.last` may stay.
+- Place any LoRA trigger words requested for this clip at the start of `detailed_description`.
+- For a masked continuation, follow the Workbench-specific opening and sound guidance in `motion-context.md`. The held opening replaces the first-frame lock. A bound last-frame anchor targets the sampled end.

@@ -8,7 +8,10 @@ from typing import Any, Dict
 import pytest
 from playwright.sync_api import Locator, Page, expect, sync_playwright
 
-from tests.browser.support.harness import DRAFT, STUDIO, WORKBENCH, FixtureServer, add_node, browser_page, screenshot
+from tests.browser.support.assembly import inspect_assembly
+from tests.browser.support.director import edit_segment, inspect_draft_assets, inspect_project_render, inspect_render_recovery
+from tests.browser.support.harness import ASSEMBLY, DRAFT, STUDIO, WORKBENCH, FixtureServer, add_node, browser_page, contained, screenshot
+from tests.browser.support.node_layers import inspect_node_layers
 
 pytestmark = pytest.mark.browser
 
@@ -21,17 +24,6 @@ def widget_value(page: Page, node_id: str, name: str) -> Any:
 
 def studio_state(page: Page, node_id: str) -> Dict[str, Any]:
     return json.loads(widget_value(page, node_id, "resources_json"))
-
-
-def contained(page: Page, selector: str):
-    """Assert the rendered panel/dialog fits the viewport without horizontal clipping."""
-    box = page.locator(selector).bounding_box()
-    assert box and box["width"] > 0 and box["height"] > 0
-    viewport = page.viewport_size
-    assert box["x"] >= 0 and box["y"] >= 0, box
-    assert box["x"] + box["width"] <= viewport["width"] + 1, box
-    assert box["y"] + box["height"] <= viewport["height"] + 1, box
-    assert page.locator(selector).evaluate("e => e.scrollWidth <= e.clientWidth + 1")
 
 
 def pick(page: Page, name: str):
@@ -53,7 +45,7 @@ def inspect_native_nodes(page: Page, name: str):
     """Exercise the native widgets and settings dialogs alongside the custom panels."""
     definitions = page.evaluate("async () => (await fetch('/object_info')).json()")
     for node_type in definitions:
-        if node_type in (STUDIO, WORKBENCH):
+        if node_type in (STUDIO, WORKBENCH, ASSEMBLY, "ArisuMiniMaxH3DirectorWorkbench"):
             continue
         if node_type == "ArisuMiniMaxH3ModelLoader" and page.viewport_size["width"] == 1024:
             # Frontend 1.52.7 locks the accessor and shrinks inside the setter,
@@ -97,8 +89,12 @@ def inspect_native_nodes(page: Page, name: str):
             node_id,
         )
         screenshot(page, name, node_type)
+        if node_type == "ArisuSaveVideoSegment":
+            inspect_saver(page, node_id)
         if node_type == "ArisuMiniMaxH3ModelLoader":
             inspect_loader(page, node_id, name)
+        if node_type == "ArisuMiniMaxH3SelfLiftProgressiveSampler":
+            inspect_selflift(page, node_id)
         # Canvas buttons have no DOM :hover. Sample their actual fill pixels
         # before/after pointer entry and exit, including both Path Builder cells.
         points = page.evaluate(
@@ -145,6 +141,72 @@ def inspect_native_nodes(page: Page, name: str):
             screenshot(page, name, node_type + "-settings")
             page.keyboard.press("Escape")
             expect(page.locator(".arisu-settings[open]")).to_have_count(0)
+
+
+def inspect_saver(page: Page, node_id: str):
+    """The saver shows its own CRF scale per codec, keeps a custom quality, and hides Director's provenance field."""
+    page.evaluate(
+        """id => {
+        const app = window.comfyAPI.app.app, node = app.graph.getNodeById(id);
+        const widget = name => node.widgets.find(w => w.name === name);
+        const check = (actual, expected, message) => { if (JSON.stringify(actual) !== JSON.stringify(expected)) throw Error(message + ': ' + JSON.stringify(actual)); };
+        const choose = codec => { widget('codec').value = codec; widget('codec').callback?.(codec); };
+        check([widget('crf').label, widget('crf').value, widget('crf').options.max], ['crf (0–51)', 18, 51], 'H.264 range');
+        choose('av1');
+        check([widget('crf').label, widget('crf').value, widget('crf').options.max], ['crf (0–63)', 24, 63], 'AV1 preset follows an untouched value');
+        widget('crf').value = 55; choose('h265');
+        check([widget('crf').label, widget('crf').value], ['crf (0–51)', 51], 'A custom quality is kept inside the new range');
+        const context = widget('take_context');
+        check([context.value, context.serializeValue(), Boolean(context.hidden)], ['', '', true], 'Provenance field is hidden and blank');
+        check(node.inputs.some(input => (input.widget?.name ?? input.name) === 'take_context'), false, 'Provenance field has no socket');
+        const saved = node.serialize();
+        saved.widgets_values[node.widgets.indexOf(context)] = '{"segment":"typed"}';
+        node.configure(saved);
+        check(widget('take_context').serializeValue(), '', 'An imported provenance value never reaches a prompt');
+    }""",
+        node_id,
+    )
+
+
+def inspect_selflift(page: Page, node_id: str):
+    """Verify SelfLift's wires and widget values survive a workflow round trip."""
+    page.evaluate(
+        """async id => {
+        const app = window.comfyAPI.app.app, graph = app.graph;
+        const ports = ['model','model_hires','conditioning','vae','latent','context_latent','trim_frames','sampler','sigmas'];
+        const widgets = ['seed','control_after_generate','lowres_scale','transition_step','rho','w_min','w_max',
+            'upscaler_model','upscaler_unload','highres_tiling'];
+        const values = [42,'fixed',0.7,7,0.2,0.3,0.9,'none',false,true];
+        const check = (actual, expected) => {
+            if (JSON.stringify(actual) !== JSON.stringify(expected)) throw Error(JSON.stringify({actual,expected}));
+        };
+        const layout = node => {
+            check(node.inputs.filter(i => !i.widget).map(i => i.label || i.localized_name || i.name), ports);
+            check(node.widgets.map(w => w.name), widgets);
+        };
+        const target = graph.getNodeById(id);
+        layout(target);
+        target.widgets.forEach((widget, index) => { widget.value = values[index]; });
+        const source = LiteGraph.createNode('ArisuMiniMaxH3HybridToVideo');
+        graph.add(source);
+        const wires = ['conditioning','context_latent','latent_image'].map((name, index) => {
+            const slot = index === 0 ? 0 : 1;
+            const link = source.connect(slot,target,target.findInputSlot(name));
+            return {name,slot,id:link.id};
+        });
+        await app.loadGraphData(JSON.parse(JSON.stringify(graph.serialize())));
+        const node = app.graph.getNodeById(id);
+        layout(node);
+        check(node.widgets.map(w => w.value), values);
+        const prompt = (await app.graphToPrompt()).output[id].inputs;
+        for (const wire of wires) {
+            const slot = node.findInputSlot(wire.name), link = node.getInputLink(slot);
+            check([link.id, link.target_slot], [wire.id,slot]);
+            check(prompt[wire.name], [String(source.id),wire.slot]);
+        }
+        }""",
+        node_id,
+    )
 
 
 def inspect_loader(page: Page, node_id: str, name: str):
@@ -322,6 +384,8 @@ def inspect_set_get(page: Page):
                 equal((await app.graphToPrompt()).output[sink.id].inputs.value, [String(node.id), slot]);
                 app.graph.remove(sink); app.graph.remove(getter); app.graph.remove(setter);
             }
+            // ComfyUI updates disconnected autogrow inputs on the next frame while the node still has a graph.
+            await new Promise(requestAnimationFrame);
         }
         app.graph.clear();
         const studio = create('ArisuMiniMaxH3ResourceStudio'), workbench = create('ArisuMiniMaxH3PromptWorkbench');
@@ -452,8 +516,444 @@ def test_resource_studio():
                     assert page.evaluate("Array.from(window.comfyAPI.app.app.canvas.ds.offset)") != offset
                     contained(page, ".arisu-studio")
                     screenshot(page, name, "canvas")
+                    inspect_node_layers(page, name)
         finally:
             browser.close()
+
+
+def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
+    """Plan once, review the film, and undo a local revision in the real editor; return the Director node ID."""
+    node_id = add_node(page, "ArisuMiniMaxH3DirectorWorkbench")
+    panel = page.locator(".arisu-director")
+    setup = panel.get_by_role("button", name="Film Setup", exact=True)
+    # Agent choice belongs to the workflow, including refresh and undo/redo.
+    setup.click()
+    agent = page.get_by_role("combobox", name="Agent", exact=True)
+    expect(agent).to_have_value("codex")
+    agent.select_option("grok")
+    page.keyboard.press("Escape")
+    page.reload()
+    setup.click()
+    expect(agent).to_have_value("grok")
+    page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
+    agent.select_option("codex")
+    page.keyboard.press("Escape")
+    page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.undo()")
+    setup.click()
+    expect(agent).to_have_value("grok")
+    page.keyboard.press("Escape")
+    page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.redo()")
+    setup.click()
+    expect(agent).to_have_value("codex")
+    agent.select_option("grok")
+    page.keyboard.press("Escape")
+    # Manual writing is available before the first plan.
+    screenshot(page, name, "director-empty")
+    panel.get_by_role("button", name="Add segment").click()
+    page.get_by_label("Finalized Prompt").fill("A hand folds a paper boat.")
+    edit_segment(page, "Direction")
+    page.get_by_label("Opening State", exact=True).fill("Hands at the edge of the pond.")
+    edit_segment(page)
+    expect(page.get_by_label("Finalized Prompt")).to_have_value("A hand folds a paper boat.")
+    edit_segment(page, "Direction")
+    expect(page.get_by_label("Opening State", exact=True)).to_have_value("Hands at the edge of the pond.")
+    page.get_by_role("button", name="Remove segment").click()
+    requirements = "Follow a paper boat across the pond.\n\n## Must include\n- Launch the boat\n- Keep both segments short."
+    expect(panel.locator("input, textarea, select")).to_have_count(0)
+    # A legacy cleared film can carry the old outline and coverage beside an empty sequence.
+    page.evaluate(
+        """id => {
+        const widget = window.comfyAPI.app.app.graph.getNodeById(id).widgets.find(w => w.name === 'film_json');
+        const doc = JSON.parse(widget.value);
+        doc.film.target_runtime = 'about 12 seconds';
+        Object.assign(doc, {outline:'Old sequence', continuity:'Old ending', coverage:{'Old requirement':[]}});
+        doc.assets = [{id:'archive', kind:'video', root:'input', path:'clip.webm', clip:{start:0, end:2}}];
+        widget.value = JSON.stringify(doc);
+    }""",
+        node_id,
+    )
+    panel.get_by_role("button", name="Asset Library", exact=True).click()
+    old_video = page.get_by_role("article", name="clip.webm")
+    soundtrack = old_video.get_by_role("button", name="Include soundtrack")
+    expect(soundtrack).to_have_attribute("aria-pressed", "true")
+    soundtrack.click()
+    expect(soundtrack).to_have_attribute("aria-pressed", "false")
+    old_video.get_by_role("button", name="Remove asset").click()
+    page.keyboard.press("Escape")
+    setup.click()
+    film = page.get_by_role("dialog", name="Film Setup")
+    contained(page, "dialog.arisu-director-dialog")
+    expect(film.get_by_role("checkbox", name="Geiru drop", exact=False)).to_have_count(0)
+    expect(film.get_by_text("Applied Plan and Coverage")).to_have_count(0)
+    expect(film.locator("textarea")).to_have_count(1)
+    brief = film.get_by_label("Film Requirements", exact=True)
+    expect(brief).to_have_value("")
+    requirements += "\n\nMaintain the soft morning light."
+    brief.fill(requirements)
+    target = film.get_by_role("spinbutton", name="Target Film Runtime (min, optional)")
+    pixels = film.get_by_role("spinbutton", name="Megapixels")
+    expect(target).to_have_value("0.2")
+    target.fill("1.5")
+    pixels.click()
+    target.fill("")
+    pixels.click()
+    assert json.loads(widget_value(page, node_id, "film_json"))["film"]["target_runtime"] == ""
+    target.press_sequentially("abc")
+    expect(target).to_have_value("")
+    target.fill("0.2")
+    pixels.fill("17")
+    brief.click()
+    expect(pixels).to_have_value("1")
+    pixels.fill("1.25")
+    minimum = film.get_by_role("slider", name="Minimum Generation")
+    maximum = film.get_by_role("slider", name="Maximum Generation")
+    maximum.press("Home")
+    expect(maximum).to_have_value("5")
+    expect(film.get_by_role("status")).to_be_hidden()
+    minimum.press("End")
+    expect(minimum).to_have_value("15")
+    expect(maximum).to_have_value("15")
+    expect(film.get_by_role("status")).to_be_hidden()
+    page.keyboard.press("Escape")
+    panel.get_by_role("button", name="Add segment").click()
+    expect(page.locator(".dialog-title")).to_contain_text("15.08 s generated")
+    assert json.loads(widget_value(page, node_id, "film_json"))["segments"][0]["seconds"] == 15
+    edit_segment(page, "Direction")
+    page.get_by_role("button", name="Remove segment").click()
+    setup.click()
+    minimum.press("Home")
+    expect(film.get_by_role("status")).to_be_hidden()
+    brief.click()
+    screenshot(page, name, "director-setup")
+    before = len(server.generation_requests)
+    film.get_by_role("button", name="Plan the film", exact=True).click()
+    expect(page.locator(".arisu-director .status")).to_contain_text("Output ready to apply")
+    assert len(server.generation_requests) == before + 1
+    planned = server.generation_requests[-1]
+    assert planned["options"]["agent"] == "grok"
+    assert not planned["director"].get("request") and "predecessor" not in planned["director"]
+    submitted = json.loads(planned["prompt"][planned["node_id"]]["inputs"]["film_json"])["film"]
+    assert submitted["brief"] == requirements and submitted["target_runtime"] == "0.2 min"
+    assert "geiru_drop" not in submitted
+    assert (submitted["megapixels"], submitted["min_seconds"], submitted["max_seconds"]) == (1.25, 5, 15)
+    assert not json.loads(widget_value(page, node_id, "film_json"))["segments"]
+    page.get_by_role("button", name="Review Draft", exact=True).click()
+    review = page.get_by_role("dialog", name="Generation Results", exact=True)
+    review.get_by_text("Submitted Film Requirements", exact=True).click()
+    expect(review.get_by_text(requirements, exact=True)).to_be_visible()
+    review.get_by_text("Submitted Film Requirements", exact=True).click()
+    expect(review.get_by_text("Launch the boat", exact=True)).to_be_visible()
+    expect(review.get_by_text("Segment 1", exact=True)).to_be_visible()
+    review.get_by_text("1. Launch the paper boat", exact=False).click()
+    screenshot(page, name, "director-review")
+    review.get_by_role("button", name="Apply to Workbench", exact=True).click()
+    review.get_by_role("button", name="Close", exact=True).click()
+    edit_segment(page)
+    expect(page.get_by_label("Finalized Prompt", exact=True)).to_have_value(DRAFT)
+    screenshot(page, name, "director-prompt")
+    page.keyboard.press("Escape")
+    setup.click()
+    expect(film.get_by_role("button", name="Replan the film", exact=True)).to_be_enabled()
+    expect(brief).to_have_value(requirements)
+    page.keyboard.press("Escape")
+    revision_dialog = page.get_by_role("dialog", name="Edit Segment")
+    first = panel.get_by_role("button", name="01 Launch the paper boat")
+    second = panel.get_by_role("button", name="02 Follow the boat")
+    edit_first = panel.get_by_role("button", name="Edit segment 01 · Launch the paper boat")
+    edit_second = panel.get_by_role("button", name="Edit segment 02 · Follow the boat")
+    edit_selected = panel.get_by_role("button", name="Edit Segment", exact=True)
+    edit_segment(page, "Revise Prompt")
+    segment_one = revision_dialog.get_by_label("What should change in segment 1?", exact=True)
+    segment_one.fill("Keep the launch in close-up.")
+    expect(revision_dialog.get_by_text("Using the film plan.", exact=True)).to_be_visible()
+    page.keyboard.press("Escape")
+    second.click()
+    expect(first).to_have_attribute("aria-pressed", "false")
+    expect(second).to_have_attribute("aria-pressed", "true")
+    expect(panel.locator(".render-group")).to_contain_text("Selected · Segment 02 · Follow the boat")
+    second.click()
+    expect(revision_dialog).to_have_count(0)
+    before_revision = json.loads(widget_value(page, node_id, "film_json"))
+    assert before_revision["selected"] == "follow"
+    edit_segment(page, "Revise Prompt")
+    segment_two = revision_dialog.get_by_label("What should change in segment 2?", exact=True)
+    expect(segment_two).to_have_value("")
+    expect(revision_dialog.locator("textarea")).to_have_count(1)
+    expect(revision_dialog.get_by_text("Using the film plan. Previous tail frames are unavailable.", exact=True)).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(edit_selected).to_be_focused()
+    edit_first.click()
+    expect(revision_dialog.get_by_role("heading", name="Segment 01 · Launch the paper boat")).to_be_visible()
+    edit_segment(page, "Revise Prompt")
+    expect(segment_one).to_have_value("Keep the launch in close-up.")
+    page.keyboard.press("Escape")
+    expect(edit_first).to_be_focused()
+    second.click()
+    edit_segment(page, "Revise Prompt")
+    segment_two.fill("Settle the camera on the boat.")
+    screenshot(page, name, "director-revision")
+    server.fail_generation = True
+    submit_revision = revision_dialog.get_by_role("button", name="Refine current segment", exact=True)
+    submit_revision.click()
+    expect(panel.locator(".status")).to_contain_text("Simulated provider unavailable")
+    server.fail_generation = False
+    edit_segment(page, "Revise Prompt")
+    expect(segment_two).to_have_value("Settle the camera on the boat.")
+    submit_revision.click()
+    expect(page.locator(".arisu-director .status")).to_contain_text("Output ready to apply")
+    revised = server.generation_requests[-1]
+    assert revised["director"]["request"] == "Settle the camera on the boat." and "predecessor" not in revised["director"]
+    snapshot = json.loads(revised["prompt"][revised["node_id"]]["inputs"]["film_json"])
+    assert snapshot["selected"] == "follow" and snapshot["film"]["brief"] == requirements
+    edit_segment(page, "Revise Prompt")
+    expect(segment_two).to_have_value("")
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Review Draft", exact=True).click()
+    expect(review.get_by_text("Settle the camera on the boat.", exact=True)).to_be_visible()
+    expect(review.get_by_text("Used the film plan. Previous tail frames were unavailable.", exact=True)).to_be_visible()
+    expect(review.get_by_text("The boat reaches the willow.", exact=True)).to_be_visible()
+    expect(review.get_by_text("The camera settles on the paper boat.", exact=True)).to_be_visible()
+    screenshot(page, name, "director-compare")
+    page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
+    review.get_by_role("button", name="Apply to Workbench", exact=True).click()
+    review.get_by_role("button", name="Close", exact=True).click()
+    after_revision = json.loads(widget_value(page, node_id, "film_json"))
+    assert after_revision["segments"][0] == before_revision["segments"][0]
+    assert after_revision["segments"][1]["prompt"] == "The camera settles on the paper boat."
+    page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.undo()")
+    edit_segment(page)
+    expect(page.get_by_label("Finalized Prompt", exact=True)).to_have_value("The boat reaches the willow.")
+    edit_segment(page, "Direction")
+    expect(page.get_by_label("Opening State", exact=True)).to_have_value("Sunlit pond")
+    screenshot(page, name, "director-direction")
+    page.keyboard.press("Escape")
+    contained(page, ".arisu-director")
+    expect(panel.locator("input,textarea,select")).to_have_count(0)
+    timeline = panel.locator(".timeline")
+    cards = timeline.locator(".segment-card")
+    # Both 158-frame generations lose 17 tail frames. The continuation also loses its 22-frame overlap.
+    expect(timeline.locator(".card-time")).to_have_text(["0 s – 5.88 s", "5.88 s – 10.83 s"])
+    assert cards.nth(0).bounding_box()["x"] < cards.nth(1).bounding_box()["x"]
+    screenshot(page, name, "director-segments")
+    page.evaluate("id => window.comfyAPI.app.app.graph.getNodeById(id).setSize([420, 640])", node_id)
+    page.wait_for_function("document.querySelector('.arisu-director').clientWidth < 565")
+    assert cards.nth(0).bounding_box()["y"] < cards.nth(1).bounding_box()["y"]
+    contained(page, ".arisu-director")
+    contained(page, ".arisu-director .workspace")
+    first.press("Enter")
+    expect(revision_dialog).to_have_count(0)
+    expect(first).to_have_attribute("aria-pressed", "true")
+    expect(first).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(edit_first).to_be_focused()
+    page.keyboard.press("Space")
+    expect(page.get_by_label("Finalized Prompt")).to_have_value(DRAFT)
+    # Arrow navigation keeps edits and exposes exactly one panel to keyboard users.
+    prompt_tab = page.get_by_role("tab", name="Prompt", exact=True)
+    prompt_tab.focus()
+    prompt_tab.press("ArrowRight")
+    expect(page.get_by_role("tab", name="Direction", exact=True)).to_be_focused()
+    expect(page.get_by_role("tab", name="Direction", exact=True)).to_have_attribute("aria-selected", "true")
+    page.keyboard.press("Escape")
+    expect(edit_first).to_be_focused()
+    screenshot(page, name, "director-narrow")
+    page.evaluate("id => window.comfyAPI.app.app.graph.getNodeById(id).setSize([720, 640])", node_id)
+    inspect_render_recovery(page, node_id, server)
+    second.click()
+    page.get_by_role("button", name="Asset Library", exact=True).click()
+    page.get_by_role("button", name="Browse assets", exact=True).click()
+    pick(page, "scene.png")
+    page.get_by_label("Asset Notes", exact=True).fill("Red umbrella")
+    screenshot(page, name, "director-library")
+    library = page.get_by_role("dialog", name="Asset Library")
+    browse = library.get_by_role("button", name="Browse assets", exact=True)
+    # Header and row icons share theme feedback, including press and pointer exit.
+    # The header's filled base once matched its local hover override exactly.
+    for motion in ("reduce", "no-preference"):
+        page.emulate_media(reduced_motion=motion)
+        hover_button(page, browse, name, "director-add-hover-" + motion)
+        browse.hover()
+        hovered = browse.evaluate("e => getComputedStyle(e).filter")
+        page.mouse.down()
+        expect(browse).not_to_have_css("filter", hovered)
+        page.mouse.move(10, 10)
+        page.mouse.up()
+        expect(browse).to_have_css("filter", hovered)
+    page.emulate_media(reduced_motion="reduce")
+    hover_button(page, library.get_by_role("button", name="Close", exact=True), name, "director-close-hover")
+    hover_button(page, library.get_by_role("button", name="Mute asset", exact=True), name, "director-mute-hover")
+    hover_button(page, library.get_by_role("button", name="Remove asset", exact=True), name, "director-remove-hover")
+    handle = library.get_by_role("button", name="Reorder scene.png", exact=True)
+    expect(handle).to_be_disabled()
+    normal = handle.evaluate("e => getComputedStyle(e).backgroundColor")
+    handle.hover()
+    expect(handle).to_have_css("background-color", normal)
+    expect(handle).to_have_css("cursor", "default")
+    browse.focus()
+    page.keyboard.press("Tab")
+    page.keyboard.press("Shift+Tab")
+    expect(browse).to_be_focused()
+    expect(browse).to_have_css("outline-style", "solid")
+    expect(browse).to_have_css("outline-width", "2px")
+    screenshot(page, name, "director-add-focus")
+    page.keyboard.press("Enter")
+    expect(page.locator("dialog[open] .arisu-browser-file").first).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(browse).to_be_focused()
+    thumbnail = page.get_by_role("button", name="Edit crop · scene.png", exact=True)
+    thumbnail.press("Enter")
+    expect(page.locator(".arisu-cropper[open]")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(thumbnail).to_be_focused()
+    page.get_by_role("button", name="Browse assets", exact=True).click()
+    pick(page, "sound.wav")
+    page.locator("dialog.arisu-clip").get_by_role("button", name="Apply", exact=True).click()
+    audio = page.get_by_role("button", name="Edit clip · sound.wav", exact=True)
+    audio.click()
+    expect(page.get_by_label("Start Seconds")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(audio).to_be_focused()
+    library = page.get_by_role("dialog", name="Asset Library")
+    cards = library.get_by_role("article")
+    image_card = library.get_by_role("article", name="scene.png")
+    handle = image_card.get_by_role("button", name="Reorder scene.png")
+    handle.drag_to(cards.nth(1), target_position={"x": 20, "y": cards.nth(1).bounding_box()["height"] - 5})
+    expect(cards.first).to_have_attribute("aria-label", "sound.wav")
+    moved = json.loads(widget_value(page, node_id, "film_json"))["assets"]
+    assert moved[1]["path"] == "scene.png" and moved[1]["note"] == "Red umbrella"
+    handle.press("ArrowUp")
+    expect(handle).to_be_focused()
+    expect(cards.first).to_have_attribute("aria-label", "scene.png")
+    mute = image_card.get_by_role("button", name="Mute asset")
+    mute.click()
+    expect(mute).to_have_attribute("aria-pressed", "true")
+    mute.press("Space")
+    expect(mute).to_have_attribute("aria-pressed", "false")
+    audio.focus()
+    screenshot(page, name, "director-library-mixed")
+    saved = json.loads(widget_value(page, node_id, "film_json"))
+    assert saved["assets"][0]["path"] == "scene.png"
+    asset_id = saved["assets"][0]["id"]
+    page.keyboard.press("Escape")
+    expect(panel.get_by_role("button", name="Asset Library", exact=True)).to_be_focused()
+    edit_segment(page, "Assets & Skill")
+    page.get_by_label("Bind an asset", exact=True).select_option(asset_id)
+    expect(page.get_by_label("Role", exact=True)).to_have_value("image")
+    screenshot(page, name, "director-bindings")
+    thumbnail.click()
+    expect(page.locator(".arisu-cropper[open]")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(thumbnail).to_be_focused()
+    viewport = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 620})
+    contained(page, "dialog.arisu-director-dialog")
+    contained(page, ".arisu-director-dialog .dialog-body")
+    page.get_by_label("Lock this writing skill").scroll_into_view_if_needed()
+    expect(page.get_by_role("dialog", name="Edit Segment").get_by_role("button", name="Close", exact=True)).to_be_in_viewport()
+    screenshot(page, name, "director-mobile-bindings")
+    edit_segment(page, "Direction")
+    long_intent = "沿着池塘追随纸船与水中的倒影 🌿 " * 12
+    page.get_by_label("Intent", exact=True).fill(long_intent)
+    edit_segment(page)
+    contained(page, "dialog.arisu-director-dialog")
+    expect(page.get_by_role("button", name="Done", exact=True)).to_be_in_viewport()
+    expect(page.get_by_role("dialog", name="Edit Segment").get_by_role("button", name="Close", exact=True)).to_be_in_viewport()
+    screenshot(page, name, "director-long-title")
+    edit_segment(page, "Direction")
+    page.get_by_label("Intent", exact=True).fill("Follow the boat")
+    page.set_viewport_size(viewport)
+    page.keyboard.press("Escape")
+    expect(edit_selected).to_be_focused()
+    edit_segment(page)
+    page.get_by_label("Finalized Prompt", exact=True).fill("Follow <Picture   1>.")
+    assert json.loads(widget_value(page, node_id, "film_json"))["segments"][1]["prompt"] == f"Follow <Picture:{asset_id}>."
+    # Read a long prompt with the wheel while the graph stays at the same zoom.
+    prompt = page.get_by_label("Finalized Prompt", exact=True)
+    prompt.fill("A long shot across the water.\n" * 40)
+    prompt.evaluate("e => e.scrollTop = 0")
+    scale = page.evaluate("window.comfyAPI.app.app.canvas.ds.scale")
+    prompt.hover()
+    page.mouse.wheel(0, 160)
+    page.wait_for_function("document.querySelector('.arisu-director-dialog .prompt textarea').scrollTop > 0")
+    assert page.evaluate("window.comfyAPI.app.app.canvas.ds.scale") == scale
+    prompt.fill("Follow <Picture 1>.")
+    page.keyboard.press("Escape")
+    page.emulate_media(reduced_motion="no-preference")
+    for _ in range(2):
+        edit_second.press("Enter")
+        expect(page.get_by_role("dialog", name="Edit Segment")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(edit_second).to_be_focused()
+    page.emulate_media(reduced_motion="reduce")
+    # Pasted or duplicated nodes preserve creative state and stable bindings for reselection.
+    restored = page.evaluate(
+        """id => {
+        const app=window.comfyAPI.app.app, original=app.graph.getNodeById(id);
+        const duplicate=LiteGraph.createNode(original.type);
+        duplicate.configure(original.serialize());
+        return JSON.parse(duplicate.widgets.find(w=>w.name==='film_json').value);
+    }""",
+        node_id,
+    )
+    assert not restored["assets"]
+    assert restored["segments"][1]["bindings"] == [{"asset_id": asset_id, "role": "image"}]
+    inspect_draft_assets(page, asset_id)
+
+    # Start over at a different runtime with the same brief and library, then recover the applied plan with one Undo.
+    setup.click()
+    target.fill("5")
+    brief.click()
+    original = json.loads(widget_value(page, node_id, "film_json"))
+    assert len(original["segments"]) == 2 and original["assets"] and any(original["coverage"].values())
+    assert original["film"]["target_runtime"] == "5 min" and original["outline"] and original["continuity"]
+    receipts = "id => window.comfyAPI.app.app.graph.getNodeById(id).properties.directorRenders"
+    original_receipts = page.evaluate(receipts, node_id)
+    assert original_receipts["takes"]
+    clear = film.get_by_role("button", name="Clear all segments", exact=True)
+    confirm = page.get_by_role("dialog", name="Clear all segments?", exact=True)
+    cancel = confirm.get_by_role("button", name="Cancel", exact=True)
+    clear.click()
+    expect(cancel).to_be_focused()
+    cancel.click()
+    expect(clear).to_be_focused()
+    clear.press("Enter")
+    page.keyboard.press("Escape")
+    expect(clear).to_be_focused()
+    assert json.loads(widget_value(page, node_id, "film_json")) == original
+
+    clear.click()
+    confirm.get_by_role("button", name="Clear segments", exact=True).click()
+    expect(confirm).to_have_count(0)
+    expect(brief).to_be_focused()
+    expect(clear).to_be_disabled()
+    cleared = {**original, "segments": [], "selected": "", "outline": "", "continuity": "", "coverage": {}}
+    assert json.loads(widget_value(page, node_id, "film_json")) == cleared
+    assert page.evaluate(receipts, node_id) is None
+    expect(film.get_by_text("Applied Plan and Coverage")).to_have_count(0)
+    expect(panel.get_by_role("button", name="Review Draft")).to_be_disabled()
+
+    # The next agent request contains only the author's inputs. An explicit clear can also discard a running first draft.
+    server.hold_generation = True
+    with page.expect_response("**/arisu/workbench/generate"):
+        film.get_by_role("button", name="Plan the film", exact=True).click()
+    fresh = server.generation_requests[-1]
+    assert json.loads(fresh["prompt"][fresh["node_id"]]["inputs"]["film_json"]) == cleared
+    assert fresh["workflow"] != planned["workflow"]
+    setup.click()
+    clear.click()
+    with page.expect_request("**/arisu/workbench/release") as release:
+        confirm.get_by_role("button", name="Clear segments", exact=True).click()
+    assert release.value.post_data_json["workflow"] == fresh["workflow"]
+    server.hold_generation = False
+    expect(clear).to_be_disabled()
+    expect(panel.get_by_role("button", name="Review Draft")).to_be_disabled()
+    page.keyboard.press("Escape")
+    expect(panel.get_by_role("button", name="Set up the film")).to_be_visible()
+    page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.undo()")
+    expect(second).to_be_visible()
+    assert json.loads(widget_value(page, node_id, "film_json")) == original
+    assert page.evaluate(receipts, node_id) == original_receipts
+    return node_id
 
 
 def test_prompt_workbench():
@@ -464,6 +964,9 @@ def test_prompt_workbench():
                 name = f"workbench-{width}"
                 with FixtureServer() as server, browser_page(browser, server, name, width, height) as page:
                     expect(page.get_by_role("button", name="Manage Agents", exact=True)).to_have_count(0)
+                    director_id = inspect_director(page, server, name)
+                    inspect_project_render(page, server, director_id)
+                    inspect_assembly(page, server, name)
                     inspect_set_get(page)
                     node_id = add_node(page, WORKBENCH)
                     expect(page.get_by_role("button", name="Generate Prompt", exact=True)).to_be_enabled()
@@ -471,20 +974,28 @@ def test_prompt_workbench():
                     page.get_by_label("Requirements", exact=True).fill("Follow a paper boat across a pond.")
                     page.get_by_label("LoRA Trigger Words", exact=True).fill("paper_art")
                     page.get_by_label("Finalized Prompt", exact=True).fill("Original prompt")
-                    # Reopening a pre-switch workflow preserves positional fields and defaults motion on.
+                    # Both generations of positional workflows keep their references, direction and finalized text.
                     page.evaluate(
                         """id => {
                         const node = window.comfyAPI.app.app.graph.getNodeById(id);
                         const old = node.serialize();
-                        const index = node.widgets.findIndex(widget => widget.name === 'motion_enabled');
-                        old.widgets_values = old.widgets_values.slice(0, index);
-                        node.widgets[index].value = false;
+                        delete old.widgets_values_named;
+                        old.widgets_values.splice(4, 0, 'Slow pan across the pond');
+                        old.widgets_values[5] = '{"boat":"folded paper"}';
+                        old.widgets_values[10] = false;
+                        old.widgets_values[11] = 'Distant piano';
+                        node.configure(old);
+                        if (node.widgets.find(w => w.name === 'motion_enabled').value !== false) throw Error('Lost disabled switch');
+                        old.widgets_values.length = 10;
                         node.configure(old);
                         if (node.size[0] !== old.size[0] || node.size[1] !== old.size[1]) throw Error('Restoring workflow changed Workbench size');
                     }""",
                         node_id,
                     )
                     assert widget_value(page, node_id, "motion_enabled") is True
+                    assert json.loads(widget_value(page, node_id, "reference_notes")) == {"boat": "folded paper"}
+                    assert widget_value(page, node_id, "trigger_words") == "paper_art"
+                    assert widget_value(page, node_id, "requirements") == "Follow a paper boat across a pond."
                     assert widget_value(page, node_id, "finalized_prompt") == "Original prompt"
                     screenshot(page, name, "editing")
                     generate = page.get_by_role("button", name="Generate Prompt", exact=True)
@@ -519,7 +1030,7 @@ def test_prompt_workbench():
                     expect(page.get_by_label("LoRA Trigger Words", exact=True)).to_be_focused()
                     screenshot(page, name, "trigger-focus")
                     page.locator(".arisu-workbench summary").click()
-                    expect(page.get_by_label("Audio Context Length in Frames")).to_be_disabled()
+                    expect(page.get_by_label("Context Length in Frames", exact=True)).to_be_disabled()
                     toggle = page.get_by_role("checkbox", name="Enable motion context")
                     expect(toggle).to_be_checked()
                     expect(toggle).to_be_disabled()
@@ -549,7 +1060,9 @@ def test_prompt_workbench():
                         [node_id, source_id],
                     )
                     expect(toggle).to_be_enabled()
-                    expect(page.get_by_label("Audio Context Length in Frames")).to_be_enabled()
+                    expect(page.get_by_label("Context Length in Frames", exact=True)).to_be_enabled()
+                    expect(page.get_by_label("Visual Notes", exact=True)).to_have_count(0)
+                    expect(page.get_by_label("Audio Notes", exact=True)).to_have_count(0)
                     page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
                     page.locator(".motion-switch span").click()
                     expect(toggle).not_to_be_checked()
@@ -568,6 +1081,7 @@ def test_prompt_workbench():
                     screenshot(page, name, "motion-disabled")
                     toggle.check()
                     assert widget_value(page, node_id, "motion_enabled") is True
+                    page.get_by_label("Context Length in Frames", exact=True).scroll_into_view_if_needed()
                     screenshot(page, name, "motion-expanded")
                     page.locator(".arisu-workbench summary > span").click()
                     assert not page.locator(".arisu-workbench .context").evaluate("element => element.open")
@@ -803,6 +1317,10 @@ def test_prompt_workbench():
                     )
                     page.get_by_role("tab", name="Grok Build", exact=True).click()
                     expect(page.get_by_label("Grok Build Model", exact=True)).to_be_visible()
+                    window = page.get_by_label("Grok Build Context Window", exact=True)
+                    expect(window).to_be_enabled()
+                    expect(window.locator("option:checked")).to_have_text("Model default (256,000)")
+                    expect(window.locator('option[value="500000"]')).to_have_text("500,000")
                     expect(page.get_by_label("Codex Model", exact=True)).to_have_count(0)
                     page.get_by_role("tab", name="Grok Build", exact=True).press("ArrowLeft")
                     expect(page.get_by_role("tab", name="Codex", exact=True)).to_be_focused()

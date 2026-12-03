@@ -19,9 +19,25 @@ from typing import Any, Callable, Dict, List, Optional
 
 from PIL import Image
 
+from ..common.media import MediaRef
 from ..worker import worker_command, worker_environment
 from .agent_docker import ASSETS, AgentBusy, DockerAgents
-from .core import ResourceBundle, VideoSettings, finalized_markdown, motion_samples, validate_bundle, workbench_options
+from .core import (
+    CLIP_FRAME_STEP,
+    FPS,
+    MOTION_SAMPLE_LIMIT,
+    MOTION_SAMPLE_STRIDE,
+    MotionFootageError,
+    ResourceBundle,
+    VideoSettings,
+    finalized_markdown,
+    validate_bundle,
+    validate_masked_overlap,
+    workbench_options,
+)
+from .director import segment_frames
+from .director_media import verify_director_video
+from .director_task import DIRECTOR_SKILL, DirectorTask
 from .media import validate_workbench_source
 from .workbench_context import context_inputs
 from .workbench_images import IMAGE_LIMIT, PROCESSING, encode_image
@@ -29,6 +45,8 @@ from .workbench_images import IMAGE_LIMIT, PROCESSING, encode_image
 logger = logging.getLogger(__name__)
 CACHE_LIMIT = 2 * 1024 * 1024 * 1024
 CACHE_TTL = 1800
+PREPARATION_TIMEOUT = 10 * 60
+GENERATION_TIMEOUT = 60 * 60
 
 
 def skill_catalog(directory: Path) -> Dict[str, Path]:
@@ -65,10 +83,11 @@ class Generation:
     selection: Dict[str, Any]
     directory: Path
     graph: Dict[str, Any]
-    deadline: float = field(default_factory=lambda: time.monotonic() + 600)
+    preparation_deadline: float = field(default_factory=lambda: time.monotonic() + PREPARATION_TIMEOUT)
     cancelled: threading.Event = field(default_factory=threading.Event)
     prepared: threading.Event = field(default_factory=threading.Event)
     preparation_done: threading.Event = field(default_factory=threading.Event)
+    director: Optional[DirectorTask] = None
     cpu_context: bool = False
     context_graph: Dict[str, Any] = field(default_factory=dict)
     vae_revision: str = ""
@@ -79,20 +98,41 @@ class Generation:
     resources: Optional[ResourceBundle] = None
     settings: Optional[VideoSettings] = None
     motion: List[Dict[str, Any]] = field(default_factory=list)
+    motion_source: Optional[MediaRef] = None
+    previous_prompt: Optional[str] = None
     roots: Dict[str, str] = field(default_factory=dict)
     queue_finished: Optional[Callable[[], bool]] = None
-    created: float = field(default_factory=time.monotonic)
     generation_started: Optional[float] = None
-    generation_finished: Optional[float] = None
+    finished_at: Optional[float] = None
+
+    def check_preparation_time(self):
+        """Stop cancelled or expired work before handing off to the agent."""
+        if self.cancelled.is_set():
+            raise ValueError("generation cancelled")
+        if time.monotonic() >= self.preparation_deadline:
+            raise ValueError(f"Workflow preparation timed out after {PREPARATION_TIMEOUT // 60} minutes.")
+
+    def wait_for_preparation(self):
+        """Wait for queued inputs within the preparation time limit."""
+        while not self.prepared.wait(0.1):
+            self.check_preparation_time()
+            if self.queue_finished and self.queue_finished():
+                raise ValueError("preparation did not complete; check the connected loaders and ComfyUI execution error")
+        self.check_preparation_time()
+        if self.error:
+            raise ValueError(self.error)
 
     def public(self) -> Dict[str, Any]:
         """Return UI state, excluding physical paths and runtime capabilities."""
         state = self.state
         elapsed = None
         if self.generation_started is not None:
-            end = self.generation_finished if self.generation_finished is not None else time.monotonic()
+            end = self.finished_at if self.finished_at is not None else time.monotonic()
             elapsed = max(0, int((end - self.generation_started) * 1000))
-        return {"id": self.id, "state": state, "error": self.error, "draft": self.draft, "generation_elapsed_ms": elapsed}
+        result = {"id": self.id, "state": state, "error": self.error, "draft": self.draft, "generation_elapsed_ms": elapsed}
+        if state == "complete" and self.director and self.director.task == "refine":
+            result["director_tail_frames"] = bool(self.motion)
+        return result
 
 
 def _keyframe(assets: List[Dict[str, Any]], role: str) -> Optional[Dict[str, Any]]:
@@ -125,9 +165,28 @@ def _inspect(item: Any, assets: List[Dict[str, Any]]) -> Dict[str, Any]:
 def job_context(job: Generation, assets: List[Dict[str, Any]], resources: ResourceBundle) -> Dict[str, Any]:
     """Build the version-3 Workbench MCP manifest from staged media."""
     settings = job.settings
-    duration = settings.length / 24 if settings else None
+    frames = settings.length if settings else None
     present = bool(job.motion)
-    delivered = (settings.length - job.options["context_length"]) / 24 if settings and present else duration
+    overlap = 0
+    aspect = settings.aspect_ratio if settings else None
+    if job.director:
+        doc = job.director.document
+        film = doc["film"]
+        aspect = film["aspect_ratio"]
+        if job.director.task == "refine":
+            segment = next(s for s in doc["segments"] if s["id"] == doc["selected"])
+            seconds = segment["seconds"]
+            overlap = segment["overlap_frames"] if segment["transition"] == "continuation" else 0
+            # A local revision may repair a duration made invalid by tighter film limits.
+            if film["min_seconds"] <= seconds <= film["max_seconds"]:
+                frames = segment_frames(seconds, film["min_seconds"], film["max_seconds"])
+    elif present:
+        overlap = job.options["context_length"]
+    duration = frames / FPS if frames else None
+    if frames is not None and not job.director:
+        validate_masked_overlap(frames, overlap)
+    delivered = (frames - overlap - CLIP_FRAME_STEP) / FPS if frames else None
+    director_notes = {a["id"]: a.get("note", "") for a in job.director.document["assets"]} if job.director else {}
     references = []
     for item in resources.images + resources.videos + resources.audios:
         if item.muted:
@@ -137,41 +196,48 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
             "id": item.id,
             "kind": item.kind,
             "name": Path(item.path).name,
-            "note": job.options["reference_notes"].get(key, ""),
+            "note": director_notes.get(item.id, job.options["reference_notes"].get(key, "")),
             "inspect": _inspect(item, assets),
         }
-        if item.kind == "image" and item.crop:
-            entry["selected_crop"] = item.crop
-        if item.kind != "image":
-            entry["selected_clip"] = item.clip
         if item.kind == "video":
             entry["include_audio"] = item.include_audio
         references.append(entry)
     attached = []
-    notes = {entry["id"]: entry["note"] for entry in references}
+    notes = {**director_notes, **{entry["id"]: entry["note"] for entry in references}}
     for index, asset in enumerate(assets):
-        note = job.options["motion_notes"] if asset["role"] == "motion" else notes.get(asset.get("resource_id"), "")
+        note = "" if asset["role"] == "motion" else notes.get(asset.get("resource_id"), "")
         attached.append({**asset, "path": "/inputs/" + asset["file"], "attachment_index": index + 1, "note": note})
-    return {
+    motion = {
+        "present": present,
+        "hold": "masked",
+        "context_length": overlap,
+        "audio_context_length": overlap + CLIP_FRAME_STEP if overlap else 0,
+        "tail_trim_frames": CLIP_FRAME_STEP,
+        "sample_duration_seconds": duration,
+        "delivered_duration_seconds": delivered,
+        "stills": [{"asset_id": asset["id"], "timestamp": asset.get("timestamp")} for asset in job.motion],
+    }
+    if job.director:
+        # Existing Director writing skills receive their original motion fields.
+        motion.update(notes="", audio_notes="")
+    elif present and job.previous_prompt is not None:
+        motion["previous_prompt"] = job.previous_prompt
+    context = {
         "version": 3,
+        "workbench": "director" if job.director else "prompt",
         "duration_seconds": duration,
-        "frame_count": settings.length if settings else None,
-        "aspect_ratio": settings.aspect_ratio if settings else None,
+        "frame_count": frames,
+        "aspect_ratio": aspect,
         "trigger_words": job.options["trigger_words"],
         "requirements": job.options["requirements"],
-        "motion": {
-            "present": present,
-            "context_length": job.options["context_length"],
-            "audio_context_length": job.options["audio_context_length"],
-            "sample_duration_seconds": duration,
-            "delivered_duration_seconds": delivered,
-            "notes": job.options["motion_notes"] if present else "",
-            "stills": [{"asset_id": asset["id"], "timestamp": asset.get("timestamp")} for asset in job.motion],
-        },
+        "motion": motion,
         "keyframes": {"first": _keyframe(assets, "first_keyframe"), "last": _keyframe(assets, "last_keyframe")},
         "assets": attached,
         "references": references,
     }
+    if not job.director and "frame_picture_tags" in job.options:
+        context["frame_picture_tags"] = job.options["frame_picture_tags"]
+    return context
 
 
 class Workbench:
@@ -186,21 +252,30 @@ class Workbench:
         self.released: Dict[str, float] = {}
         self.lock = threading.RLock()
 
-    def create(self, node_id: str, workflow: str, options: Any, graph: Dict[str, Any]) -> Generation:
+    def create(
+        self, node_id: str, workflow: str, options: Any, graph: Dict[str, Any], director: Optional[DirectorTask] = None
+    ) -> Generation:
         """Reserve the shared agent guard and issue a fresh preparation capability."""
+        if director and isinstance(options, dict):
+            # All creative inputs, including timing and writing skills, come from the film snapshot.
+            options = {"agent": options.get("agent", "codex"), "skill": DIRECTOR_SKILL}
         options = workbench_options(options)
-        if options["skill"] not in skill_catalog(self.directory):
+        if options["skill"] not in skill_catalog(self.directory) or (options["skill"] == DIRECTOR_SKILL and not director):
             raise ValueError("selected skill is unavailable")
         # Let discovery finish, then reserve without another poll taking the guard.
         with self.agents.discovery:
             status = self.agents.status()
             provider = status.get("agents", {}).get(options["agent"], {})
             if not status["docker"] or not provider.get("ready"):
+                if provider.get("update_required"):
+                    raise ValueError(provider["error"])
                 raise ValueError("complete agent setup before generating")
             if not self.agents.guard.acquire(blocking=False):
                 raise AgentBusy("Workbench is busy")
         destination: Optional[Path] = None
         try:
+            # A cached Ready response can outlive the image or its local build inputs.
+            self.agents.require_current_image(options["agent"])
             self.temp.mkdir(parents=True, exist_ok=True)
             if self.temp.is_symlink():
                 raise ValueError("invalid cache destination")
@@ -211,8 +286,18 @@ class Workbench:
             identifier = uuid.uuid4().hex
             destination = self.temp / identifier
             destination.mkdir(mode=0o700)
-            job = Generation(identifier, node_id, workflow, options, provider["selection"], destination, graph)
-            graph[node_id]["inputs"]["prepare_job"] = identifier
+            job = Generation(
+                identifier,
+                node_id,
+                workflow,
+                options,
+                provider["selection"].copy(),
+                destination,
+                graph,
+                director=director,
+            )
+            if not director:
+                graph[node_id]["inputs"]["prepare_job"] = identifier
             with self.lock:
                 if workflow in self.released:
                     raise ValueError("workflow was closed during preparation")
@@ -237,8 +322,9 @@ class Workbench:
     def preparation(self, identifier: str, node_id: Optional[str] = None) -> Generation:
         """Require a current, matching, unconsumed preparation job."""
         job = self.get(identifier)
-        if job.cancelled.is_set() or time.monotonic() > job.deadline or job.state != "preparing" or job.prepared.is_set():
+        if job.state != "preparing" or job.prepared.is_set():
             raise ValueError("Workbench preparation expired")
+        job.check_preparation_time()
         if node_id is not None and str(node_id) != job.node_id:
             raise ValueError("Workbench preparation target changed")
         return job
@@ -290,16 +376,15 @@ class Workbench:
             self.cache[key] = {"path": destination, "used": time.monotonic(), "workflows": {job.workflow}, "assets": assets}
 
     def cache_motion(self, job: Generation, key: str, frames: Optional[List[Image.Image]] = None) -> bool:
-        """Cache only bounded stills, with timestamps matching sampled frame indices."""
+        """Cache ordered stills with timestamps in seconds from the first observation."""
         if frames is None:
             assets = self.restore_assets(job, key)
             if assets is None:
                 return False
             job.motion = assets
             return True
-        times = motion_samples(job.options["context_length"])
-        if len(frames) != len(times):
-            raise ValueError("motion frame count mismatch")
+        if not 1 <= len(frames) <= MOTION_SAMPLE_LIMIT:
+            raise ValueError("invalid motion frame count")
         for index, frame in enumerate(frames):
             target = job.directory / (uuid.uuid4().hex + ".webp")
             encoded = io.BytesIO()
@@ -313,7 +398,7 @@ class Workbench:
                     "mime": "image/webp",
                     "role": "motion",
                     "resource_id": "motion",
-                    "timestamp": times[index] / 24,
+                    "timestamp": index * MOTION_SAMPLE_STRIDE / FPS,
                     "sequence_index": index,
                     **dimensions,
                 }
@@ -351,7 +436,8 @@ class Workbench:
                 ):
                     shutil.rmtree(path, ignore_errors=True)
             for key, job in list(self.jobs.items()):
-                if job.state in ("complete", "failed", "cancelled") and (now - job.created > CACHE_TTL or job.workflow == workflow):
+                expired = job.finished_at is not None and now - job.finished_at > CACHE_TTL
+                if job.state in ("complete", "failed", "cancelled") and (expired or job.workflow == workflow):
                     shutil.rmtree(job.directory, ignore_errors=True)
                     del self.jobs[key]
 
@@ -369,27 +455,22 @@ class Workbench:
     def execute(self, job: Generation):
         """Prepare CPU references independently, join queued motion, then run the agent."""
         process = None
+        terminal_state = "failed"
         try:
+            job.check_preparation_time()
             if job.error:
                 raise ValueError(job.error)
-            if job.cancelled.is_set() or time.monotonic() > job.deadline:
-                raise ValueError("generation cancelled or preparation timed out")
-            if job.cpu_context:
+            if job.director:
+                job.resources = job.director.prepare_resources(job.roots)
+            elif job.cpu_context:
                 values = context_inputs(job.context_graph, job.node_id, job.roots)
                 job.settings = values.get("video_settings")
                 job.resources = values.get("resources")
             else:
-                while not job.prepared.wait(0.1):
-                    if job.queue_finished and job.queue_finished():
-                        raise ValueError("preparation did not complete; check the connected loaders and ComfyUI execution error")
-                    if job.cancelled.is_set() or time.monotonic() > job.deadline:
-                        raise ValueError("generation cancelled or preparation timed out")
-                if job.error:
-                    raise ValueError(job.error)
-                if job.cancelled.is_set():
-                    raise ValueError("generation cancelled")
+                job.wait_for_preparation()
             resources = job.resources or ResourceBundle()
-            validate_bundle(resources)
+            if not job.director or job.director.task == "refine":
+                validate_bundle(resources)
             sources = []
             for role, items in (
                 ("first_keyframe", (resources.first,)),
@@ -400,18 +481,19 @@ class Workbench:
                     if item:
                         validate_workbench_source(job.roots, item)
                         sources.append({"role": role, "item": asdict(item)})
-            used = self.used_bytes()
-            # Reserve eight maximum-size motion stills and their cache links while GPU work is outstanding.
-            motion_reserve = 16 * IMAGE_LIMIT if job.queue_finished and not job.prepared.is_set() else 0
-            payload = {
-                "directory": str(job.directory),
-                "roots": job.roots,
-                "resources": sources,
-                "max_bytes": max(0, CACHE_LIMIT - used - motion_reserve),
-            }
             media_key = hashlib.sha256(json.dumps([sources, PROCESSING], sort_keys=True).encode()).hexdigest()
             assets = self.restore_assets(job, media_key)
-            if assets is None:
+            predecessor = job.director.predecessor if job.director else None
+            if assets is None or predecessor:
+                # Account for both each pending GPU motion still and its cache link.
+                motion_reserve = 2 * MOTION_SAMPLE_LIMIT * IMAGE_LIMIT if job.queue_finished and not job.prepared.is_set() else 0
+                payload = {
+                    "directory": str(job.directory),
+                    "roots": job.roots,
+                    "resources": sources if assets is None else [],
+                    "predecessor": asdict(predecessor) if predecessor else None,
+                    "max_bytes": max(0, CACHE_LIMIT - self.used_bytes() - motion_reserve),
+                }
                 process = subprocess.Popen(
                     worker_command("workbench"),
                     cwd=ASSETS.parents[1],
@@ -429,33 +511,43 @@ class Workbench:
                         break
                     except subprocess.TimeoutExpired:
                         sent = True
-                        if job.cancelled.is_set() or time.monotonic() > job.deadline:
-                            raise ValueError("generation cancelled or preparation timed out")
+                        job.check_preparation_time()
                 if process.returncode:
                     logger.warning("Workbench media worker: %s", stderr[-4000:])
                     raise ValueError("selected media could not be prepared")
-                assets = json.loads(stdout)
-                self.store_assets(job, media_key, assets)
-            while not job.prepared.wait(0.1):
-                if job.queue_finished and job.queue_finished():
-                    raise ValueError("preparation did not complete; check the connected loaders and ComfyUI execution error")
-                if job.cancelled.is_set() or time.monotonic() > job.deadline:
-                    raise ValueError("generation cancelled or preparation timed out")
-            if job.error:
-                raise ValueError(job.error)
-            if job.cancelled.is_set():
-                raise ValueError("generation cancelled")
-            assets = assets + job.motion
-            (job.directory / "context.json").write_text(json.dumps(job_context(job, assets, resources), ensure_ascii=False))
-            self.enforce_budget()
-            # Snapshot the selected skill too: no symlink/administrator edits during a run.
-            skill = skill_catalog(self.directory).get(job.options["skill"])
-            if skill is None:
-                raise ValueError("selected skill is unavailable")
+                staged = json.loads(stdout)
+                if predecessor:
+                    job.motion = [asset for asset in staged if asset["role"] == "motion"]
+                if assets is None:
+                    assets = [asset for asset in staged if asset["role"] != "motion"]
+                    self.store_assets(job, media_key, assets)
+            job.wait_for_preparation()
+            skills = skill_catalog(self.directory)
             staged_skill = job.directory / "skill"
-            if sum(p.stat().st_size for p in skill.rglob("*") if p.is_file()) + self.used_bytes() > CACHE_LIMIT:
-                raise ValueError("Workbench media cache capacity exceeded")
-            shutil.copytree(skill, staged_skill)
+            if job.director:
+                director_context = job.director.stage(staged_skill, skills, max(0, CACHE_LIMIT - self.used_bytes()))
+            else:
+                skill = skills.get(job.options["skill"])
+                if skill is None:
+                    raise ValueError("selected skill is unavailable")
+                if sum(p.stat().st_size for p in skill.rglob("*") if p.is_file()) + self.used_bytes() > CACHE_LIMIT:
+                    raise ValueError("Workbench media cache capacity exceeded")
+                shutil.copytree(skill, staged_skill)
+            if predecessor and job.motion:
+                try:
+                    verify_director_video(job.roots, predecessor)
+                except MotionFootageError:
+                    for asset in job.motion:
+                        (job.directory / asset["file"]).unlink()
+                    job.motion.clear()
+            manifest = job_context(job, assets + job.motion, resources)
+            if job.director:
+                manifest["director"] = director_context
+            metadata = json.dumps(manifest, ensure_ascii=False).encode()
+            if len(metadata) > 1024 * 1024:
+                raise ValueError("The prepared context exceeds the single-task 1 MiB budget. Shorten notes or reduce the asset library.")
+            (job.directory / "context.json").write_bytes(metadata)
+            self.enforce_budget()
             for item in resources.sources():
                 validate_workbench_source(job.roots, item)
             # Docker's fixed unprivileged UID can differ from the host owner's UID.
@@ -463,22 +555,47 @@ class Workbench:
             job.directory.chmod(0o755)
             for path in job.directory.rglob("*"):
                 path.chmod(0o755 if path.is_dir() else path.stat().st_mode | 0o444)
+            job.check_preparation_time()
             job.generation_started = time.monotonic()
             job.state = "generating"
             try:
-                job.draft = finalized_markdown(
-                    self.agents.generate(job.options["agent"], job.directory, staged_skill, job.selection, job.cancelled, job.deadline)
+                final = self.agents.generate(
+                    job.options["agent"],
+                    job.directory,
+                    staged_skill,
+                    job.selection,
+                    job.cancelled,
+                    job.generation_started + GENERATION_TIMEOUT,
                 )
-            finally:
-                job.generation_finished = time.monotonic()
+            except TimeoutError as error:
+                raise ValueError(f"Agent generation timed out after {GENERATION_TIMEOUT // 60} minutes.") from error
+            if job.director:
+                # Only this job's staged library media can identify a binding. Motion stills belong to the predecessor.
+                source_ids = {item.id for item in resources.sources()}
+                attachment_sources = {
+                    asset["id"]: asset["resource_id"]
+                    for asset in assets
+                    if asset["role"] in ("reference", "first_keyframe", "last_keyframe", "reference_video_frame")
+                    and asset["resource_id"] in source_ids
+                }
+                draft = job.director.result(final, job.roots, attachment_sources=attachment_sources)
+            else:
+                draft = finalized_markdown(final)
             if job.cancelled.is_set():
                 raise ValueError("generation cancelled")
-            job.state = "complete"
+            job.draft = draft
+            terminal_state = "complete"
         except Exception as error:
-            logger.exception("Workbench generation failed")
-            job.state = "cancelled" if job.cancelled.is_set() else "failed"
-            job.error = str(error) if isinstance(error, ValueError) else "Prompt generation failed; see server logs."
+            if job.cancelled.is_set():
+                logger.info("Workbench generation cancelled")
+                job.error = "generation cancelled"
+                terminal_state = "cancelled"
+            else:
+                logger.exception("Workbench generation failed")
+                job.error = str(error) if isinstance(error, ValueError) else "Prompt generation failed; see server logs."
         finally:
+            job.finished_at = time.monotonic()
+            job.state = terminal_state
             job.cancelled.set()
             if process and process.poll() is None:
                 process.kill()
@@ -519,9 +636,9 @@ def service() -> Workbench:
     return _service
 
 
-def motion_key(job: Generation, shape: Any, identity: str) -> str:
-    """Key stills by preparation graph revisions, VAE identity and context window."""
+def motion_key(job: Generation, shape: Any, identity: str, indices: List[int]) -> str:
+    """Key observations by their source graph, decoded tail and VAE identity."""
     inputs = {key: {k: v for k, v in entry.items() if k != "_meta"} for key, entry in job.graph.items() if key != job.node_id}
     return hashlib.sha256(
-        json.dumps([inputs, list(shape), identity, job.options["context_length"], PROCESSING], sort_keys=True, default=str).encode()
+        json.dumps([inputs, list(shape), identity, indices, PROCESSING], sort_keys=True, default=str).encode()
     ).hexdigest()

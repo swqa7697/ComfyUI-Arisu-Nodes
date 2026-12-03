@@ -19,6 +19,7 @@ import os
 import stat
 import struct
 from dataclasses import asdict
+from functools import partial
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 import comfy.memory_management
@@ -31,7 +32,7 @@ import folder_paths
 import node_helpers
 import torch
 from comfy_api.latest import io
-from nodes import MAX_RESOLUTION
+from nodes import MAX_RESOLUTION, UNETLoader
 from PIL import Image
 from safetensors import safe_open
 
@@ -52,6 +53,7 @@ from .core import (
     VIDEO_LATENT_CHANNELS,
     H3Plan,
     H3Source,
+    MotionFootageError,
     PreparationError,
     ResourceBundle,
     VideoSettings,
@@ -65,7 +67,6 @@ from .core import (
     h3_selection,
     keyframe_canvases,
     latent_size,
-    motion_samples,
     motion_tail,
     order_picture_items,
     parse_resources,
@@ -76,10 +77,17 @@ from .core import (
     scaled_canvas,
     soundtrack_key,
     temporal_shape,
+    unpack_video_settings,
     validate_bundle,
+    video_latent_t,
 )
+from .director import EMPTY_FILM, parse_document, segment_snapshot
+from .director_media import render_fingerprint, render_outputs
 from .media import build_bundle, read_audio, read_image, read_video, source_fingerprint, validate_source
-from .workbench import motion_key
+from .selflift_guides import has_pinned_head, masked_motion_prefix
+from .selflift_sampling import finishes_denoising, progressive_sample
+from .selflift_upscaler import learned_latent_lift, list_upscaler_models
+from .workbench import Generation, Workbench, motion_key
 from .workbench import service as workbench_service
 
 # ComfyUI's public audio API replaces torchaudio; older releases still need it.
@@ -139,7 +147,7 @@ def read_h3_source(path: str) -> H3Source:
     return H3Source(path, identity, hashlib.sha256(raw).hexdigest(), 8 + len(raw), tensors, metadata, representation, architecture)
 
 
-def _resolve_h3(name: str, role: str) -> H3Source:
+def _validate_model_name(name: str, role: str):
     if not isinstance(name, str) or name not in folder_paths.get_filename_list("diffusion_models"):
         raise ValueError(f"{role}: select an installed diffusion_models checkpoint")
     # Registered model roots (including administrator symlinks) are authoritative.
@@ -152,6 +160,10 @@ def _resolve_h3(name: str, role: str) -> H3Source:
         or ".." in name.replace("\\", "/").split("/")
     ):
         raise ValueError(f"{role}: select a registered relative checkpoint name")
+
+
+def _resolve_h3(name: str, role: str) -> H3Source:
+    _validate_model_name(name, role)
     path = folder_paths.get_full_path("diffusion_models", name)
     if path is None:
         raise ValueError(f"{role}: checkpoint is missing; reselect an installed model")
@@ -298,18 +310,22 @@ class ArisuMiniMaxH3ModelLoader(io.ComfyNode):
     @classmethod
     def fingerprint_inputs(cls, base_model: str, weight_dtype: str, mode: Dict[str, Any]) -> str:
         branch, start, end, final = h3_selection(mode, weight_dtype)
-        base = _resolve_h3(base_model, "base")
         if branch == "native":
-            return hashlib.sha256(repr((base.identity, base.digest, weight_dtype)).encode()).hexdigest()
+            _validate_model_name(base_model, "base")
+            path = folder_paths.get_full_path_or_raise("diffusion_models", base_model)
+            return hashlib.sha256(repr((_h3_identity(path), weight_dtype)).encode()).hexdigest()
+        base = _resolve_h3(base_model, "base")
         overlay = _resolve_h3(mode.get("overlay_model"), "overlay")
         return h3_plan(base, overlay, start, end, final, weight_dtype).fingerprint
 
     @classmethod
     def execute(cls, base_model: str, weight_dtype: str, mode: Dict[str, Any]) -> io.NodeOutput:
         branch, start, end, final = h3_selection(mode, weight_dtype)
-        base = _resolve_h3(base_model, "base")
         if branch == "native":
-            return io.NodeOutput(comfy.sd.load_diffusion_model(base.path, model_options=_h3_options(weight_dtype)))
+            _validate_model_name(base_model, "base")
+            (model,) = UNETLoader().load_unet(base_model, weight_dtype)
+            return io.NodeOutput(model)
+        base = _resolve_h3(base_model, "base")
         overlay = _resolve_h3(mode.get("overlay_model"), "overlay")
         plan = h3_plan(base, overlay, start, end, final, weight_dtype)
         return io.NodeOutput(load_h3_hybrid(plan))
@@ -586,9 +602,11 @@ def encode_hybrid(
         ref_blocks = image_blocks[i] + video_blocks + audio_blocks
         values: Dict[str, Any] = {"minimax_refs": ref_blocks} if ref_blocks else {}
         if sources:
-            values["minimax_keyframes"] = [
-                {"resolved_frame_index": index, "latent": vae.encode(img)} for img, (_src, _fit, index) in zip(frames, sources)
-            ]
+            keyframes = [{"resolved_frame_index": index, "latent": vae.encode(img)} for img, (_src, _fit, index) in zip(frames, sources)]
+            values["minimax_keyframes"] = keyframes
+            # Motion Context may replace a frame at the same index. Associate its pixels
+            # with the actual encoded guide so SelfLift only reuses a surviving source.
+            values["arisu_keyframe_pixels"] = [(kf["latent"], img) for kf, img in zip(keyframes, frames)]
         conds.append(node_helpers.conditioning_set_values(cond, values) if values else cond)
     return conds, latent
 
@@ -824,6 +842,7 @@ class ArisuMiniMaxH3HybridToVideo(io.ComfyNode):
         """
         if video_settings is not None:
             width, height, length = video_settings.width, video_settings.height, video_settings.length
+            frame_picture_tags = video_settings.frame_picture_tags or frame_picture_tags
         if resources is not None:
             first_frame, last_frame, ref_images, ref_videos, ref_video_audios, ref_audios = _consume_resources(
                 resources, length, first_frame, last_frame, ref_images, ref_videos, ref_video_audios, ref_audios, audio_vae
@@ -1007,6 +1026,7 @@ class ArisuMiniMaxH3HybridToVideoAdvanced(io.ComfyNode):
         """
         if video_settings is not None:
             width, height, length = video_settings.width, video_settings.height, video_settings.length
+            frame_picture_tags = video_settings.frame_picture_tags or frame_picture_tags
             if video_settings.target_width is not None and video_settings.target_height is not None:
                 target_width, target_height = video_settings.target_width, video_settings.target_height
         if resources is not None:
@@ -1237,6 +1257,48 @@ class ArisuMiniMaxH3VideoSettingsUpscale(io.ComfyNode):
         return io.NodeOutput(bundle, width, height, length, upscale_factor, target_width, target_height, aspect_ratio)
 
 
+class ArisuMiniMaxH3UnpackVideoSettings(io.ComfyNode):
+    """Expose individual values from any MiniMax H3 Video Settings bundle."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        """Declare one settings input and scalar outputs for downstream nodes."""
+        return io.Schema(
+            node_id="ArisuMiniMaxH3UnpackVideoSettings",
+            display_name="MiniMax H3 Unpack Video Settings",
+            category="Arisu Nodes/MiniMax H3",
+            description=(
+                "Read individual values from Director Workbench or either Video Settings node. "
+                "Length is the generation frame count at 24 fps, before continuation trimming. "
+                "Without upscale settings, the factor is 1.0 and the target matches the canvas."
+            ),
+            inputs=[
+                io.Custom("ARISU_MINIMAX_H3_VIDEO_SETTINGS").Input(
+                    "video_settings", tooltip="Connect the video_settings output of Director Workbench or either Video Settings node."
+                ),
+            ],
+            outputs=[
+                *_settings_outputs_head(),
+                io.Combo.Output("aspect_ratio", options=list(ASPECT_RATIO_LABELS)),
+                io.Float.Output("upscale_factor", tooltip="Upscale factor from the bundle, or 1.0 when absent."),
+                io.Int.Output("target_width", tooltip="Target width in pixels, or the canvas width when absent."),
+                io.Int.Output("target_height", tooltip="Target height in pixels, or the canvas height when absent."),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, video_settings: VideoSettings) -> io.NodeOutput:
+        """Read the bundle without recalculating its canvas or frame count.
+
+        Args:
+            video_settings: The connected MiniMax H3 settings bundle.
+
+        Returns:
+            ``(width, height, length, aspect_ratio, upscale_factor, target_width, target_height)``.
+        """
+        return io.NodeOutput(*unpack_video_settings(video_settings))
+
+
 def _resource_roots() -> Dict[str, str]:
     return image_roots(folder_paths.get_input_directory(), folder_paths.get_output_directory())
 
@@ -1331,6 +1393,100 @@ class ArisuMiniMaxH3ResourceStudio(io.ComfyNode):
         return source_fingerprint(_resource_roots(), resources_json, aspect_ratio)
 
 
+class ArisuMiniMaxH3DirectorWorkbench(io.ComfyNode):
+    """Emit the finalized current segment for a dedicated long-video workflow."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        """Declare the film document and the three inputs it supplies to Hybrid."""
+        return io.Schema(
+            node_id="ArisuMiniMaxH3DirectorWorkbench",
+            display_name="MiniMax H3 Director Workbench",
+            category="Arisu Nodes/MiniMax H3",
+            inputs=[io.String.Input("film_json", default=EMPTY_FILM, socketless=True)],
+            outputs=[
+                io.String.Output("prompt"),
+                _settings_bundle_output(),
+                io.Custom("ARISU_MINIMAX_H3_RESOURCES").Output("resources"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, film_json: str) -> io.NodeOutput:
+        """Resolve the selected finalized segment from the current authorized roots."""
+        return io.NodeOutput(*render_outputs(film_json, _resource_roots()))
+
+    @classmethod
+    def validate_inputs(cls, film_json: Optional[str] = None) -> Union[bool, str]:
+        """Reject invalid selected segments before downstream work begins."""
+        try:
+            if film_json is not None:
+                segment_snapshot(parse_document(film_json))
+            return True
+        except (TypeError, ValueError) as error:
+            return str(error)
+
+    @classmethod
+    def fingerprint_inputs(cls, film_json: str, **kwargs: Any) -> str:
+        """Invalidate the render cache when a bound original changes."""
+        return render_fingerprint(film_json, _resource_roots())
+
+
+def _prepare_workbench_motion(owner: Workbench, job: Generation, context_latent: Dict[str, Any], vae: Optional[comfy.sd.VAE]):
+    """Validate and decode the selected tail before committing its observations to the cache."""
+    if vae is None:
+        raise MotionFootageError("connect a video VAE for motion context")
+    samples = context_latent.get("samples") if isinstance(context_latent, dict) else None
+    if isinstance(samples, comfy.nested_tensor.NestedTensor):
+        samples = samples.unbind()
+    if not isinstance(samples, (list, tuple)) or not samples:
+        raise MotionFootageError("expected H3 Motion Context Load Latent output")
+    video = samples[0]
+    if not isinstance(video, torch.Tensor) or video.ndim not in (4, 5):
+        raise MotionFootageError("invalid H3 context video tensor")
+    if video.ndim == 4:
+        video = video.unsqueeze(0)
+    if video.shape[0] != 1:
+        raise MotionFootageError("motion context requires one video")
+    previous_head = 0
+    if job.cpu_context:
+        from .workbench_execution import motion_metadata, vae_identity
+
+        job.previous_prompt, previous_head = motion_metadata(job)
+        if vae_identity(job) != job.vae_revision:
+            raise PreparationError("video VAE changed during preparation; generate again")
+    start, frame_count, indices = motion_tail(video.shape[2], job.options["context_length"], previous_head)
+    tail = video[:, :, start : start + video_latent_t(frame_count)].detach().cpu().contiguous()
+    if not all(tail.shape) or not torch.isfinite(tail).all():
+        raise MotionFootageError("motion context contains empty dimensions or non-finite values")
+    digest = hashlib.sha256(tail.detach().float().cpu().contiguous().numpy().tobytes()).hexdigest()
+    key = motion_key(job, tail.shape, job.vae_revision + digest, indices)
+    if not owner.cache_motion(job, key):
+        if job.cancelled.is_set():
+            raise PreparationError("generation cancelled")
+        try:
+            decoded = vae.decode(tail)
+        except (RuntimeError, ValueError, TypeError) as error:
+            if comfy.model_management.is_oom(error):
+                raise
+            raise MotionFootageError("video VAE could not decode the motion tail") from error
+        finally:
+            if job.cpu_context and vae_identity(job) != job.vae_revision:
+                raise PreparationError("video VAE changed during decoding; generate again")
+        if not isinstance(decoded, torch.Tensor):
+            raise MotionFootageError("video VAE returned an unexpected motion shape")
+        if decoded.ndim == 5 and decoded.shape[0] == 1:
+            decoded = decoded[0]
+        if decoded.ndim != 4 or decoded.shape[0] != frame_count or decoded.shape[-1] != 3 or not all(decoded.shape):
+            raise MotionFootageError("video VAE returned an unexpected motion shape")
+        decoded = decoded.detach().cpu()
+        observations = decoded[indices].float()
+        if not torch.isfinite(observations).all():
+            raise MotionFootageError("video VAE returned non-finite motion pixels")
+        images = (observations.clamp(0, 1).numpy() * 255).round().astype("uint8")
+        owner.cache_motion(job, key, [Image.fromarray(image) for image in images])
+
+
 class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
     """Editable text on normal runs; explicitly authorized preparation on button clicks."""
 
@@ -1352,7 +1508,6 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
                 io.String.Input("skill", default="bundled:with-ref", socketless=True),
                 io.Combo.Input("context_length", options=list(MOTION_WINDOWS), default="22", socketless=True),
                 io.Int.Input("audio_context_length", default=24, min=0, max=240, socketless=True),
-                io.String.Input("motion_notes", default="", multiline=True, socketless=True),
                 io.String.Input("reference_notes", default="{}", socketless=True),
                 io.String.Input("trigger_words", default="", socketless=True),
                 io.String.Input("requirements", default="", multiline=True, socketless=True),
@@ -1382,7 +1537,6 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
         skill: str,
         context_length: str,
         audio_context_length: int,
-        motion_notes: str,
         reference_notes: str,
         trigger_words: str,
         requirements: str,
@@ -1403,44 +1557,11 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
             if not job.cpu_context:
                 job.settings, job.resources, job.roots = video_settings, resources, _resource_roots()
             if context_latent is not None:
-                if vae is None:
-                    raise PreparationError("connect a video VAE for motion context")
-                samples = context_latent.get("samples") if isinstance(context_latent, dict) else None
-                if not isinstance(samples, (list, tuple)) or not samples:
-                    raise PreparationError("expected H3 Motion Context Load Latent output")
-                video = samples[0]
-                if not isinstance(video, torch.Tensor) or video.ndim not in (4, 5):
-                    raise PreparationError("invalid H3 context video tensor")
-                if video.ndim == 4:
-                    video = video.unsqueeze(0)
-                if video.shape[0] != 1:
-                    raise PreparationError("motion context requires one video")
-                start, end = motion_tail(video.shape[2], job.options["context_length"])
-                tail = video[:, :, start:end].detach().cpu().contiguous()
-                if not all(tail.shape) or not torch.isfinite(tail).all():
-                    raise PreparationError("motion context contains empty dimensions or non-finite values")
-                digest = hashlib.sha256(tail.detach().float().cpu().contiguous().numpy().tobytes()).hexdigest()
-                if job.cpu_context:
-                    from .workbench_execution import vae_identity
-
-                    if vae_identity(job) != job.vae_revision:
-                        raise PreparationError("video VAE changed during preparation; generate again")
-                key = motion_key(job, tail.shape, job.vae_revision + digest)
-                if not owner.cache_motion(job, key):
-                    if job.cancelled.is_set():
-                        raise PreparationError("generation cancelled")
-                    decoded = vae.decode(tail)
-                    if job.cpu_context and vae_identity(job) != job.vae_revision:
-                        raise PreparationError("video VAE changed during decoding; generate again")
-                    if decoded.ndim == 5 and decoded.shape[0] == 1:
-                        decoded = decoded[0]
-                    if decoded.ndim != 4 or decoded.shape[0] != job.options["context_length"] or decoded.shape[-1] != 3:
-                        raise PreparationError("video VAE returned an unexpected motion shape")
-                    decoded = decoded.detach().cpu()
-                    indices = motion_samples(decoded.shape[0])
-                    images = (decoded[indices].detach().float().cpu().clamp(0, 1).numpy() * 255).round().astype("uint8")
-                    owner.cache_motion(job, key, [Image.fromarray(image) for image in images])
+                _prepare_workbench_motion(owner, job, context_latent, vae)
             owner.enforce_budget()
+        except comfy.model_management.InterruptProcessingException:
+            job.cancelled.set()
+            raise
         except Exception as error:
             job.error = (
                 str(error)
@@ -1454,12 +1575,171 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
         return io.NodeOutput(finalized_prompt)
 
 
+class ArisuMiniMaxH3SelfLiftProgressiveSampler(io.ComfyNode):
+    """Run the SelfLift H3 low-resolution prefix, resolution transition, and full-resolution suffix."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        upscalers = list_upscaler_models()
+        return io.Schema(
+            node_id="ArisuMiniMaxH3SelfLiftProgressiveSampler",
+            display_name="MiniMax H3 SelfLift Progressive Sampler",
+            category="Arisu Nodes/MiniMax H3",
+            description="Run early Euler steps at low resolution, lift the video latent, and finish at the target size while continuing the audio.",
+            inputs=[
+                io.Model.Input("model"),
+                io.Model.Input(
+                    "model_hires", optional=True, tooltip="Optional high-resolution model with the same architecture and latent format."
+                ),
+                io.Conditioning.Input("conditioning"),
+                io.Vae.Input("vae", tooltip="H3 video VAE for low-resolution guides and optional pixel-anchor correction."),
+                io.Latent.Input(
+                    "latent_image",
+                    display_name="latent",
+                    tooltip="Target-resolution H3 latent, including any video and audio masks. For masked hold, use Motion Context's latent output.",
+                ),
+                io.Latent.Input(
+                    "context_latent",
+                    optional=True,
+                    lazy=True,
+                    tooltip="Optional previous latent for decoding the overlap in context and matching a finished masked continuation to the first Geiru-dropped step.",
+                ),
+                io.Int.Input(
+                    "trim_frames",
+                    default=0,
+                    min=0,
+                    optional=True,
+                    force_input=True,
+                    tooltip="Optional overlap length for recognizing pinned or masked Motion Context frames. Connect the same output to Trim for the delivered clip.",
+                ),
+                io.Sampler.Input("sampler", tooltip="Use the standard Euler sampler with s_churn=0."),
+                io.Sigmas.Input("sigmas"),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF, control_after_generate=True),
+                io.Float.Input(
+                    "lowres_scale", default=0.5, min=0.25, max=1.0, step=0.05, tooltip="Spatial scale of the low-resolution steps."
+                ),
+                io.Int.Input(
+                    "transition_step",
+                    default=6,
+                    min=1,
+                    max=10000,
+                    tooltip="Number of low-resolution steps. Leave at least one full-resolution step.",
+                ),
+                io.Float.Input(
+                    "rho",
+                    default=0.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.05,
+                    tooltip="Fraction of highest-risk locations to correct toward the pixel anchor. Zero requires an external upscaler.",
+                ),
+                io.Float.Input(
+                    "w_min", default=0.5, min=0.0, max=1.0, step=0.05, tooltip="Minimum correction strength at selected locations."
+                ),
+                io.Float.Input(
+                    "w_max", default=1.0, min=0.0, max=1.0, step=0.05, tooltip="Maximum correction strength at selected locations."
+                ),
+                io.Combo.Input(
+                    "upscaler_model",
+                    options=["none", *upscalers],
+                    default=next((name for name in upscalers if "h3" in name.lower()), "none"),
+                    tooltip="H3 checkpoint from models/latent_upscale_models. Choose none with rho > 0 for SelfLift-zero.",
+                ),
+                io.Boolean.Input(
+                    "upscaler_unload", default=True, optional=True, tooltip="Unload the learned upscaler from VRAM after the lift."
+                ),
+                io.Boolean.Input(
+                    "highres_tiling",
+                    default=False,
+                    optional=True,
+                    tooltip=(
+                        "Experimental. Off by default. Selects 1–8 tiles based on available memory. "
+                        "Using multiple tiles can change the final video even with the same seed. "
+                        "Audio can also change throughout the clip because each tile predicts sound from a different part of the picture."
+                    ),
+                ),
+            ],
+            outputs=[io.Latent.Output("latent")],
+        )
+
+    @classmethod
+    def check_lazy_status(cls, trim_frames: int = 0, lowres_scale: float = 0.5, **inputs: Any) -> List[str]:
+        """Request history for low-resolution guides or a finished masked continuation."""
+        if "context_latent" not in inputs or inputs["context_latent"] is not None:
+            return []
+        if (trim_frames and lowres_scale != 1.0 and has_pinned_head(inputs["conditioning"], trim_frames)) or masked_motion_prefix(
+            inputs.get("latent_image", {}),
+            trim_frames,
+            lowres_scale,
+            inputs.get("vae"),
+            match_join=finishes_denoising(inputs.get("sigmas")),
+        ) is not None:
+            return ["context_latent"]
+        return []
+
+    @classmethod
+    def execute(
+        cls,
+        model: io.Model.Type,
+        conditioning: io.Conditioning.Type,
+        vae: io.Vae.Type,
+        latent_image: io.Latent.Type,
+        sampler: io.Sampler.Type,
+        sigmas: torch.Tensor,
+        seed: int,
+        transition_step: int,
+        lowres_scale: float,
+        rho: float,
+        w_min: float,
+        w_max: float,
+        upscaler_model: str,
+        model_hires: Optional[io.Model.Type] = None,
+        highres_tiling: bool = False,
+        upscaler_unload: bool = True,
+        context_latent: Optional[io.Latent.Type] = None,
+        trim_frames: int = 0,
+    ) -> io.NodeOutput:
+        """Sample one target-resolution latent using the selected direct lift and correction."""
+        if rho == 0.0 and upscaler_model == "none":
+            raise ValueError("SelfLift H3: choose rho > 0 for SelfLift-zero or select an external H3 upscaler.")
+        lifter = None
+        if upscaler_model != "none":
+            if rho > 0.0 and w_max > 0.0:
+                _LOGGER.warning("SelfLift H3: using an external upscaler with pixel-anchor correction is experimental.")
+            lifter = partial(learned_latent_lift, model_name=upscaler_model, force_unload=upscaler_unload)
+        return io.NodeOutput(
+            progressive_sample(
+                model,
+                conditioning,
+                vae,
+                latent_image,
+                sampler,
+                sigmas,
+                seed,
+                transition_step,
+                lowres_scale,
+                rho,
+                w_min,
+                w_max,
+                "nearest",
+                latent_lifter=lifter,
+                highres_tiling=highres_tiling,
+                model_hires=model_hires,
+                context_latent=context_latent,
+                trim_frames=trim_frames,
+            )
+        )
+
+
 NODES: List[Type[io.ComfyNode]] = [
     ArisuMiniMaxH3ModelLoader,
     ArisuMiniMaxH3PromptWorkbench,
+    ArisuMiniMaxH3DirectorWorkbench,
     ArisuMiniMaxH3ResourceStudio,
     ArisuMiniMaxH3HybridToVideo,
     ArisuMiniMaxH3HybridToVideoAdvanced,
     ArisuMiniMaxH3VideoSettings,
     ArisuMiniMaxH3VideoSettingsUpscale,
+    ArisuMiniMaxH3UnpackVideoSettings,
+    ArisuMiniMaxH3SelfLiftProgressiveSampler,
 ]

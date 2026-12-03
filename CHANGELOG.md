@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-03
+
+### Added
+
+- Add MiniMax H3 Director Workbench to plan a film from a brief and an asset library. Choose a film-wide writing skill or lock one per segment. Plan each segment with the bindings its writer supports and its own timing and transition, including masked Motion Context continuations with Geiru drop before footage exists. Review and revise individual segments and resume rendering from the latent saved beside each take's video.
+- Add Save Video Segment to keep each render as a separate project take with an MP4, a take record, and uncompressed audio for editing. AV1 takes preserve small brightness changes at the start of the segment.
+- Add Assemble Video to arrange saved takes and existing videos, import Director takes in film order, preview joins with sound, and export versioned films. Review and confirm file deletions from configured media directories.
+- Add MiniMax H3 SelfLift Progressive Sampler for low-resolution sampling followed by full-resolution refinement, with optional learned latent upscaling. With a masked Motion Context hold, the learned lift uses the shared frames to preserve surface colors and fine detail throughout the continuation. With Geiru drop, SelfLift also uses the previous clip’s dropped tail to match brightness and color at the join. [Original sampler by facok](https://github.com/facok/comfyui-SelfLift)
+- Add MiniMax H3 Unpack Video Settings to expose canvas dimensions, frame count, aspect ratio, and upscale settings as individual outputs.
+- Add independent settings to save and restore the stacking order of overlapping nodes in workflows and subgraphs.
+- Add a Grok context window setting shared by Prompt Workbench and Director Workbench.
+
+### Changed
+
+- Replace Prompt Workbench’s motion notes with the previous clip’s saved prompt and up to five seconds of delivered stills. Both Workbenches time new action and dialogue around the masked picture overlap, the carried soundtrack and the 17-frame Geiru tail cut.
+- Allow Workbench agents up to 60 minutes to generate a draft after input preparation. Identify outdated agent images before generation and show which provider needs **Update CLI**.
+
+### Fixed
+
+- Use Hybrid's input order for numbered media references in Prompt Workbench drafts, including when the shot mentions the second input first.
+- Prevent repeated activity updates from interrupting long Workbench jobs, preserve large writing references for Grok, and report provider errors when generation fails.
+- Load MiniMax H3 checkpoints with stacked PDD output heads in native mode when the installed ComfyUI loader supports them.
+- Preserve Path Builder's width when adding or removing a field.
+
 ## [1.3.2] - 2026-10-12
 
 ### Added

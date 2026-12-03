@@ -140,17 +140,20 @@ export function createActivity(label = 'Agent Logs') {
     const noisy = ['agent', 'tool', 'details'].includes(record.kind);
     const key = record.id && `${record.kind}:${record.id}`;
     let view = key ? records.get(key) : null;
+    if (record.append && !view) throw new Error('Activity append has no previous record');
     if (!view) {
       const content = el('div', { className: noisy ? 'log-content' : '' });
       const summary = noisy ? el('summary') : null;
       const element = noisy ? el('details', { className: 'log-details' }, [summary, content]) : content;
-      view = { content, summary };
+      view = { content, summary, text: '', details: '' };
       if (key) records.set(key, view);
       output.append(element);
     }
-    if (view.summary) view.summary.textContent = record.kind === 'agent' ? 'Agent response' : record.text.slice(0, 120) || 'Details';
+    view.text = record.append ? view.text + record.text : record.text;
+    view.details = record.append ? view.details + record.details : record.details;
+    if (view.summary) view.summary.textContent = record.kind === 'agent' ? 'Agent response' : view.text.slice(0, 120) || 'Details';
     const top = view.content.scrollTop;
-    view.content.replaceChildren(logLine(noisy ? record.details || record.text : `[${record.kind}] ${record.text}`));
+    view.content.replaceChildren(logLine(noisy ? view.details || view.text : `[${record.kind}] ${view.text}`));
     view.content.scrollTop = top;
   }
   function appendLine(line) {
@@ -167,7 +170,9 @@ export function createActivity(label = 'Agent Logs') {
             !['analysis', 'agent', 'tool', 'details', 'progress', 'error'].includes(record.kind) ||
             typeof record.id !== 'string' ||
             typeof record.text !== 'string' ||
-            typeof record.details !== 'string'
+            typeof record.details !== 'string' ||
+            (record.append !== undefined && typeof record.append !== 'boolean') ||
+            (record.append && !record.id)
           )
             throw new Error('Invalid activity');
         }
@@ -280,7 +285,7 @@ export function createActivity(label = 'Agent Logs') {
 let resultDialogId = 0;
 
 /** Keep generation results in the current browser session, outside workflow widgets. */
-export function openAgentActivity(snapshot, onClose, onEdit, onApply) {
+export function openAgentActivity(snapshot, onClose, onEdit, onApply, review) {
   const dialog = el('dialog', { className: 'arisu-activity-modal', ariaLabel: 'Generation Results' });
   const id = `arisu-generation-${++resultDialogId}`;
   const generationTime = el('span', { className: 'generation-time', ariaLive: 'off' });
@@ -293,13 +298,13 @@ export function openAgentActivity(snapshot, onClose, onEdit, onApply) {
   const hint = el('span', { className: 'output-hint', role: 'status' });
   const apply = el('button', { textContent: 'Apply to Workbench', className: 'apply', onclick: onApply });
   const output = el('div', { className: 'generation-output', role: 'tabpanel', id: `${id}-output` }, [
-    draft,
+    review?.element ?? draft,
     el('footer', {}, [hint, apply]),
   ]);
   activity.element.setAttribute('role', 'tabpanel');
   activity.element.id = `${id}-activity`;
   const panels = [activity.element, output];
-  const tabs = ['Activity', 'Output Prompt'].map((label, index) =>
+  const tabs = ['Activity', review?.label ?? 'Output Prompt'].map((label, index) =>
     el('button', {
       textContent: label,
       role: 'tab',
@@ -327,11 +332,16 @@ export function openAgentActivity(snapshot, onClose, onEdit, onApply) {
     const state = snapshot();
     generationTime.textContent = state.generationTime || '';
     generationTime.hidden = !state.generationTime;
+    review?.refresh(state);
     if (draft.value !== state.draft) draft.value = state.draft || '';
     draft.disabled = !state.hasOutput;
-    apply.disabled = !state.draft?.trim() || state.applied;
+    apply.disabled = !state.draft?.trim() || state.applied || !!state.applyError;
     apply.textContent = state.applied ? 'Applied' : 'Apply to Workbench';
-    hint.textContent = state.running ? 'Generating…' : state.draft ? 'Only applied text is saved in the workflow.' : 'No output yet.';
+    hint.textContent = state.running
+      ? 'Generating…'
+      : state.draft
+        ? state.applyError || review?.hint || 'Only applied text is saved in the workflow.'
+        : 'No output yet.';
   }
   draft.oninput = () => {
     onEdit(draft.value);

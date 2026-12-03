@@ -13,8 +13,10 @@ import av
 from PIL import Image, ImageOps
 
 from ..common.core import open_raster_image
-from .core import Resource
-from .media import open_media, origin_for, source_file, streams, upright, validate_workbench_source
+from ..common.media import MediaRef, open_media, origin_for, source_file, streams
+from .core import MotionFootageError, Resource
+from .director_media import read_director_tail
+from .media import upright, validate_workbench_source
 from .workbench_images import encode_image
 
 
@@ -25,7 +27,7 @@ def stage(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     assets: List[Dict[str, Any]] = []
     remaining = payload["max_bytes"]
 
-    def picture(image: Image.Image, item: Resource, role: str, **metadata: Any):
+    def picture(image: Image.Image, resource_id: str, role: str, **metadata: Any):
         nonlocal remaining
         identifier = uuid.uuid4().hex
         path = directory / (identifier + ".webp")
@@ -37,9 +39,8 @@ def stage(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "id": identifier,
                 "file": path.name,
                 "mime": "image/webp",
-                "resource_id": item.id,
+                "resource_id": resource_id,
                 "role": role,
-                "name": Path(item.path).name,
                 **dimensions,
                 **metadata,
             }
@@ -57,7 +58,7 @@ def stage(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
                 if item.crop:
                     left, top, width, height = item.crop
                     image = image.crop((left, top, left + width, top + height))
-                picture(image, item, role)
+                picture(image, item.id, role, name=Path(item.path).name)
         elif item.kind == "video":
             start, end = item.clip
             targets = [start + (end - start) * index / 7 for index in range(8)]
@@ -94,11 +95,11 @@ def stage(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
                     if selected:
                         picture(
                             upright(frame),
-                            item,
+                            item.id,
                             "reference_video_frame",
+                            name=Path(item.path).name,
                             sequence_index=sequence,
                             timestamp=max(0.0, left - start),
-                            source_timestamp=left,
                         )
                         sequence += 1
 
@@ -114,12 +115,28 @@ def stage(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
                         break
                     previous, previous_time = frame, at
                 if target_index < len(targets) and previous is not None:
-                    duration = float(previous.duration * previous.time_base) if previous.duration else 1 / float(video.average_rate or 24)
-                    emit(previous, previous_time, previous_time + duration)
+                    duration = previous.duration * previous.time_base if previous.duration else Fraction(1, 1) / (video.average_rate or 24)
+                    last_end = previous.pts * previous.time_base - base + duration
+                    # The container and the decoder can round the final presentation endpoint one tick apart.
+                    clip_end = Fraction(str(end))
+                    if last_end < clip_end <= last_end + previous.time_base:
+                        last_end = clip_end
+                    emit(previous, previous_time, float(last_end))
                 if target_index != len(targets):
                     raise ValueError("selected video has incomplete coverage")
         # Audio remains metadata/notes only, including video soundtracks.
         validate_workbench_source(roots, item)
+    if payload.get("predecessor"):
+        # A disappearing or unreadable take still permits a film-plan revision.
+        start = len(assets)
+        try:
+            frames = read_director_tail(roots, MediaRef(**payload["predecessor"]))
+            for index, (image, timestamp) in enumerate(frames):
+                picture(image, "motion", "motion", sequence_index=index, timestamp=timestamp)
+        except MotionFootageError:
+            for asset in assets[start:]:
+                (directory / asset["file"]).unlink()
+            del assets[start:]
     return assets
 
 

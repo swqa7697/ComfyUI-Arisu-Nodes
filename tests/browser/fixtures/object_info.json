@@ -160,14 +160,6 @@
             "max": 240
           }
         ],
-        "motion_notes": [
-          "STRING",
-          {
-            "default": "",
-            "socketless": true,
-            "multiline": true
-          }
-        ],
         "reference_notes": [
           "STRING",
           {
@@ -260,7 +252,6 @@
         "skill",
         "context_length",
         "audio_context_length",
-        "motion_notes",
         "reference_notes",
         "trigger_words",
         "requirements",
@@ -1339,6 +1330,75 @@
     "essentials_category": null,
     "has_intermediate_output": false
   },
+  "ArisuMiniMaxH3UnpackVideoSettings": {
+    "input": {
+      "required": {
+        "video_settings": [
+          "ARISU_MINIMAX_H3_VIDEO_SETTINGS",
+          {
+            "tooltip": "Connect the video_settings output of Director Workbench or either Video Settings node."
+          }
+        ]
+      }
+    },
+    "input_order": {
+      "required": [
+        "video_settings"
+      ]
+    },
+    "is_input_list": false,
+    "output": [
+      "INT",
+      "INT",
+      "INT",
+      "COMBO",
+      "FLOAT",
+      "INT",
+      "INT"
+    ],
+    "output_is_list": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ],
+    "output_name": [
+      "width",
+      "height",
+      "length",
+      "aspect_ratio",
+      "upscale_factor",
+      "target_width",
+      "target_height"
+    ],
+    "output_tooltips": [
+      "Canvas width in pixels, a multiple of 32.",
+      "Canvas height in pixels, a multiple of 32.",
+      "Frame count on the 17k+5 grid, for the hybrid nodes' length input.",
+      null,
+      "Upscale factor from the bundle, or 1.0 when absent.",
+      "Target width in pixels, or the canvas width when absent.",
+      "Target height in pixels, or the canvas height when absent."
+    ],
+    "output_matchtypes": null,
+    "name": "ArisuMiniMaxH3UnpackVideoSettings",
+    "display_name": "MiniMax H3 Unpack Video Settings",
+    "description": "Read individual values from Director Workbench or either Video Settings node. Length is the generation frame count at 24 fps, before continuation trimming. Without upscale settings, the factor is 1.0 and the target matches the canvas.",
+    "python_module": "custom_nodes.arisu",
+    "category": "Arisu Nodes/MiniMax H3",
+    "output_node": false,
+    "deprecated": false,
+    "experimental": false,
+    "dev_only": false,
+    "api_node": false,
+    "price_badge": null,
+    "search_aliases": null,
+    "essentials_category": null,
+    "has_intermediate_output": false
+  },
   "ArisuPathBuilder": {
     "input": {
       "required": {},
@@ -1978,5 +2038,509 @@
     ],
     "essentials_category": null,
     "has_intermediate_output": true
+  },
+  "ArisuMiniMaxH3SelfLiftProgressiveSampler": {
+    "input": {
+      "required": {
+        "model": [
+          "MODEL",
+          {}
+        ],
+        "conditioning": [
+          "CONDITIONING",
+          {}
+        ],
+        "vae": [
+          "VAE",
+          {
+            "tooltip": "H3 video VAE for low-resolution guides and optional pixel-anchor correction."
+          }
+        ],
+        "latent_image": [
+          "LATENT",
+          {
+            "tooltip": "Target-resolution H3 latent, including any video and audio masks. For masked hold, use Motion Context's latent output.",
+            "display_name": "latent"
+          }
+        ],
+        "sampler": [
+          "SAMPLER",
+          {
+            "tooltip": "Use the standard Euler sampler with s_churn=0."
+          }
+        ],
+        "sigmas": [
+          "SIGMAS",
+          {}
+        ],
+        "seed": [
+          "INT",
+          {
+            "default": 0,
+            "min": 0,
+            "max": 18446744073709551615,
+            "control_after_generate": true
+          }
+        ],
+        "lowres_scale": [
+          "FLOAT",
+          {
+            "tooltip": "Spatial scale of the low-resolution steps.",
+            "default": 0.5,
+            "min": 0.25,
+            "max": 1.0,
+            "step": 0.05
+          }
+        ],
+        "transition_step": [
+          "INT",
+          {
+            "tooltip": "Number of low-resolution steps. Leave at least one full-resolution step.",
+            "default": 6,
+            "min": 1,
+            "max": 10000
+          }
+        ],
+        "rho": [
+          "FLOAT",
+          {
+            "tooltip": "Fraction of highest-risk locations to correct toward the pixel anchor. Zero requires an external upscaler.",
+            "default": 0.0,
+            "min": 0.0,
+            "max": 1.0,
+            "step": 0.05
+          }
+        ],
+        "w_min": [
+          "FLOAT",
+          {
+            "tooltip": "Minimum correction strength at selected locations.",
+            "default": 0.5,
+            "min": 0.0,
+            "max": 1.0,
+            "step": 0.05
+          }
+        ],
+        "w_max": [
+          "FLOAT",
+          {
+            "tooltip": "Maximum correction strength at selected locations.",
+            "default": 1.0,
+            "min": 0.0,
+            "max": 1.0,
+            "step": 0.05
+          }
+        ],
+        "upscaler_model": [
+          "COMBO",
+          {
+            "tooltip": "H3 checkpoint from models/latent_upscale_models. Choose none with rho > 0 for SelfLift-zero.",
+            "default": "none",
+            "multiselect": false,
+            "options": [
+              "none"
+            ]
+          }
+        ]
+      },
+      "optional": {
+        "model_hires": [
+          "MODEL",
+          {
+            "tooltip": "Optional high-resolution model with the same architecture and latent format."
+          }
+        ],
+        "context_latent": [
+          "LATENT",
+          {
+            "tooltip": "Optional previous latent for decoding the overlap in context and matching a finished masked continuation to the first Geiru-dropped step.",
+            "lazy": true
+          }
+        ],
+        "trim_frames": [
+          "INT",
+          {
+            "tooltip": "Optional overlap length for recognizing pinned or masked Motion Context frames. Connect the same output to Trim for the delivered clip.",
+            "default": 0,
+            "forceInput": true,
+            "min": 0
+          }
+        ],
+        "upscaler_unload": [
+          "BOOLEAN",
+          {
+            "tooltip": "Unload the learned upscaler from VRAM after the lift.",
+            "default": true
+          }
+        ],
+        "highres_tiling": [
+          "BOOLEAN",
+          {
+            "tooltip": "Experimental. Off by default. Selects 1–8 tiles based on available memory. Using multiple tiles can change the final video even with the same seed. Audio can also change throughout the clip because each tile predicts sound from a different part of the picture.",
+            "default": false
+          }
+        ]
+      }
+    },
+    "input_order": {
+      "required": [
+        "model",
+        "conditioning",
+        "vae",
+        "latent_image",
+        "sampler",
+        "sigmas",
+        "seed",
+        "lowres_scale",
+        "transition_step",
+        "rho",
+        "w_min",
+        "w_max",
+        "upscaler_model"
+      ],
+      "optional": [
+        "model_hires",
+        "context_latent",
+        "trim_frames",
+        "upscaler_unload",
+        "highres_tiling"
+      ]
+    },
+    "is_input_list": false,
+    "output": [
+      "LATENT"
+    ],
+    "output_is_list": [
+      false
+    ],
+    "output_name": [
+      "latent"
+    ],
+    "output_tooltips": [
+      null
+    ],
+    "output_matchtypes": null,
+    "name": "ArisuMiniMaxH3SelfLiftProgressiveSampler",
+    "display_name": "MiniMax H3 SelfLift Progressive Sampler",
+    "description": "Run early Euler steps at low resolution, lift the video latent, and finish at the target size while continuing the audio.",
+    "python_module": "custom_nodes.arisu",
+    "category": "Arisu Nodes/MiniMax H3",
+    "output_node": false,
+    "deprecated": false,
+    "experimental": false,
+    "dev_only": false,
+    "api_node": false,
+    "price_badge": null,
+    "search_aliases": null,
+    "essentials_category": null,
+    "has_intermediate_output": false
+  },
+  "ArisuMiniMaxH3DirectorWorkbench": {
+    "input": {
+      "required": {
+        "film_json": [
+          "STRING",
+          {
+            "default": "{\"version\":1,\"film\":{\"brief\":\"\",\"aspect_ratio\":\"16:9 (Widescreen)\",\"megapixels\":1.0,\"min_seconds\":5.0,\"max_seconds\":15.0,\"target_runtime\":\"\",\"writing_skill\":\"\",\"frame_picture_tags\":\"after_refs\"},\"assets\":[],\"segments\":[],\"selected\":\"\",\"outline\":\"\",\"continuity\":\"\",\"coverage\":{}}",
+            "socketless": true,
+            "multiline": false
+          }
+        ]
+      }
+    },
+    "input_order": {
+      "required": [
+        "film_json"
+      ]
+    },
+    "is_input_list": false,
+    "output": [
+      "STRING",
+      "ARISU_MINIMAX_H3_VIDEO_SETTINGS",
+      "ARISU_MINIMAX_H3_RESOURCES"
+    ],
+    "output_is_list": [
+      false,
+      false,
+      false
+    ],
+    "output_name": [
+      "prompt",
+      "video_settings",
+      "resources"
+    ],
+    "output_tooltips": [
+      null,
+      "Every other output in one bundle, for the hybrid nodes' video_settings input.",
+      null
+    ],
+    "output_matchtypes": null,
+    "name": "ArisuMiniMaxH3DirectorWorkbench",
+    "display_name": "MiniMax H3 Director Workbench",
+    "description": "",
+    "python_module": "custom_nodes.arisu",
+    "category": "Arisu Nodes/MiniMax H3",
+    "output_node": false,
+    "deprecated": false,
+    "experimental": false,
+    "dev_only": false,
+    "api_node": false,
+    "price_badge": null,
+    "search_aliases": null,
+    "essentials_category": null,
+    "has_intermediate_output": false
+  },
+  "ArisuSaveVideoSegment": {
+    "input": {
+      "required": {
+        "video": [
+          "VIDEO",
+          {
+            "tooltip": "The delivered segment: its frames and sound are saved as they are."
+          }
+        ],
+        "project_prefix": [
+          "STRING",
+          {
+            "tooltip": "The project directory under ComfyUI's output directory, for example the output of Arisu Path Builder. Takes go to <project>/videos/. Blank uses 'arisu_video'. Absolute paths and '..' are refused.",
+            "default": "",
+            "multiline": false
+          }
+        ],
+        "clip_name": [
+          "STRING",
+          {
+            "tooltip": "The file name stem inside <project>/videos/.",
+            "default": "clip",
+            "multiline": false
+          }
+        ],
+        "codec": [
+          "COMBO",
+          {
+            "tooltip": "The video codec of the saved MP4. Each encoder has its own CRF scale.",
+            "default": "h264",
+            "multiselect": false,
+            "options": [
+              "h264",
+              "h265",
+              "av1"
+            ]
+          }
+        ],
+        "crf": [
+          "INT",
+          {
+            "tooltip": "Constant quality: lower is better and larger. H.264 and H.265 accept 0-51, AV1 accepts 0-63. Suggested: 18, 20, 24.",
+            "default": 18,
+            "min": 0,
+            "max": 63
+          }
+        ],
+        "take_context": [
+          "STRING",
+          {
+            "tooltip": "Set by Director renders; leave blank.",
+            "default": "",
+            "socketless": true,
+            "multiline": false
+          }
+        ]
+      },
+      "hidden": {
+        "prompt": [
+          "PROMPT"
+        ],
+        "extra_pnginfo": [
+          "EXTRA_PNGINFO"
+        ]
+      }
+    },
+    "input_order": {
+      "required": [
+        "video",
+        "project_prefix",
+        "clip_name",
+        "codec",
+        "crf",
+        "take_context"
+      ],
+      "hidden": [
+        "prompt",
+        "extra_pnginfo"
+      ]
+    },
+    "is_input_list": false,
+    "output": [
+      "VIDEO"
+    ],
+    "output_is_list": [
+      false
+    ],
+    "output_name": [
+      "video"
+    ],
+    "output_tooltips": [
+      "The input video, unchanged."
+    ],
+    "output_matchtypes": null,
+    "name": "ArisuSaveVideoSegment",
+    "display_name": "Save Video Segment",
+    "description": "Save a video as a new take under a project: an MP4, a take record and, with sound, the waveform as float PCM for assembly. Connect it after Create Video.",
+    "python_module": "custom_nodes.arisu",
+    "category": "Arisu Nodes/Common",
+    "output_node": true,
+    "deprecated": false,
+    "experimental": false,
+    "dev_only": false,
+    "api_node": false,
+    "price_badge": null,
+    "search_aliases": [
+      "save video",
+      "save take",
+      "video segment",
+      "save clip"
+    ],
+    "essentials_category": null,
+    "has_intermediate_output": false
+  },
+  "ArisuAssembleVideo": {
+    "input": {
+      "required": {
+        "project_prefix": [
+          "STRING",
+          {
+            "tooltip": "The project directory under ComfyUI's output directory, for example the output of Arisu Path Builder. Takes go to <project>/videos/. Blank uses 'arisu_video'. Absolute paths and '..' are refused.",
+            "default": "",
+            "multiline": false
+          }
+        ],
+        "export_name": [
+          "STRING",
+          {
+            "tooltip": "Each export creates <project>/exports/<name>_<counter>/.",
+            "default": "main",
+            "multiline": false
+          }
+        ],
+        "encoding": [
+          "COMBO",
+          {
+            "tooltip": "inherit copies compatible video without loss; encode writes the selected codec and CRF.",
+            "default": "inherit",
+            "multiselect": false,
+            "options": [
+              "inherit",
+              "encode"
+            ]
+          }
+        ],
+        "codec": [
+          "COMBO",
+          {
+            "tooltip": "The video codec of the saved MP4. Each encoder has its own CRF scale.",
+            "default": "h264",
+            "multiselect": false,
+            "options": [
+              "h264",
+              "h265",
+              "av1"
+            ]
+          }
+        ],
+        "crf": [
+          "INT",
+          {
+            "tooltip": "Constant quality: lower is better and larger. H.264 and H.265 accept 0-51, AV1 accepts 0-63. Suggested: 18, 20, 24.",
+            "default": 18,
+            "min": 0,
+            "max": 63
+          }
+        ],
+        "edit_json": [
+          "STRING",
+          {
+            "tooltip": "The edit list, managed by the panel.",
+            "default": "{\"version\":1,\"output\":null,\"entries\":[]}",
+            "socketless": true,
+            "multiline": false
+          }
+        ],
+        "export_request": [
+          "STRING",
+          {
+            "tooltip": "Set by the Export button; leave blank.",
+            "default": "",
+            "socketless": true,
+            "multiline": false
+          }
+        ]
+      },
+      "hidden": {
+        "prompt": [
+          "PROMPT"
+        ],
+        "extra_pnginfo": [
+          "EXTRA_PNGINFO"
+        ]
+      }
+    },
+    "input_order": {
+      "required": [
+        "project_prefix",
+        "export_name",
+        "encoding",
+        "codec",
+        "crf",
+        "edit_json",
+        "export_request"
+      ],
+      "hidden": [
+        "prompt",
+        "extra_pnginfo"
+      ]
+    },
+    "is_input_list": false,
+    "output": [
+      "VIDEO",
+      "STRING",
+      "STRING"
+    ],
+    "output_is_list": [
+      false,
+      false,
+      false
+    ],
+    "output_name": [
+      "video",
+      "path",
+      "record"
+    ],
+    "output_tooltips": [
+      "The exported film. Blocked on a run without an export request.",
+      "The film's path relative to ComfyUI's output directory.",
+      "The export record (sequence.json) as text."
+    ],
+    "output_matchtypes": null,
+    "name": "ArisuAssembleVideo",
+    "display_name": "Assemble Video",
+    "description": "Select saved takes, order them and export one film on an exact frame and sample timeline. A run exports nothing; use the panel's Export button.",
+    "python_module": "custom_nodes.arisu",
+    "category": "Arisu Nodes/Common",
+    "output_node": true,
+    "deprecated": false,
+    "experimental": false,
+    "dev_only": false,
+    "api_node": false,
+    "price_badge": null,
+    "search_aliases": [
+      "assemble video",
+      "edit list",
+      "join clips",
+      "export film",
+      "concatenate video"
+    ],
+    "essentials_category": null,
+    "has_intermediate_output": false
   }
 }

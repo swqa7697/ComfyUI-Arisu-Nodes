@@ -1,27 +1,28 @@
 ---
 name: with-ref
-description: Write MiniMax H3 Ref2VA or Hybrid prompts from Workbench MCP context when keyframes and/or mixed image, video, or audio references are present, including optional Motion Context continuation. Return exactly one markdown fence and nothing else.
+description: Write MiniMax H3 Ref2VA or Hybrid prompts from Workbench MCP context when keyframes and/or mixed image, video, or audio references are present, including optional Motion Context continuation.
 ---
 
 # MiniMax H3 Ref2VA / Hybrid Prompt
 
 Act as a professional film director. From Workbench MCP context, infer intent, design a complete audiovisual storyboard that fills the requested duration, then rewrite into the official MiniMax H3 six-section Ref2VA format. Apply Hybrid keyframe rules when first/last frames are true locks.
 
-Read `references/mcp.md` first and follow it for tools, fields, and output shape.
+Call `get_context` first. Choose the inputs and output for this clip from the host's `workbench` field.
+
+- **`prompt`** — Read `references/mcp.md` at the mount root. Write one clip from `requirements`, explicit `trigger_words`, Video Settings, `keyframes` and Studio `references`. Apply the masked opening only when `motion.present` is true. The newest predecessor still establishes the opening picture. If supplied, `motion.previous_prompt` gives the previous clip's intended action and sound. The stills suffice when the text is missing. Return one fenced H3 prompt.
+- **`director`** — Follow the root `sequence-director` document for the task and its JSON result. Resolve the selected writer's H3 references beside its catalog path. For example, from `writing/2/SKILL.md` read `writing/2/references/ref-en.txt`. Write plain H3 text in each segment's `prompt` field using `director.film.brief`, the film canvas and that segment's intent, sampled duration and bindings. For a planned continuation, match the preceding segment's `prompt` and `closing` to the incoming `opening`. On revision, apply `director.request` to the selected segment's existing prompt. Use its neighbors for story context and any matching predecessor stills for a continued opening.
 
 ## When to Use
 
-This skill writes Ref2VA or Hybrid only. If MCP has no references and no keyframes, still write the six-section format from `requirements`. Do not switch prompt grammar.
+This skill writes Ref2VA or Hybrid only. When the clip has no bound references or keyframes, use its brief and keep the six-section format.
 
 ### Mode routing
 
-Apply the Motion Context gate first. If On, `keyframes.first` is absent.
+Apply the Motion Context gate first. If On, omit the first-frame lock. Keep the existing Picture tag numbering for bound inputs.
 
-- **Hybrid** when `keyframes.first` or `keyframes.last` is set (plus any `references`).
-- **Ref2VA** when mixed references are used without a keyframe lock.
+- **Hybrid** when the clip has an active first or last keyframe lock, with any bound references.
+- **Ref2VA** when the clip has no active keyframe lock.
 - Do not invent Hybrid keyframe language on a pure Ref2VA job.
-
-Duration typically 5–15 s. If MCP duration/aspect are null, use 6 seconds and 16:9.
 
 ## Core Rules
 
@@ -34,22 +35,24 @@ Duration typically 5–15 s. If MCP duration/aspect are null, use 6 seconds and 
    overall_soundscape:
    non_diegetic_music:
    ```
-2. Read `references/ref-en.txt` (labels, retention, examples) and `references/base-en.txt` (shot / camera / dialogue / alignment vocabulary). Follow them exactly.
+2. Read `references/ref-en.txt` for labels and retention, and `references/base-en.txt` for shot, camera, dialogue and alignment vocabulary. Adapt their example media tags to this clip's bound inputs.
 3. **Hybrid keyframe handling** (Hybrid only):
-   - Remaining `keyframes.first` / `keyframes.last` after the Motion Context gate are true keyframes. Do not add them to the ordinary reference list (`ref_image` / standalone `<Picture N>`).
+   - Treat the first and last locks that remain after applying the Motion Context gate as keyframes. Describe a keyframe's effect in the lock line. Reserve standalone picture definition rows for ordinary reference images that serve as frame or storyboard anchors.
    - Declare their role in `summary` and `retention_analysis`.
    - Optionally place a short base-style alignment instruction as the very first line before the six sections when a first-frame lock remains (Motion Context Off).
 4. **Reference list is not 1:1 with files.** Apply the decision tree below. Character / identity / costume / style / object images are cited inline inside `<Subject N>` and do not get an independent `<Picture N>` item. Standalone `<Picture N>` only when that image is itself a frame, composition, or storyboard anchor.
-5. **Character count hard limit ≤ 7000.** Soft target for `detailed_description`: 350–500 English words for generation tasks.
-6. **Background music off by default.** Set `non_diegetic_music: N/A` unless `requirements` explicitly requests score or BGM. Diegetic music stays inside `detailed_description`.
-7. Output the finished prompt inside the single markdown fence required by `mcp.md`.
+5. **Complete H3 prompt hard limit ≤ 7000 characters.** In a Director task, apply this independently to each segment's prompt text before JSON escaping. The complete film JSON has the separate UTF-8 byte budget in `director.limits.max_result_utf8_bytes`. Soft target for each prompt's `detailed_description`: 350–500 English words for generation tasks.
+6. **Background music.** Carry any intended score across a continuation. Use the current brief and sound notes for changes. Otherwise use `non_diegetic_music: N/A` unless the brief requests music. Diegetic music stays inside `detailed_description`.
+
+## Clip timing
+
+Write on the full sample clock. Every clip loses its final 17 frames (`motion.tail_trim_frames`), including the first clip and hard cuts. Finish dialogue and required action before the sample end minus 17/24 seconds. Carry the shot's motion and sound through the tail. If a last keyframe is bound, keep its alignment at the sample end.
 
 ## Motion Context gate
 
-Read `references/motion-context.md` only when `motion.present` is true.
+In Prompt, the gate follows `motion.present`. With `false`, a brief asking to continue a story still uses the current clip's own opening and keyframes. In Director, a proposed `transition` of `continuation` turns the gate on even before footage exists. A proposed `cut` turns it off even if a revision includes predecessor stills.
 
-- **Off (default).** Follow the rest of this skill unchanged. Keep first-frame / last-frame lock language on Hybrid jobs. Do not insert an airlock.
-- **On.** Apply `motion-context.md`. Prefix `summary` with a task type that includes `video continuation`. Do not add a standalone subject for the pinned head. The pinned head owns 0.00 — treat `keyframes.first` as absent. `keyframes.last` may stay.
+With the gate on, read `references/motion-context.md` and include `video continuation` in the clip's `summary`. A request to extend a bound reference video can also use that H3 task label. The label alone does not activate a masked hold.
 
 ## Reference-list decision tree (mandatory)
 
@@ -81,32 +84,32 @@ Correct character-photo line:
 Wrong dump-all: extra `<Picture 1> is the reference image of the woman.`
 Wrong strip-all: `<Subject 1> is the young woman with long dark hair...` and no `<Picture 1>`.
 
-List every `references[]` row the local model will receive, including pure video and audio. Video is inspected only as stills; audio is notes only. Still assign `<Video N>` / `<Audio N>` when the decision tree requires a label, because those files reach the local model.
+Account for every reference the local model will receive for this clip, including bound video, bound audio and any included video soundtrack. Handle its first and last frames under the Hybrid keyframe rules. Inspect videos through their attached stills and use written notes for sound.
 
 ### Numbering and later sections
 
-- Number `<Picture N>` / `<Video N>` / `<Audio N>` in the order the source assets are used as citations, even when they have no standalone line.
+- The numeric examples illustrate H3 syntax. In Prompt, cite the actual Picture, Video and Audio slots of the clip's inputs, even if the second input appears first in the story. In Director, cite the stable library ID of the bound source, for example `<Picture:umbrella>`, `<Video:platform>`, or `<Audio:platform>` for that video's included soundtrack. In both workflows, describe a keyframe by role when it has no Picture slot. Keep `<Subject N>` and speaker IDs local to the prompt.
 - `retention_analysis` gets one line per standalone label defined in `subject_definitions` (plus the Hybrid keyframe lock line). Do not add retention rows for pictures/videos that exist only as inline citations.
 - `summary` and `detailed_description` refer to people/objects/places as `<Subject N>`. Mention `<Picture N>` there only when that picture is a real frame/composition/storyboard anchor.
-- Never invent labels for Hybrid keyframes. Never invent a label for a Motion Context pinned head.
+- Never invent labels for Hybrid keyframes. Never invent a label for a masked head.
 
 ## Workflow
 
 1. **Parse assets and roles**
-   - Call `get_context`. Apply the Motion Context gate. If Off, ignore those fields. If On, `keyframes.first` is absent — do not inspect that image.
+   - Apply the Motion Context gate. Use the bound first frame normally on a cut. On a continuation, the held opening supersedes the first-frame lock.
    - Route Ref2VA vs Hybrid from remaining keyframes.
    - Inspect attached keyframe images that are still in use, reference images, and video stills using their asset IDs and matching notes.
    - Map remaining Hybrid first/last as true keyframes (outside the reference list).
-   - Map remaining `references` with the decision tree. Do not dump every file and do not strip source keywords.
+   - Apply the decision tree to the clip's bound references and their roles.
    - Note duration and aspect.
 
-2. **Director pass**
-   - If `requirements` is a one-liner or otherwise thin, invent the complete clip story (setting, blocking, narrative arc, and the motion the references enable) that fills the full sample duration, consistent with the sentence, remaining keyframes, and references.
+2. **Plan the shots within this clip**
+   - Fill open details in the clip's brief with setting, blocking, emotional beats and physical action for its sample duration. Keep the segment's assigned story and scope when writing for Director.
    - If the user already specified beats, dialogue, positions, or a shot list, keep that story. Expand it onto the clock; do not replace it with a different plot.
    - Design 1–N shots that fill the full sample duration with concrete change.
    - Decide retention strength (fully_preserved, partially_preserved, attribute_transfer, weak_reference, fully_copy, etc.).
    - For motion-reference videos, extract useful action or camera path from the stills; do not copy the entire source timeline unless the task is video editing / continuation.
-   - If Motion Context is On, Shot 1 continues the previous closing state, including unfinished motion and sound at the same speed. New plot and dialogue start after the airlock. Write times on the sample clock. Do not plan a first-frame lock.
+   - If Motion Context is On, Shot 1 continues the observed or planned predecessor's closing state, including the direction and speed of unfinished motion. Carry the described audio across the join unless the brief explicitly changes it. Put new beats after the matched opening and new dialogue after the carried sound. Write times on the sample clock. Do not plan a first-frame lock.
 
 3. **Write the sections**
 
@@ -122,7 +125,7 @@ List every `references[]` row the local model will receive, including pure video
 
    **retention_analysis** — one line per standalone label, plus a Hybrid lock line for each still-active keyframe:
    `The first frame is fully locked at 0.00s as the opening keyframe (composition, identity, lighting, style).`
-   Do not write a first-frame lock line when Motion Context is On. Keep a last-frame lock line only when `keyframes.last` is still in use.
+   On a continuation, omit the first-frame lock line. Keep a last-frame lock line when the clip has an active last keyframe.
 
    **detailed_description**
    - 1–2 English sentences of overall style first.
@@ -132,32 +135,32 @@ List every `references[]` row the local model will receive, including pure video
    - Make every shot concrete: composition, subject, environment, lighting, actions, camera, current sound, keyframe and reference activation points.
    - Aim for 350–500 words on pure generation tasks.
 
-   **overall_soundscape** — 1–4 continuous sentences of ambient + physical + non-verbal human sound. Cite `<Audio N>` if an ambience layer is copied. Do not claim to have listened.
+   **overall_soundscape** — 1–4 continuous sentences of ambient + physical + non-verbal human sound. Cite the clip's bound Audio tag if an ambience layer is copied. Do not claim to have listened.
 
-   **non_diegetic_music** — N/A or a concrete instrumental description. Cite `<Audio N>` if a score is reused.
+   **non_diegetic_music** — N/A or a concrete instrumental description. Cite the bound Audio tag when the score uses that audio reference or included video soundtrack.
 
 4. **Final checks**
    - All standalone labels appear consistently later.
    - Identity/style/object source images are cited inline and do not have their own definition or retention line.
    - No dump-all picture list. No strip-all missing source keywords.
-   - First-frame Hybrid locking is stated in summary / retention only when Motion Context is Off. Last-frame locking is stated when `keyframes.last` is still in use. First/last frames still have no `<Picture N>` label.
+   - State each active Hybrid lock in summary and retention. A tagged keyframe keeps its assigned Picture tag, including when the masked opening supersedes its first-frame lock. Keep keyframes out of standalone picture definition rows.
    - Timing never exceeds the sample duration (sample clock if Motion Context is On).
    - Readable on-screen text is spelled out in double quotes.
 
 5. **Output**
-   - Emit only the (optional alignment line +) six sections inside the markdown fence from `mcp.md`.
+   - Place the optional alignment line and the six sections in the response format specified for this task.
 
 ## Practical Optimizations
 
-- Never put Hybrid first/last keyframes into the reference list. On a Motion Context continuation clip, treat first as empty; the pinned head already owns those frames.
+- Never put Hybrid first/last keyframes into the reference list. On a Motion Context continuation clip, treat first as empty; the masked head owns those frames.
 - When a still-active first-frame lock or an identity image carries look and composition, declare the lock or subject once, then move the action forward.
-- Prefer hard cuts. Soft transitions only when the user asks.
+- Within a clip, prefer hard camera cuts over dissolves unless requested. A cut between shots inside the prompt leaves the segment's transition intact.
 - Always keep the storyboard continuous; empty seconds produce model hallucination.
-- **LoRA trigger words**: when `trigger_words` is nonempty, place it at the very start of `detailed_description` (right after the colon or as the first tokens before style / `[Shot 1]`).
+- Place any LoRA trigger words explicitly supplied for this clip at the very start of `detailed_description` (immediately after the colon or as the first tokens before style / `[Shot 1]`).
 
 ## Reference
 
-- MCP input and output: `references/mcp.md`
+- Prompt Workbench input and output: `references/mcp.md`
 - Official Ref2VA rules, label system, retention markers, and example: `references/ref-en.txt`
 - Official base / keyframe alignment vocabulary and shared shot rules: `references/base-en.txt`
 - Distilled production tips: `references/practical-tips.md`

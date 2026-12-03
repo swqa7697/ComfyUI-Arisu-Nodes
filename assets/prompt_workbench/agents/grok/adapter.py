@@ -5,10 +5,10 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from contract import INPUTS, POLICY_REVISION, contained_file, read_text
-from events import EventValidationError
+from events import EventValidationError, ProviderResultError, failure_reason
 from gate import authorize
 from process import rpc, run
 
@@ -16,6 +16,11 @@ from agents.grok.hook import normalize
 
 BASIC = ("low", "medium", "high")
 PROMPT_LIMIT = 384 * 1024 * 1024
+
+
+def _valid_window(value: Any) -> bool:
+    # Token counts must survive JSON round trips through the browser exactly.
+    return type(value) is int and 0 < value <= 2**53 - 1
 
 
 def inspect() -> Dict[str, Any]:
@@ -70,11 +75,16 @@ def inspect() -> Dict[str, Any]:
             meta = item.get("_meta", {})
             efforts = meta.get("supportedReasoningEfforts", meta.get("reasoningEfforts", []))
             efforts = [e.get("value", e.get("id")) if isinstance(e, dict) else e for e in efforts]
+            default_window = meta.get("totalContextTokens")
+            choices = meta.get("contextWindows")
+            windows = list(dict.fromkeys(w for w in choices if _valid_window(w))) if isinstance(choices, list) else []
             models.append(
                 {
                     "id": item["modelId"],
                     "name": item.get("name", item["modelId"]),
                     "efforts": [e for e in BASIC if e in efforts],
+                    "default_context_window": default_window if _valid_window(default_window) else None,
+                    "context_windows": windows,
                     "default": item["modelId"] == data.get("currentModelId"),
                 }
             )
@@ -115,7 +125,15 @@ def write_prompt(path: Path, prompt: str, assets: List[Dict[str, Any]]):
         raise
 
 
-def command(model: str, effort: str, prompt: str, assets: List[Dict[str, Any]]) -> List[str]:
+def command(model: str, effort: str, prompt: str, assets: List[Dict[str, Any]], context_window: Optional[int] = None) -> List[str]:
+    if context_window is not None:
+        if not _valid_window(context_window):
+            raise ValueError("invalid Grok context window")
+        # Headless Grok reads this defaults layer from its disposable home; remote
+        # sync stays disabled and the image-owned user and system policies take precedence.
+        key = json.dumps(model, ensure_ascii=False).replace("\x7f", "\\u007f")
+        with Path("/home/agent/.grok/managed_config.toml").open("x", encoding="utf-8") as config:
+            config.write(f"[model.{key}]\ncontext_window = {context_window}\n")
     prompt_file = Path("/tmp/workbench-prompt.json")
     # File input avoids ARG_MAX; reserve 128 MiB of /tmp for other CLI files.
     write_prompt(prompt_file, prompt, assets)
@@ -188,7 +206,7 @@ def _content(value: Dict[str, Any]) -> List[Dict[str, Any]]:
     return content
 
 
-def _assistant(content: List[Dict[str, Any]]) -> str:
+def _assistant(content: List[Dict[str, Any]]):
     for block in content:
         kind = block["type"]
         if kind == "tool_use":
@@ -203,7 +221,6 @@ def _assistant(content: List[Dict[str, Any]]) -> str:
                 raise EventValidationError("Grok malformed assistant text")
         else:
             raise EventValidationError("Grok unsupported assistant content")
-    return "\n".join(block["text"] for block in content if block["type"] == "text")
 
 
 def _tool_results(content: List[Dict[str, Any]]):
@@ -224,6 +241,27 @@ def _tool_results(content: List[Dict[str, Any]]):
             for item in result
         ):
             raise EventValidationError("Grok malformed tool result content")
+
+
+def check_large_tool_result(event: Dict[str, Any], wire_bytes: int, envelope_limit: int):
+    """Allow extra wire bytes only for the text of a successful tool result."""
+    if event.get("type") != "user":
+        raise EventValidationError("agent event exceeds limit")
+    content = _content(event)
+    _tool_results(content)
+    for block in content:
+        result = block.get("content")
+        if isinstance(result, str):
+            texts = [result]
+        elif isinstance(result, list) and all(item["type"] == "text" for item in result):
+            texts = [item["text"] for item in result]
+        else:
+            raise EventValidationError("agent event exceeds limit")
+        # Grok emits UTF-8 JSON. Exclude just the escaped string contents,
+        # leaving the quotes, metadata and whitespace under the ordinary limit.
+        wire_bytes -= sum(len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2 for text in texts)
+    if wire_bytes > envelope_limit:
+        raise EventValidationError("agent event exceeds limit")
 
 
 def _partial(value: Dict[str, Any]):
@@ -269,28 +307,56 @@ def _partial(value: Dict[str, Any]):
         raise EventValidationError("Grok unsupported partial event")
 
 
-def event(value: Dict[str, Any]) -> str:
-    """Validate recognized events without treating extra metadata as actions."""
+def _result(value: Dict[str, Any]) -> str:
+    """Read the terminal status without treating a partial answer as a successful result."""
+    subtype = value.get("subtype")
+    stop = value.get("stop_reason")
+    failed = value.get("is_error", False)
+    result = value.get("result", "")
+    if not isinstance(failed, bool) or (result is not None and not isinstance(result, str)):
+        raise EventValidationError("Grok malformed generation result")
+    # A turn limit can carry the same stop reason as a cancellation.
+    if subtype == "error_max_turns":
+        raise ProviderResultError("turn_limit")
+    if subtype == "error_max_structured_output_retries":
+        raise ProviderResultError("structured_output")
+    if stop in ("max_tokens", "max_output_tokens"):
+        raise ProviderResultError("token_limit")
+    if stop in ("refusal", "cancelled"):
+        raise ProviderResultError(stop)
+    if not failed and subtype in (None, "success"):
+        # Older success frames carried the final answer in text. An explicit
+        # result, including an empty string, takes precedence.
+        result = value.get("result", value.get("text", ""))
+        if not isinstance(result, str):
+            raise EventValidationError("Grok malformed generation result")
+        return result
+    # Grok puts service errors in errors[], sometimes without the HTTP status.
+    # These strings may quote private inputs. Export only a fixed reason code.
+    errors = value.get("errors")
+    detail = "\n".join(item[:2048] for item in errors[:8] if isinstance(item, str)) if isinstance(errors, list) else ""
+    raise ProviderResultError(failure_reason(value, detail))
+
+
+def event(value: Dict[str, Any]) -> Optional[str]:
+    """Validate streamed activity and take the answer from the terminal result."""
     kind = value.get("type")
     if not isinstance(kind, str):
         raise EventValidationError("Grok malformed event type")
     if kind == "system" and value.get("subtype") == "init":
         _startup(value)
-        return ""
+        return None
     if kind == "stream_event":
         _partial(value)
-        return ""
+        return None
     if kind == "assistant":
-        return _assistant(_content(value))
+        _assistant(_content(value))
+        return None
     if kind == "user":
         _tool_results(_content(value))
-        return ""
+        return None
     if kind == "result":
-        if not isinstance(value.get("is_error", False), bool) or not isinstance(value.get("result", ""), str):
-            raise EventValidationError("Grok malformed generation result")
-        if value.get("is_error") or value.get("subtype") not in (None, "success"):
-            raise EventValidationError("Grok generation failed")
-        return value.get("result", "")
+        return _result(value)
     raise EventValidationError("Grok unsupported event")
 
 

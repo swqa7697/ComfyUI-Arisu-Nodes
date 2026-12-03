@@ -31,6 +31,8 @@ def test_resource_routes_browse_probe_ranges_and_reject_untrusted_inputs(tmp_pat
     monkeypatch.setattr(routes, "roots", lambda: {"input": str(root), "external": str(root)})
     monkeypatch.setattr(routes.folder_paths, "temp_directory", str(tmp_path / "temp"))
 
+    monkeypatch.setattr(routes.folder_paths, "output_directory", str(tmp_path / "output"))
+
     async def run():
         app = web.Application()
         table = web.RouteTableDef()
@@ -43,6 +45,61 @@ def test_resource_routes_browse_probe_ranges_and_reject_untrusted_inputs(tmp_pat
             # Browse draws a poster for videos and a waveform tile for audio, so the listing tells them apart.
             assert data["kinds"] == {"image.png": "image", "movie.mkv": "video", "sound.wav": "audio"}
             assert data["dirs"] == ["nested"] and data["parent"] is None
+            # Resolve one project for both savers before either creates a render directory.
+            project_endpoint = "/arisu/resources/director-project"
+            film = {"aspect_ratio": "1:1 (Square)", "megapixels": "1"}
+            prefix = "films\\night shoot//%width%x%height%/%second%/"
+            response = await client.get(project_endpoint, params={**film, "project": prefix})
+            resolved = (await response.json())["project"]
+            parent, second = resolved.rsplit("/", 1)
+            assert parent == "films/night shoot/1024x1024" and len(second) == 2 and 0 <= int(second) <= 59
+            assert await (await client.get(project_endpoint, params={**film, "project": " "})).json() == {"project": ""}
+            assert not (tmp_path / "output").exists()
+            for invalid in (
+                {"project": "../sibling"},
+                {"project": "/absolute"},
+                {"aspect_ratio": "invalid"},
+                {"megapixels": "nan"},
+                {"megapixels": "inf"},
+                {"megapixels": "17"},
+            ):
+                assert (await client.get(project_endpoint, params={**film, **invalid})).status == 400, invalid
+            # Resuming a Director sequence requires the exact video and Motion Context latent.
+            take = "552564c1-1999-442e-a016-c1965b957d62"
+            directory = tmp_path / "output" / "arisu_director" / take
+            directory.mkdir(parents=True)
+            (tmp_path / "output" / "elsewhere").symlink_to(root, target_is_directory=True)
+            assert (await client.get(project_endpoint, params={**film, "project": "elsewhere"})).status == 400
+            params = {"take": take, "video": "clip_00001_.mp4"}
+            latent = directory / "clip_00001.safetensors"
+            latent.write_bytes(b"latent")
+            endpoint = "/arisu/resources/director-take"
+            assert await (await client.get(endpoint, params=params)).json() == {}
+            video = directory / params["video"]
+            video.write_bytes(b"render")
+            files = await (await client.get(endpoint, params=params)).json()
+            assert files == {"video": True, "latent": True}
+            video.write_bytes(b"another take")
+            assert (await (await client.get(endpoint, params=params)).json()) == files
+            # A project keeps its takes under <project>/director/<take>, with whatever counter the saver claimed.
+            project = {"take": take, "video": "clip_00002_.mp4", "project": "films/night shoot"}
+            staged = tmp_path / "output" / "films" / "night shoot" / "director" / take
+            staged.mkdir(parents=True)
+            (staged / "clip_00002_.mp4").write_bytes(b"render")
+            (staged / "clip_00001.safetensors").write_bytes(b"latent")
+            assert set(await (await client.get(endpoint, params=project)).json()) == {"video", "latent"}
+            # Both video savers share the same Motion Context latent.
+            (staged / "clip.mp4").write_bytes(b"render")
+            unnumbered = {**project, "video": "clip.mp4"}
+            assert await (await client.get(endpoint, params=unnumbered)).json() == files
+            (staged / "clip_00001.safetensors").unlink()
+            for source in (project, unnumbered):
+                assert await (await client.get(endpoint, params=source)).json() == {"video": True}
+            assert (await client.get(endpoint, params={**project, "project": "../films"})).status == 400
+            latent.unlink()
+            latent.symlink_to(outside)
+            assert (await client.get(endpoint, params=params)).status == 400
+            assert (await client.get(endpoint, params={**params, "take": "../outside"})).status == 400
             # Studio reopens Browse at the last reference's file path, which lists its containing directory.
             response = await client.get("/arisu/resources/browse", params={"root": "external", "path": "sound.wav"})
             assert response.status == 200

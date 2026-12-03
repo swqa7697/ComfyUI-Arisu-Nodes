@@ -12,11 +12,13 @@ from typing import Any, Dict
 
 import pytest
 import torch
+from comfy.nested_tensor import NestedTensor
 from PIL import Image
+from safetensors.torch import save_file
 
-from src.arisu_nodes.minimax_h3 import media, nodes, workbench
+from src.arisu_nodes.common.media import MediaRef, revision_for
+from src.arisu_nodes.minimax_h3 import media, nodes, workbench, workbench_execution
 from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, workbench_options
-from src.arisu_nodes.minimax_h3.media import revision_for
 from src.arisu_nodes.minimax_h3.workbench import Generation, Workbench, job_context, skill_catalog
 from src.arisu_nodes.minimax_h3.workbench_media import stage
 from tests.support.media import make_audio, make_av, make_video
@@ -31,7 +33,6 @@ def inputs(**kwargs: Any) -> Dict[str, Any]:
         "skill": "bundled:with-ref",
         "context_length": "22",
         "audio_context_length": 24,
-        "motion_notes": "",
         "reference_notes": "{}",
         "trigger_words": "",
         "requirements": "",
@@ -48,17 +49,22 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
 
     class Vae:
         calls = 0
-        length = 22
 
         def decode(self, latent: torch.Tensor) -> torch.Tensor:
             self.calls += 1
-            steps = 2 + ((self.length - 5) // 17) * 5
-            assert latent.shape == (1, 1, steps, 2, 2)
-            assert latent[0, 0, 0, 0, 0] == 22 - steps
-            return torch.linspace(0, 1, self.length)[:, None, None, None].expand(self.length, 4, 4, 3).unsqueeze(0)
+            steps = latent.shape[2]
+            start = int(latent[0, 0, 0, 0, 0])
+            assert steps <= 37 and start % 5 == 0
+            length = (steps - 2) // 5 * 17 + 5
+            # Encode the position in the previous clip as a grayscale pixel.
+            pixels = (torch.arange(length) + start // 5 * 17) / 255
+            return pixels[:, None, None, None].expand(length, 4, 4, 3).unsqueeze(0)
+
+    def source(steps: int) -> Dict[str, Any]:
+        return {"samples": [torch.arange(steps).view(1, 1, steps, 1, 1).expand(1, 1, steps, 2, 2), object()]}
 
     vae = Vae()
-    latent = {"samples": [torch.arange(22).view(1, 1, 22, 1, 1).expand(1, 1, 22, 2, 2), object()]}
+    latent = source(57)  # 192 decoded frames.
     # Ordinary execution never asks for dependencies or decodes even supplied tensors.
     assert node.check_lazy_status() == []
     assert node.execute(**inputs(context_latent=latent, vae=vae)).result == ("original prompt",)
@@ -71,7 +77,7 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
             identifier,
             "w",
             "workflow",
-            {"context_length": length},
+            workbench_options({"context_length": length}),
             {},
             directory,
             {"w": {"inputs": {"context_latent": ["l", 0], "vae": ["v", 0]}}, "l": {"class_type": "loader", "inputs": {}}},
@@ -80,37 +86,94 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
         return value
 
     first = job("first")
+    settings = VideoSettings(128, 128, 192, "1:1 (Square)")
     assert node.check_lazy_status(prepare_job="first", context_latent=None) == ["context_latent"]
-    node.execute(**inputs(prepare_job="first", context_latent=None))
+    node.execute(**inputs(prepare_job="first", context_latent=None, video_settings=settings))
     assert first.prepared.is_set() and not first.motion and vae.calls == 0
+    first_clock = job_context(first, [], ResourceBundle())["motion"]
+    assert not first_clock["present"] and first_clock["tail_trim_frames"] == 17 and "previous_prompt" not in first_clock
+    assert (first_clock["context_length"], first_clock["audio_context_length"]) == (0, 0)
+    assert first_clock["delivered_duration_seconds"] == (192 - 17) / 24
     with pytest.raises(ValueError, match="expired"):
         node.execute(**inputs(prepare_job="first"))
+
+    def saved_take(job: Generation, context: Dict[str, Any], **metadata: str):
+        path = tmp_path / "clip_00001.safetensors"
+        save_file({"video": context["samples"][0].contiguous(), "audio": torch.zeros(1)}, str(path), metadata=metadata)
+        job.cpu_context = True
+        job.roots = {"input": str(tmp_path)}
+        job.motion_source = MediaRef("input", path.name, revision_for(path.stat()))
+        job.settings = settings
+
+    monkeypatch.setattr(workbench_execution, "vae_identity", lambda job: job.vae_revision)
     continued = job("continued")
+    saved_take(continued, latent, prompt="She reaches for the handle.")
     assert "vae" in node.check_lazy_status(prepare_job="continued", context_latent=latent)
-    node.execute(**inputs(prepare_job="continued", context_latent=latent, vae=vae))
-    assert vae.calls == 1 and len(continued.motion) == 4
-    with Image.open(continued.directory / continued.motion[0]["file"]) as image:
-        assert image.getpixel((0, 0)) == (0, 0, 0)
-    with Image.open(continued.directory / continued.motion[-1]["file"]) as image:
-        assert image.getpixel((0, 0)) == (255, 255, 255)
-    repeated = job("repeated")
+    node.execute(**inputs(prepare_job="continued", context_latent=latent, vae=vae, video_settings=settings))
+    assert vae.calls == 1 and len(continued.motion) == 10
+    for index, asset in enumerate(continued.motion):
+        with Image.open(continued.directory / asset["file"]) as image:
+            assert image.getpixel((0, 0)) == (66 + 12 * index,) * 3
+        assert asset["sequence_index"] == index and asset["timestamp"] == index / 2
+    repeated = job("repeated", 5)
     fresh_vae = Vae()
-    node.execute(**inputs(prepare_job="repeated", context_latent=latent, vae=fresh_vae))
-    assert len(repeated.motion) == 4 and fresh_vae.calls == 0 and vae.calls == 1
+    # A re-roll with the same visible tail can reuse the stills but has its own saved text.
+    saved_take(repeated, latent, prompt="她的手搭上门把。")
+    stock = {"samples": NestedTensor((latent["samples"][0], torch.zeros(1)))}
+    node.execute(**inputs(prepare_job="repeated", context_latent=stock, vae=fresh_vae))
+    assert repeated.motion == continued.motion and fresh_vae.calls == 0 and vae.calls == 1
+    clock = job_context(continued, continued.motion, ResourceBundle())["motion"]
+    assert clock["previous_prompt"] == "She reaches for the handle."
+    assert (clock["hold"], clock["context_length"], clock["audio_context_length"]) == ("masked", 22, 39)
+    assert job_context(repeated, repeated.motion, ResourceBundle())["motion"]["previous_prompt"] == "她的手搭上门把。"
+    assert clock["delivered_duration_seconds"] == (192 - 22 - 17) / 24 and len(clock["stills"]) == 10
+    continued.settings = replace(settings, length=73)
+    with pytest.raises(ValueError, match="at least 90 sampled frames"):
+        job_context(continued, continued.motion, ResourceBundle())
+    # Re-saving the same short latent with a different trim may change the visible stills.
+    # The last frame remains at pixel 72; with a 22-frame head the first two stills belong to the previous clip.
+    short_latent = source(27)
+    for head, expected_first, count in ((0, 0, 7), (22, 24, 5)):
+        short = job(f"short-{head}", 22)
+        saved_take(short, short_latent, pin_frames=str(head))
+        node.execute(**inputs(prepare_job=short.id, context_latent=short_latent, vae=vae))
+        assert len(short.motion) == count and short.previous_prompt is None
+        with Image.open(short.directory / short.motion[0]["file"]) as image:
+            assert image.getpixel((0, 0)) == (expected_first,) * 3
     revised = job("revised-weights")
     revised.vae_revision = "updated-model"
     node.execute(**inputs(prepare_job=revised.id, context_latent=latent, vae=fresh_vae))
     assert fresh_vae.calls == 1
-    for length, count in ((5, 2), (39, 6), (56, 8)):
-        vae.length = length
-        selected = job("motion-" + str(length), length)
-        node.execute(**inputs(prepare_job=selected.id, context_latent=latent, vae=vae))
-        assert len(selected.motion) == count
-        assert selected.motion[0]["timestamp"] == 0 and selected.motion[-1]["timestamp"] == (length - 1) / 24
-    malformed = job("malformed")
-    with pytest.raises(ValueError, match="short|phase"):
-        node.execute(**inputs(prepare_job="malformed", context_latent={"samples": [torch.zeros(1, 1, 2, 2, 2)]}, vae=vae))
-    assert malformed.error and malformed.preparation_done.is_set()
+    for steps, window, expected in ((7, 5, [4]), (12, 22, [9, 21]), (37, 56, list(range(10, 107, 12)))):
+        selected = job("motion-" + str(steps), window)
+        node.execute(**inputs(prepare_job=selected.id, context_latent=source(steps), vae=vae))
+        assert len(selected.motion) == len(expected)
+        for index, asset in enumerate(selected.motion):
+            with Image.open(selected.directory / asset["file"]) as image:
+                assert image.getpixel((0, 0)) == (expected[index],) * 3
+            assert asset["timestamp"] == index / 2
+
+    def fail_decode(_latent: torch.Tensor):
+        raise RuntimeError("incompatible decoder")
+
+    for name, context, decoder in (
+        ("phase", source(3), vae),
+        ("after trimming", source(2), vae),
+        ("masked hold", source(7), vae),
+        ("decode", source(17), SimpleNamespace(decode=fail_decode)),
+        ("shape", source(17), SimpleNamespace(decode=lambda _latent: torch.zeros(1))),
+    ):
+        failed = job(name)
+        with pytest.raises(ValueError, match=name):
+            node.execute(**inputs(prepare_job=name, context_latent=context, vae=decoder))
+        assert name in failed.error and failed.preparation_done.is_set() and not failed.motion
+        assert not any(failed.directory.iterdir())
+    with monkeypatch.context() as local:
+        local.setattr(workbench, "CACHE_LIMIT", 1)
+        full = job("full-cache")
+        with pytest.raises(ValueError, match="capacity"):
+            node.execute(**inputs(prepare_job=full.id, context_latent=source(57), vae=vae))
+        assert full.error and full.preparation_done.is_set()
     owner.release("workflow")
     assert all(value.cancelled.is_set() for value in owner.jobs.values()) and not owner.cache
 
@@ -165,7 +228,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
             assert still.getpixel((0, 0))[0] == 12
         with Image.open(destination / stills[-1]["file"]) as still:
             assert still.getpixel((0, 0))[0] == 35
-        assert stills[0]["timestamp"] == 0 and stills[-1]["source_timestamp"] < 1.5
+        assert stills[0]["timestamp"] == 0 and stills[-1]["timestamp"] < 1.0
         assert [asset["sequence_index"] for asset in stills] == list(range(8))
 
     # Presentation timestamps, short intervals and exclusive endpoints determine samples.
@@ -176,9 +239,22 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         destination.mkdir()
         selected = replace(video, path=variable.name, clip=clip, revision=revision_for(variable.stat()))
         sampled = stage({**payload, "directory": str(destination), "resources": [{"role": "reference", "item": selected.__dict__}]})
-        stamps = [asset["source_timestamp"] for asset in sampled]
+        stamps = [asset["timestamp"] for asset in sampled]
         assert stamps == sorted(set(stamps)) and len(stamps) <= 8
-        assert stamps[0] == 0.1 and stamps[-1] == (1.6 if number == 0 else 0.1)
+        assert stamps[0] == 0 and stamps[-1] == (1.5 if number == 0 else 0)
+        with Image.open(destination / sampled[0]["file"]) as first:
+            assert first.getpixel((0, 0))[0] == 1
+
+    # A declared duration can exceed the decoded timeline. More than one missing
+    # native tick at EOF still fails even if the header admits the whole clip.
+    with monkeypatch.context() as patches:
+        duration = media.stream_duration
+        patches.setattr(media, "stream_duration", lambda *args, **kwargs: duration(*args, **kwargs) + 0.02)
+        destination = tmp_path / "incomplete"
+        destination.mkdir()
+        selected = replace(video, clip=(0, 2.02))
+        with pytest.raises(ValueError, match="incomplete coverage"):
+            stage({**payload, "directory": str(destination), "resources": [{"role": "reference", "item": selected.__dict__}]})
 
     # Cap only oversized pixels, preserve alpha, and retain lossless small pixels.
     for number, size in enumerate(((39, 17), (4000, 20), (5000, 100))):
@@ -252,6 +328,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     assert "custom:director" in skill_catalog(user)
     (custom / "escape").symlink_to(outside)
     assert "custom:director" not in skill_catalog(user)
+    (custom / "escape").unlink()
 
     owner = Workbench(user, tmp_path / "jobs")
     owner.temp.mkdir()
@@ -286,38 +363,56 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     monkeypatch.setattr(workbench.subprocess, "Popen", isolated)
     ready = {"docker": True, "agents": {"codex": {"ready": True, "selection": {"model": "test", "effort": "medium"}}}}
     monkeypatch.setattr(owner.agents, "status", lambda: ready)
+    monkeypatch.setattr(owner.agents, "require_current_image", lambda agent: None)
 
     clock = [1000.0]
     monkeypatch.setattr(
         workbench, "time", SimpleNamespace(monotonic=lambda: clock[0], time=workbench.time.time, sleep=workbench.time.sleep)
     )
 
-    def generated(agent: str, directory: Path, skill: Path, *args: Any) -> str:
+    def generated(agent: str, directory: Path, skill: Path, selection: Dict[str, Any], cancelled: threading.Event, deadline: float) -> str:
         assert prepared_job.public()["generation_elapsed_ms"] == 0
         clock[0] += 42.25
         assert prepared_job.public()["generation_elapsed_ms"] == 42250
         clock[0] += 35.75
-        if index == 2:
+        if index == 1:
             raise ValueError("provider failed")
+        if index == 2:
+            cancelled.set()
         if index == 3:
-            prepared_job.cancelled.set()
+            raise TimeoutError("Docker operation timed out")
+        if index == 4:
+            # A 59-minute generation succeeds even after 90 seconds of preparation.
+            clock[0] += 59 * 60 - 78
+            assert clock[0] < deadline <= clock[0] + 60
         context = json.loads((directory / "context.json").read_text())
+        assert (
+            context["workbench"] == "prompt"
+            and "director" not in context
+            and context["duration_seconds"] == (124 / 24 if index == 0 else None)
+        )
         assert context["version"] == 3 and context["keyframes"] == {"first": None, "last": None}
         assert context["motion"]["present"] is False and context["motion"]["stills"] == []
+        assert context["motion"].keys().isdisjoint({"notes", "audio_notes", "audio_continuity", "previous_prompt"})
         assert context["references"][0]["note"] == ("red coat" if index == 0 else "blue coat")
         assert context["assets"][0]["note"] == context["references"][0]["note"]
         assert context["assets"][0]["attachment_index"] == 1
         assert context["references"][0]["inspect"]["type"] == "image"
+        assert "selected_crop" not in context["references"][0]
         assert context["assets"][0]["id"] in context["references"][0]["inspect"]["asset_ids"]
         with Image.open(directory / context["assets"][0]["file"]) as prepared:
             assert prepared.size == (8, 6)
-        assert (skill / "SKILL.md").is_file()
+        assert (skill / "SKILL.md").read_bytes() == (custom / "SKILL.md").read_bytes()
         return "```markdown\nA red coat in the rain.\n```"
 
     monkeypatch.setattr(owner.agents, "generate", generated)
-    for index in range(4):
+    for index, expected_state in enumerate(("complete", "failed", "cancelled", "failed", "complete")):
         options = workbench_options(
-            {"source_id": "studio", "reference_notes": {"studio:ref:input:reference.png": "red coat" if index == 0 else "blue coat"}}
+            {
+                "source_id": "studio",
+                "skill": "custom:director",
+                "reference_notes": {"studio:ref:input:reference.png": "red coat" if index == 0 else "blue coat"},
+            }
         )
         prepared_job = owner.create("w", "active", options, {"w": {"inputs": {}}})
         clock[0] += 90
@@ -370,11 +465,13 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         else:
             prepared_job.prepared.set()
         owner.execute(prepared_job)
-        assert prepared_job.state == ("failed" if index == 2 else "cancelled" if index == 3 else "complete")
-        if index < 2:
+        assert prepared_job.state == expected_state, prepared_job.error
+        if expected_state == "complete":
             assert prepared_job.draft == "A red coat in the rain."
+        if index == 3:
+            assert "timed out" in prepared_job.error.lower() and "60 minutes" in prepared_job.error
         clock[0] += 120
-        assert prepared_job.public()["generation_elapsed_ms"] == 78000
+        assert prepared_job.public()["generation_elapsed_ms"] == (59 * 60 * 1000 if index == 4 else 78000)
         assert not prepared_job.directory.exists() and not owner.agents.guard.locked()
         if index == 0:
 
@@ -384,11 +481,40 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
             monkeypatch.setattr(workbench.subprocess, "Popen", unexpected_worker)
     assert len(owner.cache) == 1 and image_path.read_bytes() == original
     assert not marker.exists()
+
+    # A long job's review window starts when the draft is ready.
+    clock[0] += 30 * 60 - 120 - 1
+    owner.reap()
+    assert owner.get(prepared_job.id).public()["draft"] == "A red coat in the rain."
+    clock[0] += 2
+    owner.reap()
+    with pytest.raises(ValueError, match="unavailable"):
+        owner.get(prepared_job.id)
+
+    # If final staging exhausts the preparation window or is cancelled, Docker must never start.
+    with monkeypatch.context() as handoff:
+        handoff.setattr(workbench.subprocess, "Popen", isolated)
+        handoff.setattr(owner.agents, "generate", lambda *args: pytest.fail("started Docker after preparation stopped"))
+        for cancel in (False, True):
+            pending = owner.create("w", "active", {}, {"w": {"inputs": {}}})
+            pending.prepared.set()
+
+            def finish_staging(cancel: bool = cancel, pending: Generation = pending):
+                if cancel:
+                    pending.cancelled.set()
+                else:
+                    clock[0] += 601
+
+            handoff.setattr(owner, "enforce_budget", finish_staging)
+            owner.execute(pending)
+            assert pending.state == ("cancelled" if cancel else "failed")
+            assert ("cancelled" if cancel else "timed out") in pending.error.lower()
+            assert pending.public()["generation_elapsed_ms"] is None and not owner.agents.guard.locked()
     grouped_job = Generation(
         "grouped",
         "w",
         "active",
-        workbench_options({"source_id": "studio", "motion_notes": "camera still pushing"}),
+        workbench_options({"source_id": "studio", "frame_picture_tags": "after_refs"}),
         {},
         owner.temp,
         {},
@@ -411,31 +537,36 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         }
     )
     owner.cache_motion(grouped_job, "mixed-motion", [Image.new("RGB", (16, 16), "blue") for _ in range(4)])
+    grouped_job.previous_prompt = "她伸手去开门。\nThe piano continues."
     grouped_job.options["source_id"] = "studio"
     grouped_job.options["reference_notes"] = {
         "studio:ref:input:reference.png": "red coat",
         "studio:video:input:clip.mkv": "slow camera",
         "studio:second-video:input:clip.mkv": "fast camera",
     }
-    grouped = job_context(
-        grouped_job, mixed_assets + grouped_job.motion, ResourceBundle(first=first_image, images=(image,), videos=(video, second_video))
-    )
+    grouped_resources = ResourceBundle(first=first_image, images=(image,), videos=(video, second_video), audios=(sound,))
+    # The Hybrid consuming the prompt may have different settings from the Workbench's inputs.
+    grouped_job.settings = replace(grouped_job.settings, frame_picture_tags="before_refs")
+    grouped = job_context(grouped_job, mixed_assets + grouped_job.motion, grouped_resources)
+    assert grouped["frame_picture_tags"] == "after_refs"
     (mixed / "context.json").write_text(json.dumps(grouped))
     monkeypatch.syspath_prepend(str(workbench.ASSETS))
     validated = importlib.import_module("contract").context(mixed)
+    assert validated["workbench"] == "prompt" and validated["motion"]["previous_prompt"] == grouped_job.previous_prompt
+    assert validated["motion"].keys().isdisjoint({"notes", "audio_notes", "audio_continuity"})
     assert len(validated["assets"]) == 22 and len({a["id"] for a in validated["assets"]}) == 22
+    assert all("selected_clip" not in ref for ref in validated["references"])
     for asset in validated["assets"]:
+        assert "source_timestamp" not in asset
         assert asset["file"] == asset["id"] + ".webp"
         assert (
             asset["note"]
-            == {"first": "", "ref": "red coat", "video": "slow camera", "second-video": "fast camera", "motion": "camera still pushing"}[
-                asset["resource_id"]
-            ]
+            == {"first": "", "ref": "red coat", "video": "slow camera", "second-video": "fast camera", "motion": ""}[asset["resource_id"]]
         )
     assert grouped["keyframes"]["first"]["asset_id"] == mixed_assets[0]["id"] and grouped["keyframes"]["last"] is None
     assert grouped["motion"]["present"] and len(grouped["motion"]["stills"]) == 4
     assert grouped["duration_seconds"] == 145 / 24
-    assert grouped["motion"]["delivered_duration_seconds"] == (145 - 22) / 24
+    assert grouped["motion"]["delivered_duration_seconds"] == (145 - 22 - 17) / 24
     owner.release("active")
     assert not owner.cache
     with pytest.raises(ValueError, match="closed"):

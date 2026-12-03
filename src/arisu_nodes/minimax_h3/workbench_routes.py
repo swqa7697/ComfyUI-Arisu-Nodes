@@ -3,44 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import uuid
-from typing import Any, Dict
-from urllib.parse import urlsplit
+from typing import Any
 
 import execution
 import folder_paths
 from aiohttp import web
 
+from ..common.http import body
 from ..common.paths import image_roots
 from . import workbench_execution
 from .agent_docker import AgentBusy
 from .core import preparation_graph, workbench_options
+from .director_task import DIRECTOR_SKILL, DirectorTask, writing_catalog
 from .workbench import Workbench, skill_catalog
 
 logger = logging.getLogger(__name__)
-MAX_BODY = 1024 * 1024
-
-
-async def body(request: web.Request) -> Dict[str, Any]:
-    """Require same-origin JSON and count streamed request bytes."""
-    origin = request.headers.get("Origin")
-    if origin and urlsplit(origin).netloc != request.host:
-        raise web.HTTPForbidden(text="Cross-origin Workbench requests are refused")
-    if request.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
-        raise web.HTTPForbidden(text="Cross-origin Workbench requests are refused")
-    if request.content_type != "application/json":
-        raise web.HTTPUnsupportedMediaType(text="JSON required")
-    content = bytearray()
-    async for chunk in request.content.iter_chunked(65536):
-        content.extend(chunk)
-        if len(content) > MAX_BODY:
-            raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY, actual_size=len(content))
-    value = json.loads(content)
-    if not isinstance(value, dict):
-        raise TypeError("expected a JSON object")
-    return value
 
 
 def register_routes(server: Any, owner: Workbench):
@@ -83,8 +62,10 @@ def register_routes(server: Any, owner: Workbench):
     @routes.get("/arisu/workbench/status")
     async def status(request: web.Request) -> web.Response:
         value = await asyncio.to_thread(owner.agents.status)
+        skills = await asyncio.to_thread(skill_catalog, owner.directory)
+        value["writing_skills"] = list((await asyncio.to_thread(writing_catalog, skills)).values())
         value["skills"] = [
-            {"id": key, "name": key.split(":", 1)[1], "source": key.split(":", 1)[0]} for key in skill_catalog(owner.directory)
+            {"id": key, "name": key.split(":", 1)[1], "source": key.split(":", 1)[0]} for key in skills if key != DIRECTOR_SKILL
         ]
         return web.json_response(value)
 
@@ -108,7 +89,7 @@ def register_routes(server: Any, owner: Workbench):
             agent, operation = value.get("agent"), value.get("action")
             owner.agents.image(agent)
             if operation == "configure":
-                await asyncio.to_thread(owner.agents.configure, agent, value.get("model"), value.get("effort"))
+                await asyncio.to_thread(owner.agents.configure, agent, value.get("model"), value.get("effort"), value.get("context_window"))
             else:
                 if operation not in ("build", "update", "login", "logout", "remove"):
                     raise ValueError("unsupported agent action")
@@ -139,15 +120,22 @@ def register_routes(server: Any, owner: Workbench):
             workflow = value.get("workflow")
             if not isinstance(node_id, str) or not isinstance(workflow, str) or not 1 <= len(workflow) <= 160:
                 raise ValueError("invalid workflow identity")
-            options = workbench_options(value.get("options"))
-            graph = preparation_graph(value.get("prompt"), node_id, options["motion_enabled"])
-            reservation = asyncio.create_task(asyncio.to_thread(owner.create, node_id, workflow, options, graph))
+            options = value.get("options")
+            director = None
+            if "director" in value:
+                skills = await asyncio.to_thread(skill_catalog, owner.directory)
+                director = await asyncio.to_thread(DirectorTask.capture, value["director"], value.get("prompt"), node_id, skills)
+                graph = {}
+            else:
+                options = workbench_options(options)
+                graph = preparation_graph(value.get("prompt"), node_id, options["motion_enabled"])
+            reservation = asyncio.create_task(asyncio.to_thread(owner.create, node_id, workflow, options, graph, director))
             job = await asyncio.shield(reservation)
             job.cpu_context = True
             job.context_graph = graph
             job.roots = image_roots(folder_paths.get_input_directory(), folder_paths.get_output_directory())
             prompt_id = None
-            if "context_latent" in graph[node_id]["inputs"]:
+            if not director and "context_latent" in graph[node_id]["inputs"]:
                 motion_root = {
                     **graph[node_id],
                     "inputs": {k: v for k, v in graph[node_id]["inputs"].items() if k not in ("resources", "video_settings")},
@@ -198,6 +186,10 @@ def register_routes(server: Any, owner: Workbench):
             raise
         except AgentBusy as error:
             return web.json_response({"error": str(error)}, status=409)
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response(
+                {"error": "The generation request exceeds the 1 MiB input budget. Shorten the film, notes, or asset library."}, status=413
+            )
         except web.HTTPException:
             raise
         except Exception as error:

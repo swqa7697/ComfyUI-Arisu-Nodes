@@ -38,7 +38,6 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       skill: 'bundled:with-ref',
       context_length: '22',
       audio_context_length: 24,
-      motion_notes: '',
       reference_notes: '{}',
       trigger_words: '',
       requirements: '',
@@ -92,19 +91,73 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     assert.equal(descendants(panel(node)).find((item) => item.className === 'motion').disabled, false);
     assert.equal(motionContext().open, false);
+    const overlap = find(panel(node), 'Context Length in Frames');
+    overlap.value = '39';
+    overlap.onchange();
     const toggle = find(panel(node), 'Enable motion context');
     assert.equal(toggle.disabled, false);
+    assert(!find(panel(node), 'Visual Notes') && !find(panel(node), 'Audio Notes'));
+    assert(!find(panel(node), 'Audio Context Length in Frames'));
     toggle.checked = false;
     toggle.onchange();
     assert.equal(descendants(panel(node)).find((item) => item.className === 'motion').disabled, true);
     assert.equal(latentInput.link, 990);
     assert.equal(vaeInput.link, 991);
-    assert.equal(widget(node, 'context_length').value, '22');
+    assert.equal(widget(node, 'context_length').value, '39');
     const noMotion = captureWorkbenchPrompt(node);
     assert.equal(noMotion.output['1'].inputs.context_latent, undefined);
     assert.equal(noMotion.output['1'].inputs.vae, undefined);
+    assert.equal(noMotion.framePictureTags, undefined);
     toggle.checked = true;
     toggle.onchange();
+    // The Workbench and its consuming Hybrid share the render chain's loader and overlap.
+    const loader = makeNode({ id: 990, type: 'MiniMaxH3MotionContextLoadLatent', graph });
+    const vae = makeNode({ id: 991, type: 'VAELoader', graph });
+    const hybrid = makeNode({
+      id: 992,
+      type: 'ArisuMiniMaxH3HybridToVideo',
+      graph,
+      inputs: [{ name: 'prompt', link: 992 }],
+      widgets: [{ name: 'frame_picture_tags', value: 'before_refs' }],
+    });
+    const motion = makeNode({
+      id: 993,
+      type: 'MiniMaxH3MotionContext',
+      graph,
+      inputs: [
+        { name: 'context_latent', link: 990 },
+        { name: 'conditioning', link: 993 },
+      ],
+      widgets: [
+        { name: 'context_length', value: '22' },
+        { name: 'hold', value: 'masked' },
+        { name: 'geiru_drop', value: true },
+      ],
+    });
+    graph.links = Object.fromEntries(
+      [
+        [990, loader],
+        [991, vae],
+        [992, node],
+        [993, hybrid],
+      ].map(([link, origin]) => [link, { origin_id: origin.id, origin_slot: 0 }]),
+    );
+    assert.throws(() => captureWorkbenchPrompt(node), /context length/i);
+    widget(motion, 'context_length').value = '39';
+    const matching = captureWorkbenchPrompt(node);
+    assert.deepEqual(Object.keys(matching.output).sort(), ['1', '990', '991']);
+    assert.equal(matching.framePictureTags, 'before_refs');
+    const alternate = makeNode({
+      id: 994,
+      type: 'ArisuMiniMaxH3HybridToVideoAdvanced',
+      graph,
+      inputs: [{ name: 'prompt', link: 992 }],
+      widgets: [{ name: 'frame_picture_tags', value: 'none' }],
+    });
+    assert.equal(captureWorkbenchPrompt(node).framePictureTags, undefined);
+    widget(motion, 'geiru_drop').value = false;
+    assert.throws(() => captureWorkbenchPrompt(node), /Geiru drop/);
+    graph.nodes = graph.nodes.filter((n) => ![loader, vae, hybrid, motion, alternate].includes(n));
     delete latentInput.link;
     definition.prototype.onConnectionsChange.call(node);
     assert.equal(find(panel(node), 'Enable motion context').disabled, true);
@@ -241,7 +294,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
         return { origin_id: this.id, origin_slot: slot };
       }
       resolveInput(index) {
-        const id = { resources: '2', video_settings: '3' }[this.node.inputs[index].name];
+        const id = { resources: '2', video_settings: '3', prompt: '20:1', frame_picture_tags: '24' }[this.node.inputs[index].name];
         if (!id) return null;
         const source = this.executionMap.get(id);
         if (!source) throw new Error(`No output node DTO found for id [${id}]`);
@@ -249,6 +302,16 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       }
     }
     scope.getInnerNodes = (executionMap) => [new ExecutionDTO(node, [20], executionMap)];
+    makeNode({
+      id: 23,
+      type: 'ArisuMiniMaxH3HybridToVideo',
+      graph,
+      inputs: [
+        { name: 'prompt', link: 520 },
+        { name: 'frame_picture_tags', link: 521 },
+      ],
+    });
+    makeNode({ id: 24, type: 'PrimitiveString', graph, widgets: [{ name: 'value', value: 'after_refs' }] });
     inner.links = { 50: { originIsIoNode: true, origin_slot: 0 }, 51: { originIsIoNode: true, origin_slot: 1 } };
     node.inputs.find((item) => item.name === 'video_settings').link = 51;
     node.inputs.find((item) => item.name === 'resources').link = 50;
@@ -283,6 +346,30 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert(!find(body, 'Output Prompt'));
     assert.equal(toasts.at(-1).severity, 'success');
     assert(find(panel(node), ' · Agent time 1:18'));
+    // A stale provider blocks the next generation while the existing draft stays reviewable.
+    const stale = { ready: false, update_required: true, error: 'Codex image is out of date. Choose Update CLI.' };
+    api.responses.push(jsonResponse(200, { docker: true, agents: { codex: stale, grok: { ready: true } } }));
+    await agentStatus(true);
+    node.arisuRefreshSources();
+    await settle();
+    assert(find(panel(node), stale.error));
+    assert(find(panel(node), 'Generate Prompt').disabled);
+    assert(!find(panel(node), 'Apply Output').disabled);
+    const agent = find(panel(node), 'Agent');
+    agent.value = 'grok';
+    agent.onchange();
+    assert(!find(panel(node), stale.error));
+    assert(!find(panel(node), 'Generate Prompt').disabled);
+    const nextAgent = find(panel(node), 'Agent');
+    nextAgent.value = 'codex';
+    nextAgent.onchange();
+    assert(find(panel(node), 'Generate Prompt').disabled);
+    api.responses.push(jsonResponse(200, { docker: true, agents: { codex: { ready: true } } }));
+    await agentStatus(true);
+    node.arisuRefreshSources();
+    await settle();
+    assert(!find(panel(node), stale.error));
+    assert(!find(panel(node), 'Generate Prompt').disabled);
     const beforeQuickApply = changes;
     find(panel(node), 'Apply Output').onclick();
     assert.equal(changes, beforeQuickApply + 1);
@@ -340,6 +427,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     assert(!find(panel(node), 'Generation Results').disabled);
     const captured = JSON.parse(api.calls.findLast((call) => call.route === '/arisu/workbench/generate').init.body);
+    assert.equal(captured.options.frame_picture_tags, 'after_refs');
+    assert(!captured.prompt['23'] && !captured.prompt['24']);
     const releases = () => api.calls.filter((call) => call.route === '/arisu/workbench/release').length;
     const beforeEdits = releases();
     find(panel(node), 'Requirements').value = 'Changed for the next run';
@@ -352,6 +441,9 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert.equal(releases(), beforeEdits);
     assert(find(panel(node), 'Generate Prompt').disabled);
     assert.equal(captured.options.motion_enabled, true);
+    assert.equal(captured.options.context_length, '39');
+    assert(!Object.hasOwn(captured.options, 'audio_context_length'));
+    assert(!Object.hasOwn(captured.options, 'motion_notes') && !Object.hasOwn(captured.options, 'motion_audio_notes'));
     const motionSwitch = find(panel(node), 'Enable motion context');
     motionSwitch.checked = false;
     motionSwitch.onchange();
@@ -362,6 +454,14 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert.equal(captured.node_id, '20:1');
     assert.equal(captured.prompt['3'].inputs.length, 49);
 
+    // Status polling runs independently while activity pages are being read.
+    api.fetchApi = async function (route, init) {
+      if (route === '/arisu/workbench/status') {
+        api.calls.push({ route, init });
+        return jsonResponse(200, { docker: true, agents: { codex: { ready: true } } });
+      }
+      return originalFetch.call(this, route, init);
+    };
     const framed = (...entries) => `ARISU_ACTIVITY ${JSON.stringify({ version: 1, entries })}`;
     const loaded = '# Skill\n[analysis] File content stays inside the tool\n{"metadata":true}';
     const toolRecord = { id: 'codex:tool1', kind: 'tool', text: 'workbench.read_skill', details: loaded };
@@ -412,11 +512,33 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert(!find(activity, '[analysis] File content stays inside the tool'));
     assert(!find(activity, 'ARISU_AUDIT secret audit data'));
     skillDetails.open = true;
-    // A repeated provider item updates in place without closing the expanded details.
+    skillDetails.children[1].scrollTop = 17;
+    const skillPosition = activity.children.indexOf(skillDetails);
+    // Compact updates can arrive on a later page. Both text fields retain Unicode and row state.
     api.responses.push(
       jsonResponse(200, {
         session: 'job3',
         cursor: 2,
+        lines: [
+          framed(
+            { id: 'codex:thought1', kind: 'analysis', text: ' 雪🌅', details: '', append: true },
+            { ...toolRecord, text: '', details: '\nCompleted 雪', append: true },
+            { ...responseRecord, text: '\n雪🌅', append: true },
+          ),
+        ],
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    assert(find(activity, '[analysis] Original thought 雪🌅'));
+    assert(skillDetails.open && find(skillDetails, `${loaded}\nCompleted 雪`));
+    assert.equal(skillDetails.children[1].scrollTop, 17);
+    assert.equal(activity.children.indexOf(skillDetails), skillPosition);
+    assert(responses[1].open && find(responses[1], `${responseRecord.text}\n雪🌅`));
+    // A repeated provider item updates in place without closing the expanded details.
+    api.responses.push(
+      jsonResponse(200, {
+        session: 'job3',
+        cursor: 3,
         lines: [
           framed(
             { id: 'codex:thought1', kind: 'analysis', text: 'Updated thought', details: '' },
@@ -428,6 +550,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     );
     await new Promise((resolve) => setTimeout(resolve, 800));
     assert(!find(activity, '[analysis] Original thought'));
+    assert(!find(activity, '[analysis] Original thought 雪🌅'));
     assert(find(activity, '[analysis] Updated thought'));
     assert(skillDetails.open && find(skillDetails, `${loaded}\nCompleted`));
     assert(responses[1].open && find(responses[1], '```markdown\nA quiet sunrise over a lake\n```'));
@@ -436,6 +559,35 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       descendants(activity).filter((item) => item.tagName === 'SUMMARY' && item.textContent === 'workbench.read_skill').length,
       1,
     );
+
+    // Invalid appends cannot create or corrupt a row, and a new session cannot reuse old text.
+    api.responses.push(
+      jsonResponse(200, {
+        session: 'job3',
+        cursor: 4,
+        lines: [
+          framed({ ...responseRecord, text: 'Malformed append', append: 'true' }),
+          framed({ ...responseRecord, id: 'missing', text: 'Orphan append', append: true }),
+          framed({ ...responseRecord, id: '', text: 'Anonymous append', append: true }),
+        ],
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    assert(!find(activity, 'Malformed append') && !find(activity, 'Orphan append') && !find(activity, 'Anonymous append'));
+    assert(find(responses[1], '```markdown\nA quiet sunrise over a lake\n```'));
+    api.responses.push(
+      jsonResponse(200, {
+        session: 'replacement-session',
+        cursor: 1,
+        lines: [
+          framed({ ...responseRecord, text: 'Stale append', append: true }),
+          framed({ ...responseRecord, text: 'New session' }, { ...responseRecord, text: ' 雪', append: true }),
+        ],
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    assert(!find(activity, 'Stale append') && !find(activity, '[analysis] Updated thought'));
+    assert(find(activity, 'New session 雪'));
 
     widget(node, 'finalized_prompt').value = 'restored';
     widget(node, 'prepare_job').value = 'imported';
@@ -456,13 +608,6 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     finalAgain.oninput();
     assert(!find(panel(node), 'Apply Output').disabled);
 
-    api.fetchApi = async function (route, init) {
-      if (route === '/arisu/workbench/status') {
-        api.calls.push({ route, init });
-        return jsonResponse(200, { docker: true, agents: { codex: { ready: true } } });
-      }
-      return originalFetch.call(this, route, init);
-    };
     // The actual frontend reloads nodes during Undo/Redo and when switching tabs.
     const saved = () => ({
       widgets: node.widgets.filter((item) => !item.element).map(({ name, value }) => ({ name, value })),

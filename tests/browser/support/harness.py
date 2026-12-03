@@ -7,12 +7,14 @@ import importlib.metadata
 import importlib.resources
 import io
 import json
+import re
 import signal
 import threading
+import uuid
 import wave
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from aiohttp import web
 from PIL import Image, ImageDraw
@@ -26,6 +28,16 @@ ARTIFACTS = ROOT / ".misc/browser/results"
 STUDIO = "ArisuMiniMaxH3ResourceStudio"
 WORKBENCH = "ArisuMiniMaxH3PromptWorkbench"
 DRAFT = "A paper boat drifts across a sunlit pond. The camera follows slowly."
+ASSEMBLY = "ArisuAssembleVideo"
+PROJECT = "films/night shoot"
+# Published takes of the fixture project, by file name.
+TAKES = {
+    "shot_00001_.mp4": "11111111-1111-4111-8111-111111111111",
+    "shot_00002_.mp4": "22222222-2222-4222-8222-222222222222",
+    "shot_00003_.mp4": "33333333-3333-4333-8333-333333333333",
+}
+OUTPUT_SPEC = {"width": 1280, "height": 720, "fps": [24, 1], "sample_rate": 32000, "channels": 2}
+_DIRECTED = re.compile(r"(?:.+/director|arisu_director)/([0-9a-f-]{36})/clip(?:_\d{5,}_)?\.mp4")
 
 
 class FixtureServer:
@@ -49,6 +61,14 @@ class FixtureServer:
             "Comfy.Workflow.WorkflowTabsPosition": "Topbar",
         }
         self.userdata: Dict[str, bytes] = {}
+        # Assemble Video: request bodies in order, deleted videos, Director renders seen, and join preview jobs.
+        self.video_requests: List[Tuple[str, Any]] = []
+        self.video_deleted: Set[str] = set()
+        self.video_segments: Dict[str, Dict[str, Any]] = {}
+        self.video_directed: Set[str] = set()
+        self.previews: Dict[str, Dict[str, Any]] = {}
+        # Available files of Director takes that stay on a node after its render fixture ends.
+        self.director_takes: Dict[str, Dict[str, bool]] = {}
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.runner: Optional[web.AppRunner] = None
@@ -101,7 +121,7 @@ class FixtureServer:
             "installed": True,
             "authenticated": True,
             "policy_ready": True,
-            "policy_revision": 6,
+            "policy_revision": 7,
             "ready": self.available,
             "version": "fixture",
             "models": [{"id": "fixture", "name": "Fixture model", "efforts": ["medium"]}],
@@ -109,9 +129,219 @@ class FixtureServer:
         }
         return {
             "docker": True,
-            "agents": {"codex": info, "grok": info},
+            "agents": {
+                "codex": info,
+                "grok": {**info, "models": [{**info["models"][0], "context_windows": [256000, 500000], "default_context_window": 256000}]},
+            },
             "skills": [{"id": "bundled:with-ref", "name": "with-ref", "source": "bundled"}],
         }
+
+    def draft(self) -> str:
+        request = self.generation_requests[-1]
+        if "director" not in request:
+            return DRAFT
+        doc = json.loads(request["prompt"][request["node_id"]]["inputs"]["film_json"])
+        if request["director"]["task"] == "refine":
+            segment = next(s for s in doc["segments"] if s["id"] == doc["selected"])
+            return json.dumps({"version": 1, "segment": {**segment, "prompt": "The camera settles on the paper boat."}, "suggestions": []})
+        segments = [
+            {
+                "id": key,
+                "intent": intent,
+                "seconds": 6,
+                "transition": "cut" if key == "launch" else "continuation",
+                "overlap_frames": 0 if key == "launch" else 22,
+                "opening": "Sunlit pond",
+                "closing": "Boat on the water",
+                "prompt": prompt,
+                "bindings": [],
+                "skill": "bundled:no-ref",
+                "skill_reason": "The scene uses written direction.",
+                "skill_locked": False,
+            }
+            for key, intent, prompt in (
+                ("launch", "Launch the paper boat", DRAFT),
+                ("follow", "Follow the boat", "The boat reaches the willow."),
+            )
+        ]
+        return json.dumps(
+            {
+                "version": 1,
+                "outline": "A paper boat crosses the pond.",
+                "continuity": "Soft morning light.",
+                "coverage": {"Launch the boat": ["launch"]},
+                "segments": segments,
+            }
+        )
+
+    def video_description(self, root: str, path: str) -> Dict[str, Any]:
+        """Describe one synthetic video in the route contract; only root IDs and relative paths appear."""
+        name = path.rsplit("/", 1)[-1]
+        directed = _DIRECTED.fullmatch(path) if root == "output" else None
+        ordinary = root == "output" and path == f"{PROJECT}/videos/{name}" and name in TAKES
+        found = root == "output" and name == "found.webm"
+        if path in self.video_deleted or not (directed or ordinary or found):
+            return {"root": root, "path": path, "state": "missing"}
+        take = None
+        if directed:
+            self.video_directed.add(path)
+            take = {"take": directed.group(1), "origin": "director", "segment": None, "predecessor": None, "transition": None}
+            take.update(self.video_segments.get(directed.group(1), {}))
+        elif ordinary:
+            take = {"take": TAKES[name], "origin": "ordinary", "segment": None, "predecessor": None, "transition": None}
+        return {
+            "root": root,
+            "path": path,
+            "state": "ok",
+            "frames": 48,
+            "fps": [24, 1],
+            "duration": 2.0,
+            # A plain file with another frame size makes the export check ask for a common output.
+            "width": 800 if found else 1280,
+            "height": 600 if found else 720,
+            "codec": "vp9" if found else "h264",
+            "vfr": False,
+            "audio": {"rate": 32000, "channels": 2, "samples": 64000, "source": "pcm" if ordinary else "embedded"},
+            "take": take,
+        }
+
+    async def handle_video(self, request: web.Request, path: str) -> Optional[web.StreamResponse]:
+        """Synthetic Assemble Video routes; an unlisted route falls through and fails the scenario."""
+        method, route = request.method, path.removeprefix("/arisu/video")
+        if route == "/takes" and method == "GET":
+            project = request.query.get("project", "")
+            listed = [f"{project}/videos/{name}" for name in TAKES] if project == PROJECT else []
+            if request.query.get("legacy") == "1" or project == PROJECT:
+                listed += sorted(
+                    item for item in self.video_directed if item.startswith(project + "/director/") or request.query.get("legacy") == "1"
+                )
+            self.video_requests.append(("takes", dict(request.query)))
+            takes = [self.video_description("output", item) for item in listed]
+            return web.json_response({"project": project, "takes": [take for take in takes if take["state"] == "ok"]})
+        preview = re.fullmatch(r"/join-preview/([0-9a-f-]{36})(/view)?", route)
+        if preview and preview.group(1) in self.previews:
+            job = self.previews[preview.group(1)]
+            if method == "DELETE" and not preview.group(2):
+                del self.previews[preview.group(1)]
+                return web.json_response({"released": True})
+            if method == "GET" and preview.group(2):
+                if request.query.get("variant", "a") not in job["variants"]:
+                    return web.json_response({"error": "preview is not ready"}, status=409)
+                return web.FileResponse(FIXTURES / "clip.webm", headers={"Content-Type": "video/webm"})
+            if method == "GET":
+                return web.json_response(job)
+        if method != "POST" or route not in ("/describe", "/preflight", "/delete", "/join-preview"):
+            return None
+        body = await request.json()
+        self.video_requests.append((route[1:], body))
+        if route == "/describe":
+            return web.json_response({"entries": [self.video_description(entry["root"], entry["path"]) for entry in body["entries"]]})
+        if route == "/delete":
+            results = []
+            for entry in body["entries"]:
+                found = self.video_description(entry["root"], entry["path"])
+                revision = "review-" + found["path"] if found["state"] == "ok" else ""
+                allowed = bool(revision) and (not body["confirm"] or entry["revision"] == revision)
+                files = []
+                directory = None
+                if allowed:
+                    origin = (found["take"] or {}).get("origin")
+                    if origin == "ordinary":
+                        directory = entry["path"].removesuffix(".mp4") + ".arisu"
+                        files.extend([(f"{directory}/take.json", 1200), (f"{directory}/audio.wav", 512044)])
+                    elif origin == "director":
+                        directory = entry["path"].rsplit("/", 1)[0]
+                        files.extend([(f"{directory}/clip.arisu/take.json", 1000), (f"{directory}/clip.arisu/audio.wav", 512044)])
+                        if self.director_takes.get(found["take"]["take"], {}).get("latent"):
+                            files.append((f"{directory}/clip_00001.safetensors", 128000))
+                    files.append((entry["path"], 2400000))
+                if allowed and body["confirm"]:
+                    self.video_deleted.add(entry["path"])
+                results.append(
+                    {
+                        "root": entry["root"],
+                        "path": entry["path"],
+                        "directory": directory,
+                        "revision": revision if allowed else "",
+                        "state": ("deleted" if body["confirm"] else "deletable") if allowed else "refused",
+                        "files": [{"path": name, "bytes": size} for name, size in files],
+                        "bytes": sum(size for _, size in files),
+                    }
+                )
+            return web.json_response({"entries": results, "bytes": sum(item["bytes"] for item in results)})
+        if route == "/join-preview":
+            join = body["join"]
+            handle = str(uuid.uuid4())
+            self.previews[handle] = {
+                "state": "ready",
+                "progress": 100,
+                "error": None,
+                "variants": ["a", "b"] if join["correction"] or join["fade"] else ["a"],
+                "cut": 0.5,
+                "signalling": {"match": True, "outgoing": {}, "incoming": {}},
+                "suggestion": {
+                    "stable": True,
+                    "correction": {"luma_gain": 1.0, "luma_offset": -0.02, "cb_offset": 0.0, "cr_offset": 0.004, "taper": 24},
+                },
+            }
+            return web.json_response({"id": handle}, status=202)
+        document = body["document"]
+        rows, position, states = [], 0, []
+        for entry in (item for item in document["entries"] if item["included"]):
+            found = self.video_description(entry["root"], entry["path"]) if entry["path"] else {"state": "missing"}
+            states.append(found)
+            usable = found["state"] == "ok"
+            first, last = entry["range"] or (0, 48)
+            count = last - first if usable else 0
+            rows.append(
+                {
+                    "id": entry["id"],
+                    "state": found["state"],
+                    "frames": [position, position + count] if usable else None,
+                    "samples": [position * 4000 // 3, (position + count) * 4000 // 3] if usable else None,
+                    "audio": found["audio"]["source"] if usable and entry["audio"] != "none" else "none",
+                    "message": None,
+                }
+            )
+            position += count
+        mixed = len({(found.get("width"), found.get("codec")) for found in states if found["state"] == "ok"}) > 1
+        usable = bool(rows) and all(row["state"] == "ok" for row in rows)
+        corrected = any(entry["join"]["correction"] for entry in document["entries"])
+        encode = mixed or corrected or body["encoding"] == "encode"
+        needs = []
+        if usable and mixed and document["output"] is None:
+            needs.append({"kind": "confirm_output", "entries": [row["id"] for row in rows], "suggested": OUTPUT_SPEC})
+        if encode:
+            reason = "a colour correction is applied" if corrected else "sources are conformed to one frame size and rate"
+            video = {"operation": "encode", "reason": reason, "codec": body["codec"], "encoder": "libx264", "crf": body["crf"]}
+        else:
+            video = {
+                "operation": "copy",
+                "reason": "whole compatible segments are copied as packets",
+                "codec": "h264",
+                "encoder": None,
+                "crf": None,
+            }
+        return web.json_response(
+            {
+                "entries": rows,
+                "frames": position,
+                "duration": position / 24,
+                "samples": position * 4000 // 3,
+                "fps": [24, 1],
+                "width": 1280,
+                "height": 720,
+                "sample_rate": 32000,
+                "channels": 2,
+                "video": video,
+                "audio": {"operation": "encode", "reason": "sound is rebuilt on one continuous sample timeline and encoded once"},
+                "destination": f"{body['project']}/exports/{body['export_name']}_00001/{body['export_name']}_00001.mp4",
+                "backend": "ffmpeg",
+                "needs": needs,
+                "warnings": [],
+                "ready": usable and not needs,
+            }
+        )
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         path = request.path.removeprefix("/api") if request.path.startswith("/api/") else request.path
@@ -157,6 +387,15 @@ class FixtureServer:
                 self.userdata.pop(path, None)
             return web.Response(body=self.userdata.get(path, b"{}"), content_type="application/json")
         responses = {
+            "/default_workflow": {
+                "version": 0.4,
+                "last_node_id": 0,
+                "last_link_id": 0,
+                "nodes": [],
+                "links": [],
+                "groups": [],
+                "extra": {},
+            },
             "/queue": {"queue_running": [], "queue_pending": []},
             "/history": {},
             "/prompt": {"exec_info": {"queue_remaining": 0}},
@@ -316,13 +555,37 @@ class FixtureServer:
             self.polls += 1
             if self.fail_generation:
                 return web.json_response({"state": "failed", "error": "Simulated provider unavailable", "generation_elapsed_ms": 12500})
-            return web.json_response(
-                {"state": "generating", "generation_elapsed_ms": 42000}
-                if self.hold_generation or self.polls < 3
-                else {"state": "complete", "draft": DRAFT, "generation_elapsed_ms": 78000}
-            )
+            if self.hold_generation or self.polls < 3:
+                return web.json_response({"state": "generating", "generation_elapsed_ms": 42000})
+            completed = {"state": "complete", "draft": self.draft(), "generation_elapsed_ms": 78000}
+            generation = self.generation_requests[-1]
+            if generation.get("director", {}).get("task") == "refine":
+                completed["director_tail_frames"] = "predecessor" in generation["director"]
+            return web.json_response(completed)
         if path in ("/arisu/workbench/release", "/arisu/workbench/cancel", "/arisu/workbench/action") and method == "POST":
             return web.json_response({"accepted": True})
+        if path == "/arisu/resources/director-project" and method == "GET" and request.query.get("project") == PROJECT:
+            return web.json_response({"project": PROJECT})
+        if path == "/arisu/resources/director-take" and request.query.get("take") in self.director_takes:
+            return web.json_response(self.director_takes[request.query["take"]])
+        if path.startswith("/arisu/video/"):
+            answer = await self.handle_video(request, path)
+            if answer is not None:
+                return answer
+        if path == "/arisu/resources/browse" and request.query.get("root") == "output":
+            # The output root holds one video beside an image, so a video-only Browse has something to hide.
+            return web.json_response(
+                {
+                    "root": "output",
+                    "path": "",
+                    "parent": None,
+                    "dirs": [],
+                    "files": ["found.webm", "scene.png"],
+                    "ancestors": [],
+                    "roots": responses["/arisu/roots"]["roots"],
+                    "kinds": {"found.webm": "video", "scene.png": "image"},
+                }
+            )
         if path in ("/arisu/resources/browse", "/arisu/browse"):
             return web.json_response(
                 {
@@ -338,8 +601,11 @@ class FixtureServer:
                     "kinds": {"scene.png": "image", "sound.wav": "audio", **{f"scene-{i}.png": "image" for i in range(2, 10)}},
                 }
             )
+        if path == "/arisu/resources/view" and request.query.get("path", "").endswith((".webm", ".mp4")):
+            return web.FileResponse(FIXTURES / "clip.webm", headers={"Content-Type": "video/webm"})
         if path == "/arisu/resources/metadata":
-            kind = "audio" if request.query.get("path", "").endswith(".wav") else "image"
+            name = request.query.get("path", "")
+            kind = "audio" if name.endswith(".wav") else "video" if name.endswith((".webm", ".mp4")) else "image"
             return web.json_response(
                 {
                     "kind": kind,
@@ -353,6 +619,34 @@ class FixtureServer:
                     "size": 160044,
                 }
             )
+        if path == "/arisu/resources/poster" and request.query.get("root") == "output":
+            # Distinct synthetic frames for the paper-boat film and its alternate takes.
+            filename = request.query.get("path", "").split("/")[-1]
+            take_id = request.query.get("path", "").split("/")[-2] if "/" in request.query.get("path", "") else ""
+            launch = self.video_segments.get(take_id, {}).get("segment") == "launch"
+            variant = (
+                (1 if take_id.startswith("e7b6d3f0") else 0 if launch else 2)
+                if take_id in self.video_segments
+                else list(TAKES).index(filename) + 3
+                if filename in TAKES
+                else 3
+            )
+            skies = ["#debba3", "#c1d5d0", "#91b5bd", "#dcc69c", "#9ab1ca", "#bda39b"]
+            still = Image.new("RGB", (256, 144), skies[variant])
+            draw = ImageDraw.Draw(still)
+            draw.ellipse((180 - 18 * variant, 12, 211 - 18 * variant, 43), fill="#fff0c2")
+            draw.polygon(
+                [(0, 70), (44, 45 + 4 * variant), (87, 68), (157, 38 + 5 * variant), (211, 62), (256, 48), (256, 94), (0, 94)],
+                fill="#586d65",
+            )
+            draw.rectangle((0, 83, 256, 144), fill=["#61898e", "#749ba1", "#477273"][variant % 3])
+            x = 46 + 22 * variant
+            draw.polygon([(x - 32, 93), (x + 36, 90), (x + 16, 105), (x - 15, 107)], fill="#eed5b8")
+            draw.polygon([(x - 17, 93), (x + 4, 70), (x + 16, 92)], fill="#fff4dc")
+            draw.line((x - 25, 112, x + 25, 109), fill="#adbbb0", width=2)
+            output = io.BytesIO()
+            still.save(output, format="WEBP")
+            return web.Response(body=output.getvalue(), content_type="image/webp")
         if path in ("/arisu/view", "/arisu/resources/view", "/arisu/resources/poster"):
             audio = request.query.get("path", "").endswith(".wav") and path.endswith("/view")
             if audio:
@@ -397,6 +691,9 @@ def browser_page(browser: Browser, server: FixtureServer, name: str, width: int 
     def route_request(route: Route):
         if route.request.url.startswith(server.url + "/"):
             route.continue_()
+        elif route.request.method == "GET" and route.request.url == "https://cloud.comfy.org/api/features":
+            # Recent local frontends read their Open on Cloud rollout on startup. Fulfill it entirely in the fixture.
+            route.fulfill(json={"open_on_cloud_enabled": False})
         else:
             errors.append("Blocked external request: " + route.request.url)
             route.abort()
@@ -460,12 +757,34 @@ def browser_page(browser: Browser, server: FixtureServer, name: str, width: int 
             context.close()
 
 
-def add_node(page: Page, node_type: str) -> str:
-    """Create through the real graph API; return the node ID for state assertions."""
+def contained(page: Page, selector: str):
+    """Assert the rendered panel/dialog fits the viewport without horizontal clipping.
+
+    A new DOM widget gets its width one frame after the node appears, so the overflow check waits for the
+    layout to settle; content that really overflows still fails when the wait runs out.
+    """
+    page.wait_for_function(
+        "selector => { const e = document.querySelector(selector); return !!e && e.clientWidth > 0 && e.scrollWidth <= e.clientWidth + 1; }",
+        arg=selector,
+    )
+    box = page.locator(selector).bounding_box()
+    assert box and box["width"] > 0 and box["height"] > 0
+    viewport = page.viewport_size
+    assert box["x"] >= 0 and box["y"] >= 0, box
+    assert box["x"] + box["width"] <= viewport["width"] + 1, box
+    assert box["y"] + box["height"] <= viewport["height"] + 1, box
+
+
+def add_node(page: Page, node_type: str, clear: bool = True) -> str:
+    """Create through the real graph API; return the node ID for state assertions.
+
+    With ``clear=False`` the graph keeps its nodes: they move far off the canvas view and stay in the workflow.
+    """
     return page.evaluate(
-        """type => {
+        """([type, clear]) => {
         const app = window.comfyAPI.app.app;
-        app.graph.clear();
+        if (clear) app.graph.clear();
+        else for (const other of app.graph.nodes) other.pos = [other.pos[0] - 4000, other.pos[1] - 4000];
         const node = LiteGraph.createNode(type);
         if (!node) throw new Error('Frontend could not create ' + type);
         app.graph.add(node); node.pos = [100, 140];
@@ -473,7 +792,7 @@ def add_node(page: Page, node_type: str) -> str:
         app.canvas.setDirty(true, true);
         return String(node.id);
     }""",
-        node_type,
+        [node_type, clear],
     )
 
 

@@ -70,7 +70,11 @@ with Runtime(agent):
     assert {t['name'] for t in messages[1]['result']['tools']} == {'get_context','read_skill'}
     assert messages[4]['result']['isError']
     assert all(block['type'] == 'text' for message in messages[2:] for block in message['result']['content'])
-    assert json.loads(messages[2]['result']['content'][0]['text'])['assets'][0]['path'] == '/inputs/pixel.webp'
+    metadata = json.loads(messages[2]['result']['content'][0]['text'])
+    assert metadata['assets'][0]['path'] == '/inputs/pixel.webp'
+    assert metadata['workbench'] == 'prompt'
+    assert metadata['motion']['previous_prompt'] == 'A slow dolly through the trees. Wind rises over a quiet piano score.'
+    assert metadata['assets'][-1]['note'] == ''
     assert contained_file(pathlib.Path('/inputs'), 'pixel.webp').read_bytes() == pathlib.Path('/inputs/pixel.webp').read_bytes()
     names = ('mcp__workbench__get_context','mcp__workbench__read_skill','view_image','apply_patch','Bash') if agent == 'codex' else ('workbench__get_context','workbench__read_skill','read_file','edit_file','bash')
     cases = [(names[0],{},True),(names[1],{'path':'SKILL.md'},True),(names[2],{'path':'/inputs/pixel.webp'},False),
@@ -115,17 +119,29 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
     with Image.open(io.BytesIO(base64.b64decode(PNG))) as image:
         image.save(directory / "pixel.webp", lossless=True)
     asset = {"id": "pixel", "file": "pixel.webp", "mime": "image/webp", "role": "reference", "path": "/inputs/pixel.webp"}
+    frames = 141
+    overlap = 5 if images else 0
     manifest = {
         "version": 3,
-        "duration_seconds": 6,
-        "frame_count": 144,
+        "workbench": "prompt",
+        "duration_seconds": frames / 24,
+        "frame_count": frames,
         "aspect_ratio": "16:9",
         "requirements": requirements,
         "trigger_words": "",
         "assets": [asset] if images else [],
         "keyframes": {"first": None, "last": None},
         "references": [],
-        "motion": {"present": False, "stills": [], "notes": ""},
+        "motion": {
+            "present": images,
+            "stills": [],
+            "hold": "masked",
+            "context_length": overlap,
+            "audio_context_length": overlap + 17 if overlap else 0,
+            "tail_trim_frames": 17,
+            "sample_duration_seconds": frames / 24,
+            "delivered_duration_seconds": (frames - overlap - 17) / 24,
+        },
     }
     if images:
         for identifier, role in (
@@ -159,25 +175,18 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
                 "kind": "video",
                 "name": "clip",
                 "note": "slow motion",
-                "selected_clip": {"start": 0, "end": 1},
                 "include_audio": False,
                 "inspect": {"type": "stills", "frames": [{"asset_id": "video", "timestamp": 0}]},
             },
             {"id": "audio", "kind": "audio", "name": "sound", "note": "soft wind", "inspect": {"type": "none"}},
         ]
-        manifest["motion"] = {
-            "present": True,
-            "stills": [{"asset_id": "motion", "timestamp": 0}],
-            "notes": "continue a slow dolly",
-            "context_length": 5,
-            "sample_duration_seconds": 6,
-            "delivered_duration_seconds": 6 - 5 / 24,
-        }
+        manifest["motion"].update(
+            stills=[{"asset_id": "motion", "timestamp": 0}],
+            previous_prompt="A slow dolly through the trees. Wind rises over a quiet piano score.",
+        )
     for index, asset in enumerate(manifest["assets"], 1):
         resource_id = "reference" if asset["id"] == "pixel" else asset["id"]
         note = next((r["note"] for r in manifest["references"] if r["id"] == resource_id), "")
-        if asset["role"] == "motion":
-            note = manifest["motion"]["notes"]
         asset.update(attachment_index=index, width=96, height=96, resource_id=resource_id, note=note)
     (directory / "context.json").write_text(json.dumps(manifest))
     return directory
@@ -209,10 +218,11 @@ def main():
         agents = SmokeAgents(directory / "user", borrowed)
         original_log = agents.log
 
-        def progress(value: str):
-            original_log(value)
+        def progress(value: str) -> int:
+            size = original_log(value)
             if not str(value).startswith("ARISU_AUDIT"):
                 print(str(value), flush=True)
+            return size
 
         agents.log = progress
         try:
@@ -229,21 +239,11 @@ def main():
                     agents.command(["volume", "create", "--label", LABEL + "=" + agents.namespace, volume])
                 print("BUILD " + agent, flush=True)
                 agents.stream(
-                    [
-                        "build",
-                        "--label",
-                        LABEL + "=" + agents.namespace,
-                        "--label",
-                        PROVIDER_LABEL + "=" + agent,
-                        "--build-arg",
-                        "AGENT=" + agent,
-                        "-t",
-                        agents.image(agent),
-                        str(ASSETS),
-                    ],
+                    ["build", *agents.build_args(agent, agents.image(agent))],
                     time.monotonic() + 1800,
                     threading.Event(),
                 )
+                agents.require_current_image(agent)
                 details = agents.invoke(agent, "check", timeout=90)
                 assert details["policy_ready"] and details["policy_revision"] == POLICY_REVISION
                 print(json.dumps(details), flush=True)

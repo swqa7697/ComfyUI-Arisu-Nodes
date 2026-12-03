@@ -30,7 +30,9 @@ def context_inputs(
             entry = graph[key]
             kind = entry["class_type"]
             inputs = {name: resolve(item) for name, item in entry["inputs"].items()}
-            if kind in ("PrimitiveNode", "PrimitiveInt", "PrimitiveFloat", "PrimitiveString"):
+            if kind in ("PrimitiveNode", "PrimitiveBoolean", "PrimitiveInt", "PrimitiveFloat", "PrimitiveString"):
+                if "value" not in inputs:
+                    raise ValueError("missing primitive value")
                 result = (inputs["value"],)
             elif kind == "Reroute":
                 if len(inputs) != 1:

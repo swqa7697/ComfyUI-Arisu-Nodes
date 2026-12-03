@@ -16,6 +16,7 @@ import math
 import mimetypes
 import re
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, TypeVar, Union
 
 from ..common.core import image_content_type, relative_path
@@ -570,6 +571,11 @@ def ref_video_canvas(video_width: int, video_height: int) -> Tuple[int, int]:
     return canvas_w, canvas_h
 
 
+def clip_frames(start: float, end: float) -> int:
+    """Count complete H3 video frames in a source interval at the native frame rate."""
+    return math.floor((Fraction(str(end)) - Fraction(str(start))) * FPS)
+
+
 def align_clip_frames(n_frames: int, frame_count: int) -> int:
     """Crop a reference clip length to the target duration and down to the 17k+5 grid.
 
@@ -786,6 +792,29 @@ class VideoSettings:
     upscale_factor: Optional[float] = None
     target_width: Optional[int] = None
     target_height: Optional[int] = None
+    frame_picture_tags: Optional[str] = None
+
+
+def unpack_video_settings(settings: VideoSettings) -> Tuple[int, int, int, str, float, int, int]:
+    """Read scalar settings, using an unchanged canvas when no upscale is defined.
+
+    Args:
+        settings: A bundle from Video Settings, Video Settings (Upscale), or Director.
+
+    Returns:
+        Width, height, frame count, aspect ratio, upscale factor, target width and
+        target height. Missing upscale values become 1.0 and the canvas dimensions.
+        The source bundle and its frame count remain unchanged.
+    """
+    return (
+        settings.width,
+        settings.height,
+        settings.length,
+        settings.aspect_ratio,
+        settings.upscale_factor if settings.upscale_factor is not None else 1.0,
+        settings.target_width if settings.target_width is not None else settings.width,
+        settings.target_height if settings.target_height is not None else settings.height,
+    )
 
 
 @dataclass(frozen=True)
@@ -849,7 +878,8 @@ def clip_interval(value: Any, duration: Optional[float] = None) -> Tuple[float, 
     return float(start), float(end)
 
 
-def _resource(value: Any, keyframe: bool = False) -> Resource:
+def parse_resource(value: Any, keyframe: bool = False) -> Resource:
+    """Parse one untrusted source descriptor without opening the source."""
     if not isinstance(value, dict):
         raise TypeError("resource must be an object")
     common = {"id", "kind", "root", "path", "muted"}
@@ -914,8 +944,8 @@ def parse_resources(text: str) -> Tuple[Optional[Resource], Optional[Resource], 
     keys, refs = data["keyframes"], data["references"]
     if not isinstance(keys, dict) or set(keys) != {"first", "last"} or not isinstance(refs, list) or len(refs) > 256:
         raise ValueError("invalid keyframes or more than 256 reference cards")
-    first, last = (_resource(keys[key], True) if keys[key] is not None else None for key in ("first", "last"))
-    references = tuple(_resource(value) for value in refs)
+    first, last = (parse_resource(keys[key], True) if keys[key] is not None else None for key in ("first", "last"))
+    references = tuple(parse_resource(value) for value in refs)
     all_items = tuple(item for item in (first, last) if item is not None) + references
     if len({item.id for item in all_items}) != len(all_items):
         raise ValueError("resource IDs must be unique")
@@ -962,7 +992,7 @@ def validate_bundle(bundle: ResourceBundle):
                 data["clip"] = dict(zip(("start", "end"), item.clip))
                 if expected == "video":
                     data["include_audio"] = item.include_audio
-            _resource(data, keyframe)
+            parse_resource(data, keyframe)
             if item.id in ids:
                 raise ValueError("resource IDs must be unique")
             ids.add(item.id)
@@ -970,7 +1000,10 @@ def validate_bundle(bundle: ResourceBundle):
 
 # Prompt Workbench contracts contain descriptions only; authorization and I/O stay in services.
 WORKBENCH_ID = "ArisuMiniMaxH3PromptWorkbench"
+MAX_PROMPT_CHARS = 65536
 MOTION_WINDOWS = ("22", "5", "39", "56")
+MOTION_SAMPLE_LIMIT = 10
+MOTION_SAMPLE_STRIDE = FPS // 2
 AGENT_IDS = ("codex", "grok")
 BASIC_EFFORTS = ("low", "medium", "high")
 
@@ -979,30 +1012,47 @@ class PreparationError(ValueError):
     """A safe, actionable preparation error that may be displayed to the user."""
 
 
-def motion_tail(total_steps: int, length: int) -> Tuple[int, int]:
-    """Return a phase-aligned H3 tail slice, refusing incomplete windows."""
-    if str(length) not in MOTION_WINDOWS:
-        raise PreparationError("unsupported context length")
-    steps = 2 + ((length - 5) // 17) * 5
-    start = total_steps - steps
-    if start < 0 or start % 5:
-        raise PreparationError("context latent is too short or its temporal phase is invalid")
-    return start, total_steps
+class MotionFootageError(PreparationError):
+    """The selected latent or saved video cannot supply usable tail images."""
 
 
-def workbench_samples(count: int, limit: int = 8) -> List[int]:
-    """Keep evenly spaced ordered frames, including both endpoints."""
-    if count < 1 or limit < 1:
-        raise ValueError("empty frame sequence")
-    kept = min(count, limit)
-    return [round(i * (count - 1) / (kept - 1)) for i in range(kept)] if kept > 1 else [0]
+def min_masked_frames(overlap_frames: int) -> int:
+    """Return the shortest H3 sample that Motion Context can mask with Geiru drop."""
+    if overlap_frames == 0:
+        return align_frame_count(CLIP_FRAME_STEP + 1)
+    if str(overlap_frames) not in MOTION_WINDOWS:
+        raise ValueError("invalid Motion Context overlap")
+    # The mask must occupy less than half of each latent. On the H3 clip grid
+    # the longer audio hold (picture overlap plus the dropped tail) sets the minimum.
+    return align_frame_count(2 * (overlap_frames + CLIP_FRAME_STEP) + 1)
 
 
-def motion_samples(length: int) -> List[int]:
-    """Select two, four, six or eight frames from the supported decoded windows."""
-    if length not in (5, 22, 39, 56):
-        raise ValueError("unsupported context length")
-    return workbench_samples(length, 2 + 2 * ((length - 5) // 17))
+def validate_masked_overlap(frame_count: int, overlap_frames: int):
+    """Check sampled duration against the masked picture, sound and tail trim."""
+    minimum = min_masked_frames(overlap_frames)
+    if frame_count <= overlap_frames + CLIP_FRAME_STEP:
+        raise ValueError("the overlap and tail trim leave no delivered frames")
+    if frame_count < minimum:
+        raise ValueError(f"a {overlap_frames}-frame masked hold requires at least {minimum} sampled frames")
+
+
+def motion_tail(total_steps: int, overlap_frames: int, previous_head: int) -> Tuple[int, int, List[int]]:
+    """Select the latent window and chronological stills within the previous clip's delivered picture."""
+    try:
+        total_frames = video_frame_count(total_steps)
+    except ValueError as error:
+        raise MotionFootageError("context latent has an invalid temporal phase") from error
+    available = total_frames - CLIP_FRAME_STEP
+    if available < MIN_CLIP_FRAMES:
+        raise MotionFootageError("context latent has no phase-aligned tail after trimming")
+    if available < overlap_frames:
+        raise MotionFootageError(f"previous clip has only {available} frames after Geiru drop for a {overlap_frames}-frame masked hold")
+    if available <= previous_head:
+        raise MotionFootageError("the previous clip has no delivered frames after its recorded head and tail trim")
+    decoded_frames = min(available, align_frame_count(MOTION_SAMPLE_LIMIT * MOTION_SAMPLE_STRIDE))
+    visible = min(decoded_frames, available - previous_head, MOTION_SAMPLE_LIMIT * MOTION_SAMPLE_STRIDE)
+    indices = list(reversed(range(decoded_frames - 1, decoded_frames - visible - 1, -MOTION_SAMPLE_STRIDE)))
+    return video_latent_t(available) - video_latent_t(decoded_frames), decoded_frames, indices
 
 
 def finalized_markdown(text: str) -> str:
@@ -1010,11 +1060,12 @@ def finalized_markdown(text: str) -> str:
     match = re.fullmatch(r"\s*```(?:markdown|text)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*", text)
     if "ARISU_POLICY_REFUSAL" in text:
         raise ValueError("request refused by the prompt-only policy")
-    if not match or not match[1].strip() or "```" in match[1]:
+    content = match[1] if match else ""
+    if not content.strip() or "```" in content or re.search(r"(?:^|(?<=\r))[ \t]*~{3,}", content, re.MULTILINE):
         raise ValueError("agent must return one nonempty fenced markdown block")
-    if len(match[1]) > 65536:
+    if len(content) > MAX_PROMPT_CHARS:
         raise ValueError("agent prompt is too large")
-    return match[1].strip()
+    return content
 
 
 def workbench_options(value: Any) -> Dict[str, Any]:
@@ -1028,7 +1079,6 @@ def workbench_options(value: Any) -> Dict[str, Any]:
     for key, default, limit in (
         ("agent", "codex", 16),
         ("skill", "bundled:with-ref", 160),
-        ("motion_notes", "", 16384),
         ("trigger_words", "", 16384),
         ("requirements", "", 32768),
         ("source_id", "", 256),
@@ -1040,10 +1090,12 @@ def workbench_options(value: Any) -> Dict[str, Any]:
     if result["agent"] not in AGENT_IDS:
         raise ValueError("unsupported agent")
     length = str(value.get("context_length", "22"))
-    audio = value.get("audio_context_length", 24)
-    if length not in MOTION_WINDOWS or type(audio) is not int or not 0 <= audio <= 240:
-        raise ValueError("invalid motion lengths")
-    result.update(context_length=int(length), audio_context_length=audio)
+    if length not in MOTION_WINDOWS:
+        raise ValueError("invalid motion context length")
+    result["context_length"] = int(length)
+    picture_tags = value.get("frame_picture_tags")
+    if picture_tags in FRAME_TAG_MODES:
+        result["frame_picture_tags"] = picture_tags
     notes = value.get("reference_notes", {})
     if not isinstance(notes, dict) or len(notes) > 256:
         raise ValueError("invalid reference notes")
@@ -1068,6 +1120,7 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
         "MiniMaxH3MotionContextLoadLatent",
         "VAELoader",
         "PrimitiveNode",
+        "PrimitiveBoolean",
         "PrimitiveInt",
         "PrimitiveFloat",
         "PrimitiveString",
@@ -1112,6 +1165,12 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
     inputs = root.get("inputs", {})
     if not isinstance(inputs, dict):
         raise TypeError("invalid node inputs")
+    # Older workflows can still submit the removed note fields, including links.
+    inputs.pop("motion_notes", None)
+    inputs.pop("motion_audio_notes", None)
+    # Keep the widget position for saved workflows. Masked hold ignores this pinned-only input.
+    if "audio_context_length" in inputs:
+        inputs["audio_context_length"] = 0
     if not motion_enabled or not all(name in inputs for name in ("context_latent", "vae")):
         inputs.pop("context_latent", None)
         inputs.pop("vae", None)
@@ -1139,3 +1198,20 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
 
     visit(node_id)
     return selected
+
+
+def selflift_tile_regions(length: int, tile_count: int = 2) -> List[Tuple[int, int]]:
+    """Split a latent axis into overlapping regions aligned to two-cell H3 patches."""
+    patches = (length + 1) // 2
+    tile_count = max(1, min(tile_count, max(1, patches // 2)))
+    if patches < 4 or tile_count <= 1:
+        return [(0, length)]
+    overlap = min(4, max(1, patches // 8))
+    regions = []
+    for index in range(tile_count):
+        start = max(0, index * patches // tile_count - overlap) * 2
+        end = min(patches, (index + 1) * patches // tile_count + overlap) * 2
+        end = min(end, length)
+        regions.append((start, end))
+    regions[-1] = (regions[-1][0], length)
+    return regions

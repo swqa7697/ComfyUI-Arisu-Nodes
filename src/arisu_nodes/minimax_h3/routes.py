@@ -7,17 +7,29 @@ import json
 import logging
 import mimetypes
 import os
+import stat
 import threading
 from dataclasses import replace
+from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 import folder_paths
 from aiohttp import web
 
-from ..common.core import PREVIEW_CONTENT_TYPE, browse_directory, contained_path, image_content_type, is_animated_image, relative_path
+from ..common.core import (
+    PREVIEW_CONTENT_TYPE,
+    browse_directory,
+    contained_path,
+    expand_save_prefix,
+    image_content_type,
+    is_animated_image,
+    relative_path,
+)
+from ..common.media import StaleResource, UnsupportedMedia, source_path
 from ..common.paths import image_roots, select_root
-from .core import Resource, media_kind
-from .media import StaleResource, UnsupportedMedia, metadata, poster, source_path
+from .core import Resource, canvas_from_megapixels, media_kind
+from .director_media import director_video_path
+from .media import metadata, poster
 from .proxies import ProxyBusy, ProxyJob, ProxyManager
 
 logger = logging.getLogger(__name__)
@@ -119,6 +131,33 @@ def listing(root: str, path: str, tree: bool) -> Dict[str, Any]:
     }
 
 
+def director_project(output_root: str, project: str, aspect_ratio: str, megapixels: str) -> str:
+    """Resolve one take's project against the film canvas and the current server time before queueing both savers."""
+    budget = float(megapixels)
+    if not 0.1 <= budget <= 16:
+        raise ValueError("megapixels must be between 0.1 and 16")
+    width, height = canvas_from_megapixels(aspect_ratio, budget)
+    resolved = expand_save_prefix(project, width, height, datetime.now()) if project.strip() else ""
+    contained_path(output_root, f"{resolved}/director" if resolved else "arisu_director")
+    return resolved
+
+
+def director_take(output_root: str, take: str, video: str, project: str = "") -> Dict[str, bool]:
+    """Check the selected video and Motion Context's latent in the same take directory."""
+    directory = os.path.dirname(director_video_path(take, video, project))
+    available: Dict[str, bool] = {}
+    for kind, filename in (("video", video), ("latent", "clip_00001.safetensors")):
+        path = contained_path(output_root, f"{directory}/{filename}")
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            break
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            break
+        available[kind] = True
+    return available
+
+
 class ProxyResponse(web.FileResponse):
     """Pin a ready proxy until FileResponse has finished streaming its ranges."""
 
@@ -181,6 +220,30 @@ def register_routes(routes: web.RouteTableDef, app: Optional[web.Application] = 
             return handler
 
         return decorate
+
+    @route("GET", "/director-project")
+    async def resolve_director_project(request: web.Request) -> web.Response:
+        query = request.query
+        project = await bounded(
+            director_project,
+            folder_paths.get_output_directory(),
+            query.get("project", ""),
+            query.get("aspect_ratio", ""),
+            query.get("megapixels", ""),
+        )
+        return web.json_response({"project": project}, headers={**HEADERS, "Cache-Control": "no-store"})
+
+    @route("GET", "/director-take")
+    async def inspect_director_take(request: web.Request) -> web.Response:
+        query = request.query
+        result = await bounded(
+            director_take,
+            folder_paths.get_output_directory(),
+            query.get("take", ""),
+            query.get("video", ""),
+            query.get("project", ""),
+        )
+        return web.json_response(result, headers={**HEADERS, "Cache-Control": "no-store"})
 
     @route("GET", "/browse")
     async def browse(request: web.Request) -> web.Response:

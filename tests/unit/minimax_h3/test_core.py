@@ -1,7 +1,7 @@
 """Tests for the ComfyUI-free layer of the MiniMax H3 node family.
 
 The execute-level tests under ``tests/comfyui`` are the regression trunk; this
-file keeps only the boundaries and branches they cannot reach (see CLAUDE.md,
+file keeps only the boundaries and branches they cannot reach (see AGENTS.md,
 Test growth rules).
 """
 
@@ -23,6 +23,7 @@ from src.arisu_nodes.minimax_h3.core import (
     video_frame_count,
     video_latent_t,
 )
+from src.arisu_nodes.minimax_h3.director import segment_frames
 
 
 def test_frame_grid_round_trips_between_pixels_and_latents():
@@ -32,6 +33,16 @@ def test_frame_grid_round_trips_between_pixels_and_latents():
         assert align_frame_count(requested) == aligned, f"case={requested!r}"
         assert video_latent_t(aligned) == latent_t, f"case={aligned!r}"
         assert video_frame_count(latent_t) == aligned, f"case={latent_t!r}"
+
+    # Every slider position works as a fixed request, including both endpoints.
+    # Widening the range must not change the length of the same requested clip.
+    for tenths in range(50, 151):
+        seconds = tenths / 10
+        assert segment_frames(seconds, seconds, seconds) == segment_frames(seconds, 5, 15) == frames_for_duration(seconds)
+    assert segment_frames(5.7, 5.6, 5.8) == 141
+    assert segment_frames(141 / 24, 141 / 24, 141 / 24) == 141
+    with pytest.raises(ValueError, match="duration"):
+        segment_frames(16, 5, 15)
 
 
 def test_video_frame_count_rejects_off_grid_lengths():

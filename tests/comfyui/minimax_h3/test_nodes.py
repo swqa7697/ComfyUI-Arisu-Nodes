@@ -17,9 +17,10 @@ import torch
 from comfy_api.latest import _io, io
 from PIL import Image
 
+from src.arisu_nodes.common.media import StaleResource
 from src.arisu_nodes.minimax_h3 import nodes as h3
 from src.arisu_nodes.minimax_h3.core import EMPTY_RESOURCES, VideoSettings, video_latent_t
-from src.arisu_nodes.minimax_h3.media import StaleResource
+from src.arisu_nodes.minimax_h3.director import EMPTY_FILM
 from src.arisu_nodes.minimax_h3.nodes import ArisuMiniMaxH3HybridToVideo, ArisuMiniMaxH3HybridToVideoAdvanced
 from tests.support.comfy import StubAudioVae, StubClip, StubVae, audio_input, image
 
@@ -88,8 +89,12 @@ def test_first_and_last_frames_only_pin_keyframes():
     kwargs = _base_kwargs()
     kwargs.update(first_frame=image(768, 768), first_frame_mode="pad", first_frame_pad_color="#ff0000")
     kwargs.update(last_frame=image(512, 512), last_frame_mode="stretch")
-    ArisuMiniMaxH3HybridToVideo.execute(**kwargs)
+    guide_values = _cond_values(ArisuMiniMaxH3HybridToVideo.execute(**kwargs))
     padded, stretched = kwargs["vae"].encoded
+    for (source_key, pixels), guide, fitted in zip(
+        guide_values["arisu_keyframe_pixels"], guide_values["minimax_keyframes"], (padded, stretched), strict=True
+    ):
+        assert source_key is guide["latent"] and pixels is fitted
     assert tuple(padded.shape) == tuple(stretched.shape) == (1, 768, 1344, 3)
     red = torch.tensor([1.0, 0.0, 0.0]).expand(1, 768, 288, 3)
     assert torch.equal(padded[:, :, :288], red)
@@ -319,3 +324,85 @@ def test_studio_bundles_originals_and_rejects_invalid_or_conflicting_resources(t
     ):
         with pytest.raises(ValueError):
             studio.execute("16:9 (Widescreen)", False, json.dumps(invalid))
+
+    # Director binds the same library source to different roles in each segment.
+    # Only its selected sources reach Hybrid, in the resolved numbering order.
+    film = json.loads(EMPTY_FILM)
+    film["film"].update(frame_picture_tags="before_refs", megapixels=0.1, min_seconds=15, max_seconds=15)
+    film["assets"] = [first, *state["references"]]
+    film["assets"][1]["muted"] = False  # Unbound and undecodable, but irrelevant to both selected segments.
+    segment = {
+        "id": "arrival",
+        "intent": "arrival",
+        "seconds": 15,
+        "transition": "cut",
+        "overlap_frames": 0,
+        "prompt": "<Picture:first> by the door",
+        "opening": "outside",
+        "closing": "at door",
+        "bindings": [{"asset_id": "first", "role": "image"}],
+        "skill": "bundled:with-ref",
+        "skill_reason": "image reference",
+        "skill_locked": False,
+    }
+    second = {
+        **segment,
+        "id": "inside",
+        "transition": "continuation",
+        "overlap_frames": 22,
+        "prompt": "<Picture:first> follows <Picture:ref>",
+        "bindings": [{"asset_id": "first", "role": "first"}, {"asset_id": "ref", "role": "image"}],
+    }
+    film.update(segments=[segment, second], selected="arrival")
+    director = h3.ArisuMiniMaxH3DirectorWorkbench
+    assert "geiru_drop" not in film["film"]
+    prompt, settings, resources = director.execute(json.dumps(film))
+    assert prompt == "<Picture 1> by the door" and settings.length == 362
+    assert [r.id for r in resources.sources()] == ["first"] and resources.first is None
+    film.update(selected="inside", assets=list(reversed(film["assets"])))
+    prompt, settings, resources = director.execute(json.dumps(film))
+    assert prompt == "<Picture 1> follows <Picture 2>" and resources.first.crop == (1, 2, 10, 9)
+    assert [r.id for r in resources.images] == ["ref"]
+    # A legacy film can request short generations. The visible predecessor must
+    # still supply the overlap, and the next segment must retain a new frame.
+    short = {**film, "film": {**film["film"], "min_seconds": 0.2}}
+    short["segments"] = [{**segment, "seconds": 0.5}, second]
+    assert "predecessor has too few frames" in director.validate_inputs(json.dumps(short))
+    short["segments"] = [segment, {**second, "seconds": 1.0}]
+    assert "no delivered frames" in director.validate_inputs(json.dumps(short))
+    short.update(selected="arrival", segments=[{**segment, "seconds": 0.2}, second])
+    assert "no delivered frames" in director.validate_inputs(json.dumps(short))
+    # At 124 sampled frames, 56 held frames fit in the picture, but 73 frames of carried sound do not.
+    short.update(selected="inside", segments=[segment, {**second, "seconds": 5, "overlap_frames": 56}])
+    assert "158 sampled frames" in director.validate_inputs(json.dumps(short))
+    short["segments"][1]["seconds"] = 6
+    assert director.validate_inputs(json.dumps(short)) is True
+    # Unpack emits the selected continuation's full generation length, before its 22-frame trim.
+    assert tuple(h3.ArisuMiniMaxH3UnpackVideoSettings.execute(settings)) == (
+        settings.width,
+        settings.height,
+        362,
+        settings.aspect_ratio,
+        1.0,
+        settings.width,
+        settings.height,
+    )
+    clip, _ = _run(prompt=prompt, video_settings=settings, resources=resources)
+    assert [tuple(ref["data"].shape[1:3]) for ref in clip.tokenize_kwargs["minimax_ref_items"]] == [
+        (settings.height, settings.width),
+        (64, 96),
+    ]
+    film["film"]["megapixels"] = 0.2
+    assert director.execute(json.dumps(film))[2].first.crop == (1, 2, 10, 9)
+    film["film"]["aspect_ratio"] = "1:1 (Square)"
+    assert director.execute(json.dumps(film))[2].first.crop == (10, 0, 61, 61)
+    second["bindings"].pop()
+    assert "asset ref" in director.validate_inputs(json.dumps(film))
+    with pytest.raises(ValueError, match="inside.*asset ref"):
+        director.execute(json.dumps(film))
+    second["prompt"] = "<Picture:first>"
+    first["revision"] = resources.first.revision
+    Image.new("RGB", (81, 61), "yellow").save(tmp_path / "frame.png")
+    for operation in (director.execute, director.fingerprint_inputs):
+        with pytest.raises(ValueError, match="inside.*asset first"):
+            operation(json.dumps(film))

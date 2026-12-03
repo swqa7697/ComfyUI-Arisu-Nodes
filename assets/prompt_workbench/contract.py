@@ -7,14 +7,34 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
-POLICY_REVISION = 6
+POLICY_REVISION = 7
 REFUSAL = "ARISU_POLICY_REFUSAL"
 INPUTS = Path("/inputs")
 SKILL = Path("/skill")
 TOOLS = ("get_context", "read_skill")
 MAX_TEXT = 1024 * 1024
+MAX_PROMPT_CHARS = 65536
+# Keep match offsets in the original string. Unicode line separators can be
+# part of the draft itself, including inside JSON strings.
+FENCE_LINE = re.compile(r"(?:^|(?<=\r))[ \t]*(`{3,}|~{3,})([^\r\n]*)(?:\r\n?|\n|\Z)", re.MULTILINE)
+
+
+class WorkbenchResponseError(ValueError):
+    """Report a fixed prompt validation or Workbench policy error code to the host."""
+
+
+class DirectorBudgetError(ValueError):
+    """Identify a one-shot input or output limit for the host's review UI."""
+
+
+class DirectorResponseError(ValueError):
+    """Identify invalid output separately from a confirmed budget limit."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__("Director response validation failed: " + reason)
 
 
 def read_text(path: Path, limit: int = MAX_TEXT) -> str:
@@ -57,6 +77,12 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
     data = json.loads(read_text(path))
     if not isinstance(data, dict) or data.get("version") != 3 or not isinstance(data.get("assets"), list):
         raise ValueError("unsupported context manifest")
+    workbench = data.get("workbench")
+    if workbench == "director":
+        if not isinstance(data.get("director"), dict) or data["director"].get("task") not in ("plan", "refine"):
+            raise ValueError("invalid Director task")
+    elif workbench != "prompt" or "director" in data:
+        raise ValueError("invalid workbench")
     seen = {}
     for index, asset in enumerate(data["assets"], 1):
         if not isinstance(asset, dict) or not isinstance(asset.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", asset["id"]):
@@ -107,11 +133,35 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
                 link(frame["asset_id"], "reference_video_frame", entry["id"], entry["note"])
         elif entry["kind"] != "audio" or inspection != {"type": "none"}:
             raise ValueError("invalid reference type")
-    motion = data.get("motion", {})
-    if bool(motion.get("stills")) != bool(motion.get("present")):
+    motion = data.get("motion")
+    if not isinstance(motion, dict) or not isinstance(motion.get("stills"), list) or motion.get("present") is not bool(motion["stills"]):
         raise ValueError("motion presence mismatch")
+    head = motion.get("context_length")
+    tail = motion.get("tail_trim_frames")
+    audio = motion.get("audio_context_length")
+    if (
+        motion.get("hold") != "masked"
+        or type(tail) is not int
+        or tail != 17
+        or type(head) is not int
+        or head not in (0, 5, 22, 39, 56)
+        or type(audio) is not int
+        or audio != (head + tail if head else 0)
+    ):
+        raise ValueError("invalid masked motion window")
+    # Director can plan or revise a continuation before a previous take exists.
+    if (motion["present"] and not head) or (workbench == "prompt" and bool(head) != motion["present"]):
+        raise ValueError("motion evidence does not match the continuation")
+    if "previous_prompt" in motion:
+        previous = motion["previous_prompt"]
+        if workbench != "prompt" or motion.get("present") is not True:
+            raise ValueError("previous prompt requires a Prompt Workbench continuation")
+        if not isinstance(previous, str) or not previous.strip() or len(previous) > MAX_PROMPT_CHARS:
+            raise ValueError("invalid previous prompt")
+    if workbench == "prompt" and any(key in motion for key in ("notes", "audio_notes", "audio_continuity")):
+        raise ValueError("unexpected motion notes")
     for frame in motion.get("stills", []):
-        link(frame["asset_id"], "motion", "motion", motion["notes"])
+        link(frame["asset_id"], "motion", "motion", motion["notes"] if workbench == "director" else "")
     if linked != set(seen):
         raise ValueError("unassociated attachment")
     return data
@@ -125,11 +175,36 @@ def skill_text(relative: str, root: Path = SKILL) -> str:
     return read_text(path)
 
 
-def final_response(value: str) -> str:
-    """Validate stream output, including the explicit policy refusal signal."""
-    if not isinstance(value, str) or REFUSAL in value:
-        raise ValueError("request refused by the prompt-only policy")
-    match = re.fullmatch(r"\s*```(?:markdown|text)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*", value)
-    if not match or not match[1].strip() or "```" in match[1] or len(match[1]) > 65536:
-        raise ValueError("agent must return one nonempty markdown or plain-text fence")
-    return value
+def _fenced_body(value: str, labels: Tuple[str, ...]) -> Optional[str]:
+    """Read exactly one complete block and exclude only its delimiter lines."""
+    # A backtick in a backtick fence's info string makes it an inline mention.
+    fences = (m for m in FENCE_LINE.finditer(value) if m[1][0] != "`" or "`" not in m[2])
+    opening = next(fences, None)
+    closing = next(fences, None)
+    if opening is None or closing is None or next(fences, None) is not None:
+        return None
+    if opening[2].strip(" \t") not in labels or closing[2].strip(" \t") or not closing[1].startswith(opening[1]):
+        return None
+    body = value[opening.end() : closing.start()].removesuffix("\n").removesuffix("\r")
+    return body if body.strip() and "```" not in body else None
+
+
+def final_response(value: str, director: bool = False) -> str:
+    """Extract the single draft from provider output, preserving its body verbatim."""
+    if not isinstance(value, str):
+        value = ""
+    if REFUSAL in value:
+        raise WorkbenchResponseError("refused")
+    labels = ("json", "markdown", "text", "") if director else ("markdown", "text", "")
+    content = _fenced_body(value.removeprefix("\ufeff").strip(), labels)
+    if content is None:
+        if director:
+            raise DirectorResponseError("format")
+        raise WorkbenchResponseError("format")
+    if director:
+        size = len(content.encode("utf-8"))
+        if size > 256 * 1024:
+            raise DirectorBudgetError(f"Director response is {size} UTF-8 bytes; the output limit is 262144 bytes.")
+    elif len(content) > MAX_PROMPT_CHARS:
+        raise WorkbenchResponseError("length")
+    return content

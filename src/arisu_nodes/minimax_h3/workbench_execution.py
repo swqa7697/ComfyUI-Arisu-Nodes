@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import functools
 import inspect
+import json
 import logging
+import os
 import threading
-import time
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import execution
 import folder_paths
+import nodes
 
+from ..common.core import contained_path
+from ..common.media import MediaRef, revision_for, source_file, source_path
+from .core import MAX_PROMPT_CHARS, MOTION_WINDOWS
 from .workbench_context import context_inputs
 
 logger = logging.getLogger(__name__)
@@ -42,8 +47,11 @@ def install():
             job, approved = registration
             original = self.caches
             try:
-                if job.cancelled.is_set() or time.monotonic() > job.deadline or prompt is not approved or execute_outputs != [job.node_id]:
+                job.check_preparation_time()
+                if prompt is not approved or execute_outputs != [job.node_id]:
                     raise ValueError("Workbench motion preparation authorization expired")
+                if job.cpu_context and not job.director and "context_latent" in prompt[job.node_id]["inputs"]:
+                    prompt = _pin_motion_source(job, prompt)
                 self.caches = execution.CacheSet(cache_type=self.cache_type, cache_args=self.cache_args)
                 if self.cache_type == execution.CacheType.RAM_PRESSURE:
                     release_private = self.caches.outputs.ram_release
@@ -99,11 +107,95 @@ def discard(prompt_id: str):
         _pending.pop(prompt_id, None)
 
 
-def vae_identity(job: Any) -> str:
-    """Identify installed VAE weights without loading a model or touching GPU state."""
-    source = job.graph[job.node_id]["inputs"]["vae"][0]
+def _source_node(job: Any, name: str) -> str:
+    """Follow validated reroutes to the loader that supplies a preparation input."""
+    source = job.graph[job.node_id]["inputs"][name][0]
     while job.graph[source]["class_type"] == "Reroute":
         source = next(iter(job.graph[source]["inputs"].values()))[0]
+    return source
+
+
+def _pin_motion_source(job: Any, graph: Dict[str, Any]) -> Dict[str, Any]:
+    """Run the connected Load Latent on the exact contained file whose revision we captured."""
+    job.motion_source = None
+    source = _source_node(job, "context_latent")
+    entry = graph[source]
+    if entry["class_type"] != "MiniMaxH3MotionContextLoadLatent":
+        raise ValueError("unsupported motion context loader")
+    index = context_inputs(graph, source, job.roots, ("clip_index",)).get("clip_index", 0)
+    identify = getattr(nodes.NODE_CLASS_MAPPINGS[entry["class_type"]], "IS_CHANGED", None)
+    if int(index) <= 0 or not callable(identify):
+        return graph
+    options = {"clip_index": index, **context_inputs(graph, source, job.roots, ("latent_path", "folder", "stock_format"))}
+    folder = options.get("folder", "output")
+    if folder not in ("input", "output"):
+        raise ValueError("unsupported motion context folder")
+    root = Path(job.roots[folder])
+    canonical_root = root.resolve()
+    path = Path(options["latent_path"].strip().strip('"').strip("'"))
+    # Load Latent accepts exact files, including absolute names inside its selected built-in root.
+    if path.is_absolute():
+        path = path.relative_to(root) if path.is_relative_to(root) else path.relative_to(canonical_root)
+    contained_path(str(root), str(path), allow_empty=True)
+
+    # Motion Context 0.8 identifies the file it actually selected as path:mtime_ns:owned[:stock].
+    # The loader owns default folders, numbered/legacy slots and ties. Other fingerprint formats
+    # can still supply their usual frames, but cannot establish the provenance of a prompt.
+    try:
+        fingerprint = identify(**options)
+    except (OSError, TypeError, ValueError):
+        return graph
+    suffix = ":owned:stock" if options.get("stock_format") else ":owned"
+    if not isinstance(fingerprint, str) or not fingerprint.endswith(suffix):
+        return graph
+    filename, separator, modified = fingerprint.removesuffix(suffix).rpartition(":")
+    if not separator or not modified.isdecimal() or not Path(filename).is_absolute():
+        return graph
+    resolved = source_path(job.roots, folder, Path(filename).relative_to(canonical_root).as_posix())
+    relative = Path(resolved).relative_to(canonical_root).as_posix()
+    info = os.stat(resolved)
+    revision = revision_for(info)
+    if info.st_mtime_ns == int(modified):
+        job.motion_source = MediaRef(folder, relative, revision)
+    # Only the already-authorized private graph gets this concrete filename. A later file in the
+    # same numbered slot cannot change the loader's choice between fingerprinting and execution.
+    inputs = {**entry["inputs"], **options, "latent_path": relative}
+    return {**graph, source: {**entry, "inputs": inputs, "is_changed": [revision]}}
+
+
+def motion_metadata(job: Any) -> Tuple[Optional[str], int]:
+    """Read the matched predecessor's optional prompt and trimmed head length."""
+    if job.motion_source is None:
+        return None, 0
+    previous_head = 0
+    try:
+        # Read the bounded header through a verified descriptor. A slot replaced since the
+        # loader ran can still contribute its already-loaded pictures, but never another text.
+        with source_file(job.roots, job.motion_source) as handle:
+            size = int.from_bytes(handle.read(8), "little")
+            if not 0 < size <= 1024 * 1024:
+                return None, 0
+            raw = handle.read(size)
+            if len(raw) != size or revision_for(os.fstat(handle.fileno())) != job.motion_source.revision:
+                return None, 0
+        header = json.loads(raw.decode("utf-8"))
+        labels = header.get("__metadata__") if isinstance(header, dict) else None
+        if not isinstance(labels, dict):
+            return None, 0
+        if labels.get("pin_frames") in MOTION_WINDOWS:
+            previous_head = int(labels["pin_frames"])
+        value = labels.get("prompt")
+        if isinstance(value, str) and len(value) <= MAX_PROMPT_CHARS and value.strip() and "\x00" not in value:
+            value.encode("utf-8")  # JSON can contain escaped, unpaired surrogate code points.
+            return value, previous_head
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None, previous_head
+
+
+def vae_identity(job: Any) -> str:
+    """Identify installed VAE weights without loading a model or touching GPU state."""
+    source = _source_node(job, "vae")
     selection = context_inputs(job.graph, source, job.roots, ("vae_name",))["vae_name"]
     if selection not in folder_paths.get_filename_list("vae"):
         raise ValueError("select an installed video VAE")

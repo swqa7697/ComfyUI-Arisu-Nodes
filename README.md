@@ -56,31 +56,44 @@ edit `roots` with existing absolute paths (`"D:/Photos"` on Windows), then resta
 ```
 
 ComfyUI's `input` and `output` directories are available by default.
-Choose only media directories you intend to share with clients of this server.
+Clients can browse these roots and use **Assemble Video → Delete Files…** to delete selected videos wherever the ComfyUI process has filesystem permission.
 JSONC supports comments; omit trailing commas.
 
 #### Optional setup
 
-- **Agent generation:** install Docker with Linux container support and give the ComfyUI process access to its daemon.
-  Open **Settings → Arisu Nodes → Prompt Workbench → Agents** to build an agent image, sign in,
-  and select a model and reasoning effort. Docker Desktop must use Linux containers on macOS/Windows. Provider accounts and settings are shared by users of the ComfyUI instance.
 - **Custom prompt skills:** place each skill folder, including its `SKILL.md` and supporting files, at
   `user/__arisu_nodes/skills/<skill-name>/` under ComfyUI's user directory. The pack creates the `skills`
-  directory on startup; administrators manage its contents. Select `custom:<skill-name>` in Prompt Workbench.
+  directory on startup; administrators manage its contents. Select `custom:<skill-name>` in either Workbench.
+  To make a writing skill eligible for automatic Director selection, add a `director.json` beside `SKILL.md`.
+  Provide a short `purpose`, a description of its writing `characteristics`, and an `inputs` array listing supported roles from `first`, `last`, `image`, `video`, and `audio`. Use an empty array for text-only writing.
 
-In Prompt Workbench, choose a skill, connect your contexts, and click **Generate prompt**.
-For a first clip, turn off **Motion Context → Enable motion context** to keep the wires
-connected and generate without waiting for the video queue. Settings and references use
-CPU; enabled motion decoding uses the queued GPU with a separate preparation cache.
-**Agent time** shows elapsed generation time in the node and Generation results, excluding queueing
-and media preparation. The final duration stays available while the workflow remains open.
-Open **Generation results**, review the **Output Prompt** tab, and click **Apply to Workbench**
-to replace the finalized prompt. Use Undo to restore the previous text. Workflow edits and
-switching between open tabs preserve the running job and its result.
+## Using the pack
 
-Generation uses your selected skill, context notes, and cropped images. Videos contribute
-up to eight stills from the selected clip; audio contributes notes only. Agents are restricted
-to prompt generation, with web search, commands, and file editing disabled.
+To try a complete graph, open one of the [example workflows](example_workflows).
+
+### Save node layer order
+
+In **Settings → Arisu Nodes → Workflow**, enable **Save Node Layer Order** to remember which overlapping nodes appear in front. Enable **Restore Node Layer Order** to apply that order when opening a workflow.
+
+### Write a MiniMax H3 prompt
+
+Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft with Codex or Grok.
+
+1. For agent generation, set up Docker with Linux container support on the ComfyUI host. Open **Settings → Arisu Nodes → Prompt Workbench → Agents**, build the agent image, sign in, and select a model.
+2. In **Prompt Workbench**, choose a writing skill and enter your **Requirements**. Connect **Video Settings** and **Resource Studio** to supply clip settings and references. For a continuation, the agent uses the previous clip’s final frames and its saved prompt when available. Describe what happens next in **Requirements**.
+3. Click **Generate prompt**. Review the **Output Prompt** in **Generation results**, then select **Apply to Workbench** to use it.
+
+### Direct a multi-segment film
+
+Connect **Director Workbench** to the `prompt`, `video_settings`, and `resources` inputs on **MiniMax H3 Hybrid to Video**. In **Film Setup**, enter the film requirements and choose a duration range for individual segments.
+
+Add reference material to the asset library and click **Plan the film**. Review and apply the plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
+
+### Save and assemble takes
+
+Connect your video to **Save Video Segment**, enter a project name, and set `clip_name`. Each render saves a separate take so you can compare performances or edits.
+
+In **Assemble Video**, select takes from the project, browse for existing videos, or choose **Import from Director** to use the film's current takes in sequence. Reorder the clips and preview their joins with sound. Choose **Check Export** to review the duration and frame count, then **Export** to save the film under `<project>/exports/`.
 
 ## Nodes
 
@@ -95,21 +108,28 @@ Click a node name for its full reference, also available through the node's righ
 | [Preview & Save Image](web/docs/ArisuPreviewSaveImage/en.md)                  | Preview images and save them on demand.                     |
 | [Preview & Save Image (Upscale)](web/docs/ArisuPreviewSaveImageUpscale/en.md) | Upscale previewed images when saving.                       |
 | [Load Image (Browse)](web/docs/ArisuLoadImage/en.md)                          | Browse and crop images from configured directories.         |
-| [Resize Image](web/docs/ArisuResizeImage/en.md)                               | Resize and preview images by cropping, padding, fitting, or stretching; runs with unconnected outputs. |
+| [Resize Image](web/docs/ArisuResizeImage/en.md)                               | Resize and preview images by cropping, padding, fitting, or stretching. |
+| [Save Video Segment](web/docs/ArisuSaveVideoSegment/en.md)                    | Save each render as a separate take with lossless audio for editing. |
+| [Assemble Video](web/docs/ArisuAssembleVideo/en.md)                           | Arrange takes, preview joins, and export the finished film. |
 
 ### MiniMax H3
 
 | Node                                                                                        | Summary                                                                       |
 | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| [MiniMax H3 Model Loader](web/docs/ArisuMiniMaxH3ModelLoader/en.md)                         | Load H3 natively or experimentally replace an inclusive AdaLN block range.    |
+| [MiniMax H3 Model Loader](web/docs/ArisuMiniMaxH3ModelLoader/en.md)                         | Load an H3 checkpoint or combine two compatible checkpoints in hybrid mode.    |
+| [MiniMax H3 Director Workbench](web/docs/ArisuMiniMaxH3DirectorWorkbench/en.md)             | Plan and render a film as a sequence of individually editable H3 generations. |
 | [MiniMax H3 Prompt Workbench](web/docs/ArisuMiniMaxH3PromptWorkbench/en.md)                 | Write prompts or generate and review drafts with Codex or Grok.               |
 | [MiniMax H3 Resource Studio](web/docs/ArisuMiniMaxH3ResourceStudio/en.md)                   | Arrange, crop, and trim keyframes and image, video, or audio references.      |
-| [MiniMax H3 Hybrid to Video](web/docs/ArisuMiniMaxH3HybridToVideo/en.md)                    | Combine keyframes and media references into H3 conditioning and an AV latent. |
-| [MiniMax H3 Hybrid to Video (Advanced)](web/docs/ArisuMiniMaxH3HybridToVideoAdvanced/en.md) | Add upscaled conditioning for two-pass workflows.                             |
+| [MiniMax H3 Hybrid to Video](web/docs/ArisuMiniMaxH3HybridToVideo/en.md)                    | Prepare an H3 video from a prompt, keyframes, and reference media. |
+| [MiniMax H3 Hybrid to Video (Advanced)](web/docs/ArisuMiniMaxH3HybridToVideoAdvanced/en.md) | Set up H3 video generation with a second pass at a higher resolution. |
 | [MiniMax H3 Video Settings](web/docs/ArisuMiniMaxH3VideoSettings/en.md)                     | Set canvas size, aspect ratio, and duration in one bundle.                    |
 | [MiniMax H3 Video Settings (Upscale)](web/docs/ArisuMiniMaxH3VideoSettingsUpscale/en.md)    | Include a target size for latent upscaling.                                   |
+| [MiniMax H3 Unpack Video Settings](web/docs/ArisuMiniMaxH3UnpackVideoSettings/en.md)       | Extract individual settings, including frame count, from a Director or Video Settings bundle. |
+| [MiniMax H3 SelfLift Progressive Sampler](web/docs/ArisuMiniMaxH3SelfLiftProgressiveSampler/en.md) | Generate video and audio with progressive video upscaling. |
 
-See [example workflows](example_workflows) for ready-made graphs and the [changelog](CHANGELOG.md) for release notes.
+## Acknowledgments
+
+The **MiniMax H3 SelfLift Progressive Sampler** is a port of the original H3 sampler from [facok/comfyui-SelfLift](https://github.com/facok/comfyui-SelfLift). We thank the upstream contributors for adapting SelfLift to MiniMax H3 audio-video sampling.
 
 ## License
 

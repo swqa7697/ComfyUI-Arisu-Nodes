@@ -12,13 +12,36 @@ import sys
 import tempfile
 from typing import Any, Dict, Iterator, List, Tuple
 
-from contract import POLICY_REVISION, context, final_response, read_text
-from events import ActivityStream, EventValidationError, diagnostic
+from contract import (
+    MAX_TEXT,
+    POLICY_REVISION,
+    DirectorBudgetError,
+    DirectorResponseError,
+    WorkbenchResponseError,
+    context,
+    final_response,
+    read_text,
+)
+from events import (
+    ActivityStream,
+    EventValidationError,
+    ProviderNotice,
+    ProviderResultError,
+    activity_entry,
+    check_policy_hook,
+    diagnostic,
+    reports_token_limit,
+)
 from gate import AUDIT
 from runtime import Runtime, stop_on_signal
 
 BASIC = ("low", "medium", "high")
-PROMPT = "Read the selected skill and all video generation context through Workbench MCP, use the attached images and their matching notes, and return the MiniMax H3 prompt."
+PROMPT = (
+    "Read the selected skill and all video generation context through Workbench MCP, use the attached images and their matching notes, "
+    "and return the finished MiniMax H3 prompt in one text fence."
+)
+EVENT_LIMIT = 1024 * 1024
+STREAM_LIMIT = 16 * 1024 * 1024
 
 
 def adapter_for(agent: str) -> Any:
@@ -41,10 +64,10 @@ def audit() -> List[Dict[str, Any]]:
     return records
 
 
-def pipe_lines(process: subprocess.Popen) -> Iterator[Tuple[str, str]]:
+def pipe_lines(process: subprocess.Popen, agent: str) -> Iterator[Tuple[str, bytes]]:
     """Drain ready pipe bytes without TextIO read-ahead or blocking on partial lines."""
     selector = selectors.DefaultSelector()
-    buffers: Dict[str, bytes] = {"stdout": b"", "stderr": b""}
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
     total = 0
     try:
         selector.register(process.stdout, selectors.EVENT_READ, "stdout")
@@ -53,24 +76,23 @@ def pipe_lines(process: subprocess.Popen) -> Iterator[Tuple[str, str]]:
             for key, _mask in selector.select(timeout=0.2):
                 chunk = os.read(key.fd, 65536)
                 total += len(chunk)
-                if total > 16 * 1024 * 1024:
+                if total > STREAM_LIMIT:
                     raise ValueError("agent event exceeds limit")
-                data = buffers[key.data] + chunk
-                lines = data.split(b"\n")
-                buffers[key.data] = lines.pop()
                 if not chunk:
                     selector.unregister(key.fileobj)
-                    if buffers[key.data]:
-                        lines.append(buffers[key.data])
-                    buffers[key.data] = b""
-                for line in lines:
-                    if len(line) > 1024 * 1024:
+                buffer = buffers[key.data]
+                # A Grok event can wrap multiple full, JSON-escaped MCP results.
+                limit = STREAM_LIMIT if agent == "grok" and key.data == "stdout" else EVENT_LIMIT
+                parts = chunk.split(b"\n")
+                for index, part in enumerate(parts):
+                    buffer.extend(part)
+                    if len(buffer) > limit:
                         raise ValueError("agent event exceeds limit")
-                    yield key.data, line.decode("utf-8")
-                if len(buffers[key.data]) > 1024 * 1024:
-                    raise ValueError("agent event exceeds limit")
+                    if index < len(parts) - 1 or (not chunk and buffer):
+                        yield key.data, bytes(buffer)
+                        buffer.clear()
             # Keep policy audits running even when both pipes are idle.
-            yield "", ""
+            yield "", b""
     finally:
         selector.close()
 
@@ -84,8 +106,23 @@ def generate(agent: str, options: Dict[str, Any]):
     details = adapter.inspect()
     if details.get("policy_revision") != POLICY_REVISION or not details.get("policy_ready"):
         raise ValueError("agent policy is incompatible; update its image")
+    command_options = {}
+    window = options.get("context_window")
+    if window is not None:
+        selected = next((item for item in details.get("models", []) if item["id"] == model), {}) if agent == "grok" else {}
+        if type(window) is not int or window <= 0 or window not in selected.get("context_windows", []):
+            raise ValueError("context window is unavailable for the selected model")
+        command_options["context_window"] = window
     manifest = context()
-    prompt = PROMPT + "\nAttachment identity index (image order is one-based):\n" + json.dumps(manifest["assets"], ensure_ascii=False)
+    director = manifest.get("director")
+    instruction = (
+        "Read the complete Director task and skills via Workbench MCP. Return the structured film or segment draft in one json fence."
+        " Use director.library[].id for bindings and stable prompt tags. Match each non-motion attachment by resource_id."
+        " Use motion stills only to inspect the predecessor."
+        if director
+        else PROMPT
+    )
+    prompt = instruction + "\nAttachment identity index (image order is one-based):\n" + json.dumps(manifest["assets"], ensure_ascii=False)
     final = ""
     completed = False
     # Codex reads text from stdin to avoid the per-argument limit on large note sets.
@@ -93,27 +130,32 @@ def generate(agent: str, options: Dict[str, Any]):
         prompt_input.write(prompt)
         prompt_input.seek(0)
         process = subprocess.Popen(
-            adapter.command(model, effort, prompt, manifest["assets"]),
+            adapter.command(model, effort, prompt, manifest["assets"], **command_options),
             stdin=prompt_input,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            # Grok otherwise spills MCP replies above 20,000 bytes to a session file.
+            env={**os.environ, "GROK_MAX_MCP_OUTPUT_BYTES": str(MAX_TEXT)} if agent == "grok" else None,
             text=True,
             start_new_session=True,
         )
     display = ActivityStream()
-    lines = pipe_lines(process)
+    lines = pipe_lines(process, agent)
+    pending_failure = ""
+    event = None
     try:
-        for source, line in lines:
+        for source, raw in lines:
             if not source:
                 audit()
                 for rendered in display.flush(agent):
                     print(rendered, flush=True)
                 continue
+            line = raw.decode("utf-8")
             if source == "stderr":
-                print("[cli] " + line.rstrip(), flush=True)
+                # A carriage return from the CLI must stay inside its prefixed line.
+                print("[cli] " + line.rstrip().replace("\r", " "), flush=True)
                 adapter.check_stderr(line)
-                if "hook" in line.lower() and any(word in line.lower() for word in ("fail", "error", "timeout", "timed out")):
-                    raise ValueError("agent policy hook failed")
+                check_policy_hook(line)
                 continue
             event = None
             try:
@@ -122,8 +164,28 @@ def generate(agent: str, options: Dict[str, Any]):
                     raise EventValidationError("Agent emitted events after completion")
                 if not isinstance(event, dict):
                     raise EventValidationError("Malformed agent event envelope")
+                if len(raw) > EVENT_LIMIT:
+                    # Only Grok stdout can pass the pipe's ordinary frame limit.
+                    adapter.check_large_tool_result(event, len(raw), EVENT_LIMIT)
+                if director and agent == "grok" and event.get("type") in ("error", "turn.failed") and reports_token_limit(event):
+                    raise DirectorBudgetError("Director task exceeded the provider context or output budget")
                 value = adapter.event(event)
+                if isinstance(value, ProviderNotice):
+                    print(activity_entry("progress", value.text), flush=True)
+                    continue
                 rendered = display.render(event, agent)
+            except ProviderResultError as error:
+                # Codex may supply a more specific cause in turn.failed. Retain
+                # a standalone error if the stream ends without that final frame.
+                if agent == "codex" and event["type"] == "error":
+                    if not pending_failure or str(error) != "execution":
+                        pending_failure = str(error)
+                    continue
+                if pending_failure and str(error) == "execution":
+                    raise ProviderResultError(pending_failure) from None
+                raise
+            except DirectorBudgetError:
+                raise
             except (ValueError, TypeError, AttributeError, KeyError) as error:
                 reason = str(error) if isinstance(error, EventValidationError) else "Provider event rejected or malformed"
                 print(diagnostic(event, agent, details.get("version"), reason), flush=True)
@@ -131,18 +193,55 @@ def generate(agent: str, options: Dict[str, Any]):
             if rendered is not None:
                 print(rendered, flush=True)
             completed = adapter.is_complete(event)
-            if value:
+            if value is not None:
                 final = value
-        if process.wait() != 0 or not completed:
+        status = process.wait()
+        if pending_failure:
+            event = {"type": "error"}
+            raise ProviderResultError(pending_failure)
+        if status or not completed:
+            if agent == "codex":
+                event = {"exit_code": status}
+                raise ProviderResultError("execution" if completed else "incomplete")
             raise ValueError("agent execution failed")
-        final_response(final)
+        if not final.strip():
+            raise ProviderResultError("empty_response")
+        content = final_response(final, director=bool(director))
         records = audit()
         if not any(r["tool"] == "get_context" for r in records) or not any(
             r["tool"] == "read_skill" and r["arguments"] == {"path": "SKILL.md"} for r in records
         ):
             raise ValueError("agent did not read the required context and skill through the managed gate")
+        if director:
+            # A writing skill may serve many segments. Audit each distinct selection once.
+            try:
+                payload = json.loads(content)
+            except (ValueError, RecursionError):
+                raise DirectorResponseError("json") from None
+            if not isinstance(payload, dict):
+                raise DirectorResponseError("structure")
+            segments = payload.get("segments") if director["task"] == "plan" else [payload.get("segment")]
+            if not isinstance(segments, list) or not segments or not all(isinstance(s, dict) for s in segments):
+                raise DirectorResponseError("structure")
+            paths = {row["id"]: row["path"] for row in director["writing_skills"]}
+            required_paths = set()
+            for segment in segments:
+                skill = segment.get("skill")
+                if not isinstance(skill, str) or skill not in paths:
+                    raise DirectorResponseError("skill")
+                required_paths.add(paths[skill])
+            read = {r["arguments"].get("path") for r in records if r["tool"] == "read_skill"}
+            if not required_paths.issubset(read):
+                raise DirectorResponseError("skill_unread")
+        label = "json" if director else "text"
+        # Keep a trailing CR in the draft distinct from the closing line break.
+        newline = "\r\n" if content.endswith("\r") else "\n"
+        final = f"```{label}\n{content}{newline}```"
         print("ARISU_AUDIT " + json.dumps(records), flush=True)
-        print("ARISU_RESULT " + json.dumps({"final": final}), flush=True)
+        print("ARISU_RESULT " + json.dumps({"final": final}, ensure_ascii=False), flush=True)
+    except ProviderResultError:
+        print(diagnostic(event, agent, details.get("version"), agent.capitalize() + " result details", kind="details"), flush=True)
+        raise
     finally:
         lines.close()
         if process.poll() is None:
@@ -172,7 +271,20 @@ def main():
                 (runtime.auth / "auth.json").unlink(missing_ok=True)
             raise SystemExit(result)
         elif action == "generate":
-            generate(agent, json.loads(sys.stdin.buffer.read(65536)))
+            try:
+                generate(agent, json.loads(sys.stdin.buffer.read(65536)))
+            except ProviderResultError as error:
+                print("ARISU_" + agent.upper() + "_ERROR " + str(error), flush=True)
+                raise SystemExit(1) from None
+            except WorkbenchResponseError as error:
+                print("ARISU_WORKBENCH_ERROR " + str(error), flush=True)
+                raise SystemExit(1) from None
+            except DirectorBudgetError:
+                print('ARISU_DIRECTOR_ERROR {"reason": "budget"}', flush=True)
+                raise
+            except DirectorResponseError as error:
+                print("ARISU_DIRECTOR_ERROR " + json.dumps({"reason": error.reason}), flush=True)
+                raise
         else:
             raise ValueError("unsupported action")
 

@@ -6,26 +6,29 @@ import base64
 import builtins
 import importlib
 import importlib.util
+import io
 import json
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
 from src.arisu_nodes.common.paths import CONFIG_TEMPLATE, parse_configuration
-from src.arisu_nodes.minimax_h3.agent_docker import DockerAgents
+from src.arisu_nodes.minimax_h3 import agent_docker
+from src.arisu_nodes.minimax_h3.agent_docker import POLICY_REVISION, AgentExitError, DockerAgents
 from src.arisu_nodes.minimax_h3.core import (
     finalized_markdown,
-    motion_samples,
     motion_tail,
     preparation_graph,
     workbench_options,
-    workbench_samples,
 )
 
 
@@ -39,13 +42,24 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
         "v": {"class_type": "VAELoader", "inputs": {"vae_name": "video.safetensors"}},
         "s": {"class_type": "KSampler", "inputs": {"prompt": ["w", 0]}},
     }
-    assert set(preparation_graph(prompt, "w", False)) == {"w"}
+    prompt["w"]["inputs"].update(motion_notes="camera turns", motion_audio_notes=["s", 0])
+    disabled_graph = preparation_graph(prompt, "w", False)
+    assert set(disabled_graph) == {"w"} and disabled_graph["w"]["inputs"] == {"finalized_prompt": "keep"}
     assert workbench_options({})["motion_enabled"] is True
+    stale = {
+        "motion_notes": "old observation",
+        "motion_audio_notes": "old sound",
+        "previous_prompt": "from client",
+        "audio_context_length": 240,
+        "workbench": "director",
+    }
+    assert workbench_options(stale).keys().isdisjoint(stale)
     for invalid in ("false", 0, None):
         with pytest.raises(ValueError, match="motion_enabled"):
             workbench_options({"motion_enabled": invalid})
     selected = preparation_graph(prompt, "w")
     assert set(selected) == {"w", "l", "v"}
+    assert selected["w"]["inputs"].keys().isdisjoint({"motion_notes", "motion_audio_notes"})
     selected["w"]["inputs"]["prepare_job"] = "not persisted"
     assert "prepare_job" not in prompt["w"]["inputs"]
     for forbidden in ("KSampler", "SaveImage", "ArisuMiniMaxH3PromptWorkbench"):
@@ -73,15 +87,10 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
     # One motion wire stays inert and cannot execute its producer.
     del prompt["w"]["inputs"]["vae"]
     assert set(preparation_graph(prompt, "w")) == {"w"}
-    for frames, steps in ((5, 2), (22, 7), (39, 12), (56, 17)):
-        assert motion_tail(22, frames) == (22 - steps, 22)
-        retained = workbench_samples(frames)
-        assert len(retained) == min(frames, 8) and retained[0] == 0 and retained[-1] == frames - 1
-        motion = motion_samples(frames)
-        assert len(motion) == {5: 2, 22: 4, 39: 6, 56: 8}[frames] and motion[0] == 0 and motion[-1] == frames - 1
-    for total, length in ((2, 22), (23, 22), (22, 1)):
-        with pytest.raises(ValueError):
-            motion_tail(total, length)
+    for steps in (0, 1, 23):
+        with pytest.raises(ValueError, match="temporal phase"):
+            motion_tail(steps, 22, 0)
+    assert motion_tail(37, 22, 0) == (0, 107, list(range(10, 107, 12)))
     for label in ("markdown", "text", ""):
         assert finalized_markdown("```" + label + "\nA quiet dolly shot.\n```") == "A quiet dolly shot."
     for text in (
@@ -90,11 +99,17 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
         "```python\nprint(1)\n```",
         "ARISU_POLICY_REFUSAL",
         "```markdown\nx\n```\n```markdown\ny\n```",
+        "```text\n~~~markdown\nOther draft.\n~~~\n```",
+        "~~~text\nRaw provider fence.\n~~~",
     ):
         with pytest.raises(ValueError):
             finalized_markdown(text)
-    assert workbench_options({"audio_context_length": 0})["audio_context_length"] == 0
-    for invalid in ({"agent": "shell"}, {"audio_context_length": True}, {"reference_notes": {"x": 2}}, {"requirements": "\x00"}):
+    for invalid in (
+        {"agent": "shell"},
+        {"context_length": 0},
+        {"reference_notes": {"x": 2}},
+        {"requirements": "\x00"},
+    ):
         with pytest.raises(ValueError):
             workbench_options(invalid)
 
@@ -113,28 +128,97 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
     status = agents.status(refresh=True)
     assert status["docker"] and all(not provider["installed"] and not provider["ready"] for provider in status["agents"].values())
 
-    # An obsolete image must never run its old entrypoint for discovery.
+    # Even a matching source fingerprint cannot authorize a retired policy.
     with monkeypatch.context() as stale:
         stale.setattr(agents, "owned", lambda *args: True)
+        stale_labels = {
+            agents.image(provider): {
+                "org.arisu.workbench.policy": "5",
+                agent_docker.IMAGE_SOURCE_LABEL: agent_docker.image_source_digest(provider),
+            }
+            for provider in ("codex", "grok")
+        }
         stale.setattr(
             agents,
             "command",
-            lambda args, **kwargs: "linux" if args[0] == "info" else '[{"Config":{"Labels":{"org.arisu.workbench.policy":"5"}}}]',
+            lambda args, **kwargs: "linux" if args[0] == "info" else json.dumps([{"Config": {"Labels": stale_labels[args[-1]]}}]),
         )
         stale.setattr(agents, "invoke", lambda *args, **kwargs: pytest.fail("obsolete image executed"))
         old = agents.status(refresh=True)
-        assert not old["agents"]["codex"]["ready"]
-        with pytest.raises(ValueError, match="update"):
+        assert old["agents"]["codex"]["update_required"] and not old["agents"]["codex"]["ready"]
+        with pytest.raises(ValueError, match="Update CLI"):
             agents.generate("codex", tmp_path, tmp_path, {}, agents.stopping, time.monotonic() + 1)
+
+    # Format failures must reach the host as format failures, not budget advice.
+    with monkeypatch.context() as generation:
+        generation.setattr(agents, "require_current_image", lambda agent: None)
+        for agent, marker, expected in (
+            ("codex", "ARISU_WORKBENCH_ERROR format", "nonempty fenced prompt"),
+            ("grok", "ARISU_WORKBENCH_ERROR length", "65,536-character limit"),
+            ("grok", "ARISU_WORKBENCH_ERROR refused", "request refused by the prompt-only policy"),
+            ("codex", "ARISU_WORKBENCH_ERROR private-unknown", "Workbench response failed validation"),
+            ("codex", 'ARISU_DIRECTOR_ERROR {"reason":"format"}', "invalid format"),
+            ("codex", 'ARISU_DIRECTOR_ERROR {"reason":"json"}', "malformed JSON"),
+            ("codex", 'ARISU_DIRECTOR_ERROR {"reason":"structure"}', "segment object"),
+            ("grok", 'ARISU_DIRECTOR_ERROR {"reason":"skill"}', "skill from the catalog"),
+            ("grok", 'ARISU_DIRECTOR_ERROR {"reason":"skill_unread"}', "did not read"),
+            ("grok", 'ARISU_DIRECTOR_ERROR {"reason":"budget"}', "exceeded"),
+            ("codex", "ARISU_DIRECTOR_INCOMPLETE", "incomplete or exceeds"),
+            ("codex", "ARISU_CODEX_ERROR auth", "(?i)authenticat|sign in|log in"),
+            ("codex", "ARISU_CODEX_ERROR connection", "(?i)connect"),
+            ("codex", "ARISU_CODEX_ERROR private-unknown", "(?i)execution fail"),
+            ("grok", "ARISU_GROK_ERROR rate_limit", "rate-limited"),
+            ("grok", "ARISU_GROK_ERROR private-unknown", "execution failure"),
+        ):
+
+            def failed_stream(*args: Any, marker: str = marker):
+                args[-1](marker)
+                raise AgentExitError("agent operation failed")
+
+            generation.setattr(agents, "stream", failed_stream)
+            with pytest.raises(ValueError, match=expected) as failure:
+                agents.generate(agent, tmp_path, tmp_path, {}, agents.stopping, time.monotonic() + 1)
+            if marker.startswith(("ARISU_CODEX_ERROR", "ARISU_GROK_ERROR", "ARISU_WORKBENCH_ERROR")):
+                assert agents.read_logs()["lines"][-1] == "[error] " + str(failure.value)
+                assert "private-" not in str(agents.read_logs())
+
+        def conflicting_stream(*args: Any):
+            args[-1]("ARISU_GROK_ERROR refusal")
+            args[-1]('ARISU_RESULT {"final":"partial draft"}')
+
+        generation.setattr(agents, "stream", conflicting_stream)
+        with pytest.raises(ValueError, match="declined"):
+            agents.generate("grok", tmp_path, tmp_path, {}, agents.stopping, time.monotonic() + 1)
+
+    context = tmp_path / "image-context"
+    shutil.copytree(agent_docker.ASSETS, context)
+    monkeypatch.setattr(agent_docker, "ASSETS", context)
+    labels: Dict[str, Dict[str, str]] = {}
 
     def command(args: List[str], **kwargs: Any) -> str:
         if args[0] == "tag":
+            labels[args[2]] = labels[args[1]]
             tagged.append(args[-1])
+        elif args[:2] == ["image", "inspect"]:
+            return json.dumps([{"Config": {"Labels": labels[args[-1]]}}])
+        elif args[:2] == ["image", "rm"]:
+            del labels[args[-1]]
         return ""
 
+    def stream(args: List[str], *rest: Any):
+        if args[0] == "build":
+            image_labels = {"org.arisu.workbench.policy": str(POLICY_REVISION)}
+            for index, arg in enumerate(args):
+                if arg == "--label":
+                    key, value = args[index + 1].split("=", 1)
+                    image_labels[key] = value
+            labels[args[args.index("-t") + 1]] = image_labels
+        elif args[-1] == "generate":
+            rest[-1]('ARISU_RESULT {"final":"new draft"}')
+
     monkeypatch.setattr(agents, "command", command)
-    monkeypatch.setattr(agents, "stream", lambda *args, **kwargs: None)
-    monkeypatch.setattr(agents, "owned", lambda *args: True)
+    monkeypatch.setattr(agents, "stream", stream)
+    monkeypatch.setattr(agents, "owned", lambda kind, name: kind == "volume" or name in labels)
 
     def bad_candidate(*args: Any, **kwargs: Any):
         raise ValueError("incompatible policy")
@@ -144,9 +228,39 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
         agents.manage("codex", "update")
     assert not tagged and not agents.guard.locked() and agents.operation["state"] == "failed"
     assert any("Candidate image validation failed" in line for line in agents.read_logs()["lines"])
-    monkeypatch.setattr(agents, "invoke", lambda *args, **kwargs: {"policy_ready": True, "policy_revision": 6})
+    ready = {"authenticated": True, "policy_ready": True, "policy_revision": POLICY_REVISION, "models": [{"id": "available"}]}
+    monkeypatch.setattr(agents, "invoke", lambda *args, **kwargs: ready)
     agents.manage("codex", "update")
     assert tagged == [agents.image("codex")] and agents.operation["state"] == "complete"
+    agents.manage("grok", "build")
+
+    # Skills are mounted per job. Only the provider whose installed code changed needs a rebuild.
+    (context / "skills" / "no-ref" / "SKILL.md").write_text("Updated writing instructions")
+    assert all(provider["ready"] for provider in agents.status(refresh=True)["agents"].values())
+    (context / "agents" / "codex" / "adapter.py").write_text("# updated provider adapter")
+    providers = agents.status(refresh=True)["agents"]
+    assert providers["grok"]["ready"] and not providers["codex"]["ready"] and providers["codex"]["update_required"]
+    with pytest.raises(ValueError, match="Update CLI"):
+        agents.generate("codex", tmp_path, tmp_path, {}, agents.stopping, time.monotonic() + 1)
+    for action in ("login", "logout"):
+        with pytest.raises(ValueError, match="Update CLI"):
+            agents.manage("codex", action)
+    activated = list(tagged)
+    with monkeypatch.context() as racing_build:
+
+        def build_during_pack_update(*args: Any):
+            stream(*args)
+            (context / "agents" / "codex" / "adapter.py").write_text("# another update before activation")
+
+        racing_build.setattr(agents, "stream", build_during_pack_update)
+        with pytest.raises(ValueError, match="Update CLI"):
+            agents.manage("codex", "update")
+        assert tagged == activated
+    agents.manage("codex", "update")
+    assert agents.status()["agents"]["codex"]["ready"]
+    assert agents.generate("codex", tmp_path, tmp_path, {}, agents.stopping, time.monotonic() + 1) == "new draft"
+    (context / "instructions.txt").write_text("Updated shared instructions")
+    assert all(provider["update_required"] for provider in agents.status(refresh=True)["agents"].values())
 
     # Grok reports the immutable hook once per configuration source. Validate every
     # entry before activation, including unexpected hooks after a valid first entry.
@@ -161,6 +275,7 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
         "source": {"type": "requirements", "path": "/etc/grok/requirements.toml"},
     }
     configured = {"mcpServers": [{"name": "workbench", "target": "/usr/local/bin/python"}]}
+    authenticated = False
 
     def discover(args: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
         if args[-1] == "--version":
@@ -172,6 +287,8 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
         if args[-1] == "--json":
             return subprocess.CompletedProcess(args, 0, json.dumps(configured))
         if args[-1] == "models":
+            if authenticated:
+                return subprocess.CompletedProcess(args, 0, "You are using XAI_API_KEY.")
             return subprocess.CompletedProcess(args, 1, "Login required")
         raise AssertionError(f"unexpected discovery command: {args!r}")
 
@@ -185,6 +302,25 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
             configured["hooks"] = hooks
             agents.manage("grok", "build")
             assert tagged[-1] == agents.image("grok") and agents.operation["state"] == "complete"
+        authenticated = True
+        discovery.setattr(
+            grok_provider,
+            "rpc",
+            lambda *args: {
+                "availableModels": [
+                    {
+                        "modelId": "multi",
+                        "_meta": {"totalContextTokens": 256000, "contextWindows": [500000, 256000, 500000, True, 1.5, -1]},
+                    },
+                    {"modelId": "single", "_meta": {"totalContextTokens": 128000}},
+                    {"modelId": "unknown", "_meta": {"totalContextTokens": True, "contextWindows": "500k"}},
+                ]
+            },
+        )
+        multi, single, unknown = grok_provider.inspect()["models"]
+        assert (multi["default_context_window"], multi["context_windows"]) == (256000, [500000, 256000])
+        assert (single["default_context_window"], single["context_windows"]) == (128000, [])
+        assert (unknown["default_context_window"], unknown["context_windows"]) == (None, [])
         activated = list(tagged)
         for hooks in (
             None,
@@ -252,6 +388,25 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
         with pytest.raises(ValueError, match="without truncating"):
             DockerAgents.stream(agents, [], time.monotonic() + 5, agents.stopping)
     assert not agents.stopping.is_set()
+
+    # Both stop conditions reap a live child and report the actual reason.
+    children = []
+    cancelled = threading.Event()
+
+    def sleeping_child(*args: Any, **kwargs: Any) -> subprocess.Popen:
+        child = popen([sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"], **kwargs)
+        children.append(child)
+        return child
+
+    with monkeypatch.context() as local:
+        agents.begin_logs("codex", "generate", "stalled")
+        local.setattr(subprocess, "Popen", sleeping_child)
+        with pytest.raises(TimeoutError):
+            DockerAgents.stream(agents, [], time.monotonic() + 0.1, cancelled)
+        assert children[-1].returncode is not None and not cancelled.is_set()
+        with pytest.raises(ValueError, match="cancelled") as stopped:
+            DockerAgents.stream(agents, [], time.monotonic() + 5, cancelled, receive=lambda _: cancelled.set())
+        assert "timed out" not in str(stopped.value) and children[-1].returncode is not None
 
     # Provider text and reference details survive formatting, but image payloads do not enter logs.
     runner_path = Path(__file__).resolve().parents[3] / "assets/prompt_workbench/events.py"
@@ -373,6 +528,143 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
         DockerAgents.stream(agents, [], time.monotonic() + 5, agents.stopping, receive=received.append)
     assert len(received) == 3 and len(agents.read_logs()["lines"]) == 1
     assert "Visible thought" in agents.read_logs()["lines"][0] and "private-audit" not in str(agents.read_logs())
+
+    # A long thought contains little new text even when Grok or Codex repeatedly
+    # emits its entire prefix. Exercise the real pipe, not only the log store.
+    for provider in ("grok", "codex"):
+        script = (
+            "import sys, json\n"
+            f"sys.path.insert(0, {str(assets)!r})\n"
+            "from events import ActivityStream, activity\n"
+            "import events\n"
+            "display = ActivityStream()\n"
+            "events.time.monotonic = lambda: tick / 4\n"
+            "def partial(kind, **fields):\n"
+            "    return display.render({'type': 'stream_event', 'event': {'type': kind, **fields}}, 'grok')\n"
+            "partial('message_start', message={'id': 'long'})\n"
+            "partial('content_block_start', index=0, content_block={'type': 'thinking', 'thinking': ''})\n"
+            "for tick in range(1900):\n"
+            + (
+                "    line = partial('content_block_delta', index=0, delta={'type': 'thinking_delta', 'thinking': 'abcdefghij'})\n"
+                if provider == "grok"
+                else "    line = activity({'type': 'item.updated', 'item': {'type': 'reasoning', 'id': 'long', 'text': 'abcdefghij' * (tick + 1)}}, 'codex')\n"
+            )
+            + "    if line: print(line)\n"
+            + "print('ARISU_RESULT ' + json.dumps({'final': 'complete'}))\n"
+        )
+        agents.begin_logs(provider, "generate", "long")
+        sizes, final = [], []
+
+        def receive(line: str, sizes: List[int] = sizes, final: List[str] = final):
+            sizes.append(len(line.encode("utf-8")))
+            if line.startswith("ARISU_RESULT "):
+                final.append(json.loads(line.removeprefix("ARISU_RESULT "))["final"])
+
+        with monkeypatch.context() as local:
+            local.setattr(subprocess, "Popen", lambda *args, script=script, **kwargs: popen([sys.executable, "-c", script], **kwargs))
+            DockerAgents.stream(agents, [], time.monotonic() + 30, agents.stopping, receive=receive)
+        assert sum(sizes) > 16 * 1024 * 1024 and final == ["complete"]
+        assert agents.log_bytes < 1024 * 1024
+        replay = {}
+        page = agents.read_logs(job="long")
+        while True:
+            for line in page["lines"]:
+                for entry in json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"]:
+                    key = entry["kind"], entry["id"]
+                    replay[key] = (replay[key] if entry.get("append") else "") + entry["text"]
+            if not page["more"]:
+                break
+            page = agents.read_logs(page["session"], page["cursor"], "long")
+        assert list(replay.values()) == ["abcdefghij" * 1900]
+        # A newly opened viewer receives the same first page, not only the tail.
+        assert agents.read_logs()["lines"][0] == agents.logs[0]
+
+    # Compact only complete redacted snapshots; preserve revisions, anonymous
+    # records, and tool arguments/results even when IDs recur in one envelope.
+    agents.begin_logs("codex", "generate", "updates")
+
+    def framed(*entries: Dict[str, Any]) -> str:
+        return "ARISU_ACTIVITY " + json.dumps({"version": 1, "entries": entries}, ensure_ascii=False)
+
+    entry = {"id": "thought", "kind": "analysis", "text": "雪🌅 Bearer ", "details": ""}
+    agents.log(framed(entry))
+    changed = {**entry, "text": entry["text"] + "private-token"}
+    agents.log(framed(changed))
+    changed["text"] += "\nContinue 雪"
+    agents.log(framed(changed))
+    assert "private-token" not in str(agents.logs) and "private-token" not in str(agents.log_items)
+    update = json.loads(agents.logs[-1].removeprefix("ARISU_ACTIVITY "))["entries"][0]
+    assert update["append"] and update["text"] == "\nContinue 雪"
+    assert agents.log(framed(changed)) == 0
+    replacement = {**entry, "text": "Revised thought"}
+    agents.log(framed(replacement))
+    assert "append" not in json.loads(agents.logs[-1].removeprefix("ARISU_ACTIVITY "))["entries"][0]
+    tool = {**entry, "kind": "tool", "text": "workbench.read_skill", "details": "arguments"}
+    agents.log(framed(tool, {**tool, "details": "arguments\nresult 雪"}, {**entry, "id": ""}, {**entry, "id": ""}))
+    entries = json.loads(agents.logs[-1].removeprefix("ARISU_ACTIVITY "))["entries"]
+    assert len(entries) == 4 and entries[1]["append"] and entries[1]["details"] == "\nresult 雪"
+    assert "append" not in entries[0] and "append" not in entries[2] and entries[2] == entries[3]
+    # An image cannot forge the host's append protocol; invalid frames remain charged.
+    for invalid in (
+        framed({**tool, "append": True, "details": "x" * 4096}),
+        'ARISU_ACTIVITY {"version":true,"entries":[]}',
+        'ARISU_ACTIVITY {"version":1,"entries":[],"extra":"' + "x" * 4096 + '"}',
+    ):
+        assert agents.log(invalid) >= len(invalid.encode("utf-8"))
+        assert agents.logs[-1] == "[details] Invalid activity record"
+    retained = list(agents.logs)
+    agents.log_bytes = 16 * 1024 * 1024
+    with pytest.raises(ValueError, match="without truncating"):
+        agents.log(framed({**replacement, "text": "Revised thought continued"}))
+    assert agents.logs == retained and agents.log_items[("analysis", "thought")] == replacement
+    agents.begin_logs("codex", "generate", "fresh")
+    agents.log(framed(replacement))
+    assert "append" not in json.loads(agents.logs[0].removeprefix("ARISU_ACTIVITY "))["entries"][0]
+
+    # Grok can return context and skill text together in one user event. Keep
+    # both complete across the Docker pipe, including escaped text near the limit.
+    excerpt = '分镜"\n' * 50000
+    results = [
+        {"type": "tool_result", "tool_use_id": call, "content": "\x01" * 640000 + excerpt + tail}
+        for call, tail in (("context", "Bearer private-token\ncontext end"), ("skill", "skill end"))
+    ]
+    wire_path = tmp_path / "grok-events"
+    script = "from pathlib import Path; import sys; sys.stdout.buffer.write(Path(sys.argv[1]).read_bytes())"
+    with monkeypatch.context() as local:
+        local.setattr(subprocess, "Popen", lambda *args, **kwargs: popen([sys.executable, "-c", script, str(wire_path)], **kwargs))
+        local.setattr(agents, "stream", DockerAgents.stream.__get__(agents))
+        local.setattr(agents, "require_current_image", lambda agent: None)
+        local.setattr(agents, "owned", lambda *args: False)
+        activity = runner.activity({"type": "user", "message": {"content": results}}, "grok")
+        assert len(activity.encode("utf-8")) > 8 * 1024 * 1024
+        wire_path.write_text(activity + '\nARISU_RESULT {"final":"complete"}\n', encoding="utf-8")
+        agents.begin_logs("grok", "generate", "full-read")
+        assert agents.generate("grok", tmp_path, tmp_path, {}, agents.stopping, time.monotonic() + 10) == "complete"
+        logged = json.loads(agents.read_logs()["lines"][-1].removeprefix("ARISU_ACTIVITY "))["entries"]
+        assert [item["details"] for item in logged] == [excerpt + "Bearer [redacted]\ncontext end", excerpt + "skill end"]
+
+        for args, oversized in (
+            (["grok", "login"], activity),
+            (["codex", "generate"], activity),
+            (["grok", "generate"], framed(tool, {**entry, "text": excerpt * 3})),
+            (["grok", "generate"], framed({**tool, "text": "Tool result", "details": excerpt * 3, "append": True})),
+            (["grok", "generate"], framed({**tool, "text": "Tool result", "id": excerpt * 3})),
+            (["grok", "generate"], framed({**tool, "text": "Tool result", "details": "x" * (16 * 1024 * 1024)})),
+            (["grok", "generate"], excerpt * 3),
+        ):
+            wire_path.write_text(oversized.replace("\n", "\\n") + "\n", encoding="utf-8")
+            with pytest.raises(ValueError, match="without truncating"):
+                agents.stream(args, time.monotonic() + 10, agents.stopping)
+
+    # Native diagnostics, hidden audit/result records, and large physical lines
+    # still stop and reap the process instead of silently truncating output.
+    for prefix, character, length, repeats in (("plain ", "x", 65536, 257), ("ARISU_AUDIT ", "x", 65536, 257), ("", "雪", 350000, 1)):
+        agents.begin_logs("codex", "generate", "bounded")
+        script = f"for _ in range({repeats}): print({prefix!r} + {character!r} * {length})"
+        with monkeypatch.context() as local:
+            local.setattr(subprocess, "Popen", lambda *args, script=script, **kwargs: popen([sys.executable, "-c", script], **kwargs))
+            with pytest.raises(ValueError, match="without truncating"):
+                DockerAgents.stream(agents, [], time.monotonic() + 30, agents.stopping)
     agents.guard.acquire()
     try:
         with pytest.raises(ValueError, match="busy"):
@@ -403,7 +695,16 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     (root / "unlisted.png").write_bytes(original)
     manifest = {
         "version": 3,
+        "workbench": "prompt",
         "requirements": "selected shot",
+        "motion": {
+            "present": False,
+            "stills": [],
+            "hold": "masked",
+            "context_length": 0,
+            "audio_context_length": 0,
+            "tail_trim_frames": 17,
+        },
         "assets": [
             {
                 "id": "image",
@@ -422,7 +723,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     (root / "context.json").write_text(json.dumps(manifest))
     context = module.respond({"method": "tools/call", "params": {"name": "get_context", "arguments": {}}}, root, skill)
     data = json.loads(context["content"][0]["text"])
-    assert data["requirements"] == "selected shot" and data["assets"][0]["path"] == "/inputs/image.webp"
+    assert data["workbench"] == "prompt" and data["requirements"] == "selected shot" and data["assets"][0]["path"] == "/inputs/image.webp"
     assert all(block["type"] == "text" for block in context["content"])
     assert module.call("read_skill", {"path": "SKILL.md"}, root, skill)["content"][0]["text"] == "Use the selected H3 grammar."
     assert not gate.authorize("image", {"path": "/inputs/image.webp"}, root, skill)
@@ -497,6 +798,31 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         invalid["assets"][0].update(change)
         (root / "context.json").write_text(json.dumps(invalid))
         assert module.respond({"method": "tools/call", "params": {"name": "get_context", "arguments": {}}}, root, skill)["isError"]
+    # A shared custom writing document can branch on the host's identity, for both Director operations.
+    for task in ("plan", "refine"):
+        director = {**manifest, "workbench": "director", "director": {"task": task}}
+        (root / "context.json").write_text(json.dumps(director))
+        assert contract.context(root)["workbench"] == "director"
+        assert module.call("read_skill", {"path": "SKILL.md"}, root, skill)["content"][0]["text"] == "Use the selected H3 grammar."
+    # A planned handoff still has a masked window when its predecessor has not been rendered.
+    handoff = {**manifest["motion"], "context_length": 22, "audio_context_length": 39}
+    revision = {**manifest, "workbench": "director", "director": {"task": "refine"}, "motion": handoff}
+    (root / "context.json").write_text(json.dumps(revision))
+    assert json.loads(module.call("get_context", {}, root, skill)["content"][0]["text"])["motion"] == handoff
+    for changes in (
+        {"workbench": "unknown"},
+        {"workbench": "director"},
+        {"director": {"task": "plan"}},
+        {"motion": handoff},
+        {**revision, "motion": {**handoff, "audio_context_length": 18}},
+        {"motion": {**manifest["motion"], "tail_trim_frames": 0}},
+        {"motion": {**manifest["motion"], "hold": "pinned"}},
+        {"motion": {**manifest["motion"], "previous_prompt": "unrelated"}},
+        {**revision, "motion": {**handoff, "previous_prompt": "unrelated"}},
+    ):
+        (root / "context.json").write_text(json.dumps({**manifest, **changes}))
+        with pytest.raises(ValueError):
+            contract.context(root)
     (root / "context.json").write_text(json.dumps(manifest))
 
     # Container validation accepts the enlarged image budget, including its exact boundary.
@@ -569,6 +895,18 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         assert blocks[2]["mimeType"] == "image/webp" and base64.b64decode(blocks[2]["data"]) == original
         assert grok_command[grok_command.index("--tools") + 1] == "search_tool,use_tool"
         assert "--include-partial-messages" in grok_command
+        grok_defaults = tmp_path / "managed_config.toml"
+        assert not grok_defaults.exists()
+        (tmp_path / "workbench-prompt.json").unlink()
+        for invalid_window in (True, "500000", 500000.5, 0, 2**53):
+            with pytest.raises(ValueError, match="context window"):
+                grok_provider.command("test", "", "identity index", [], invalid_window)
+        quoted_model = 'test.v2"\n[other]\x7f'
+        grok_command = grok_provider.command(quoted_model, "high", "identity index", [], 500000)
+        assert grok_command[grok_command.index("--model") + 1] == quoted_model
+        assert grok_defaults.read_text() == '[model."test.v2\\"\\n[other]\\u007f"]\ncontext_window = 500000\n'
+        with pytest.raises(FileExistsError):
+            grok_provider.command("other", "", "identity index", [], 256000)
         # The authenticated catalog remains usable at its bound; larger or linked files fail closed.
         catalog = tmp_path / "models_cache.json"
         valid = json.dumps({"models": [{"slug": "test"}]}).encode()
@@ -666,38 +1004,140 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         runner.audit()
     audit_path.rmdir()
     provider = importlib.import_module("agents.codex.adapter")
-    monkeypatch.setattr(provider, "inspect", lambda: {"policy_ready": True, "policy_revision": 6})
+    monkeypatch.setattr(provider, "inspect", lambda: {"policy_ready": True, "policy_revision": 7})
+    monkeypatch.setattr(provider, "authorize", lambda name, args: gate.authorize(name, args, root, skill))
     monkeypatch.setattr(runner, "adapter_for", lambda agent: provider)
     monkeypatch.setattr(runner, "context", lambda: {"assets": []})
-    monkeypatch.setattr(
-        runner, "audit", lambda: [{"tool": "get_context", "arguments": {}}, {"tool": "read_skill", "arguments": {"path": "SKILL.md"}}]
-    )
-    assistant = {"type": "item.completed", "item": {"type": "agent_message", "text": "```text\nA quiet dolly shot.\n```"}}
+    reads = [{"tool": "get_context", "arguments": {}}, {"tool": "read_skill", "arguments": {"path": "SKILL.md"}}]
+    audit_path.write_text("".join(json.dumps({**row, "allowed": True}) + "\n" for row in reads))
+    tool_reads = [
+        {
+            "type": "item.completed",
+            "item": {"type": "mcp_tool_call", "id": row["tool"], "server": "workbench", "status": "completed", **row},
+        }
+        for row in reads
+    ]
+    prompt_body = "    雪中缓推。\r\n  Hold the shot. 🎬  \r"
+    canonical_prompt = f"```text\n{prompt_body}\r\n```"
+    codex_reply = f"The draft uses ``` below.\r\n\r\n```\r\n{prompt_body}\r\n```\r\n```Ready for review```."
+    assistant = {"type": "item.completed", "item": {"type": "agent_message", "text": codex_reply}}
+    empty_message = {"type": "item.completed", "item": {"type": "agent_message", "text": ""}}
     complete = {"type": "turn.completed"}
+    reconnect = {"type": "error", "message": "Reconnecting... 1/5 (private-network-details: unexpected status 401)"}
+    waiting = {"type": "error", "message": "Reconnecting... waiting for network (private-network-details: token limit)"}
+    warning = {
+        "type": "item.completed",
+        "item": {"id": "notice", "type": "error", "message": "Falling back from WebSockets to HTTPS transport. private-transport-details"},
+    }
+    deprecation = {"type": "item.completed", "item": {"id": "config", "type": "error", "message": "private-old-option is deprecated"}}
+    prohibited = {"type": "item.started", "item": {"type": "command_execution", "command": "touch /tmp/forbidden"}}
+    failed_read = {**tool_reads[0], "item": {**tool_reads[0]["item"], "status": "failed"}}
+
+    def codex_stream(events: List[Dict[str, Any]], exit_code: int = 0):
+        wire = "\n".join(json.dumps(event) for event in events)
+        script = "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))"
+        monkeypatch.setattr(provider, "command", lambda *args: [sys.executable, "-c", script, wire, str(exit_code)])
+
     for events, accepted in (
-        ([assistant, complete], True),
+        ([reconnect, waiting, warning, deprecation, empty_message, *tool_reads, assistant, complete], True),
         ([assistant], False),
+        ([assistant, {"type": "item.completed", "item": {"type": "agent_message"}}, complete], False),
+        ([assistant, reconnect], False),
         ([assistant, complete, assistant], False),
-        ([{"type": "item.started", "item": {"type": "command_execution", "command": "touch /tmp/forbidden"}}], False),
+        ([reconnect, prohibited, assistant, complete], False),
+        ([reconnect, failed_read, assistant, complete], False),
+        ([{**warning, "item": {**warning["item"], "message": "PreToolUse hook timed out"}}, assistant, complete], False),
+        ([{**reconnect, "message": "Reconnecting... 1/5 failed permanently: private-message"}, assistant, complete], False),
+        ([{**warning, "item": {**warning["item"], "message": {"details": "private-warning"}}}, assistant, complete], False),
         ([{"type": "control_request"}], False),
         ([{"type": "item.completed", "item": {"type": "image_view", "path": "/inputs/image.webp"}}], False),
-        ([{"type": "item.completed", "item": {"type": "agent_message", "text": "ARISU_POLICY_REFUSAL"}}, complete], False),
     ):
-        wire = "".join(json.dumps(event) + "\n" for event in events)
-        monkeypatch.setattr(
-            provider, "command", lambda *args, wire=wire: [sys.executable, "-c", "import sys; sys.stdout.write(" + repr(wire) + ")"]
-        )
+        codex_stream(events)
         if accepted:
             runner.generate("codex", {"model": "test"})
-            assert "ARISU_RESULT " in capsys.readouterr().out
+            output = capsys.readouterr().out
+            assert "private-" not in output
+            lines = output.splitlines()
+            final = json.loads(lines[-1].removeprefix("ARISU_RESULT "))["final"]
+            assert final == canonical_prompt and finalized_markdown(final) == prompt_body
+            assert json.loads(lines[-2].removeprefix("ARISU_AUDIT ")) == runner.audit()
+            entries = [entry for line in lines[:-2] for entry in json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"]]
+            progress = [entry["text"].lower() for entry in entries if entry["kind"] == "progress"]
+            assert any("connect" in text or "retry" in text for text in progress)
+            assert any("warn" in entry["text"].lower() or "notice" in entry["text"].lower() for entry in entries)
+            assert all(entry["kind"] != "error" for entry in entries)
         else:
             with pytest.raises(ValueError):
                 runner.generate("codex", {"model": "test"})
-            assert "ARISU_RESULT " not in capsys.readouterr().out
+            output = capsys.readouterr().out
+            assert "private-" not in output and "ARISU_RESULT " not in output
+
+    # A terminal failure invalidates even a fenced draft. The native CLI can
+    # report a stream error first and send the provider's reason in turn.failed.
+    unknown = {"type": "error", "message": "private-unknown-error"}
+
+    def failed_turn(message: str) -> Dict[str, Any]:
+        return {"type": "turn.failed", "error": {"message": message}}
+
+    with monkeypatch.context() as cli:
+        cli.setattr(runner, "Runtime", nullcontext)
+        cli.setattr(runner.signal, "signal", lambda *args: None)
+        cli.setattr(sys, "argv", ["runner.py", "codex", "generate"])
+        for reply, reason in (
+            (prompt_body, "format"),
+            ('```json\n{"prompt":"A quiet room."}\n```', "format"),
+            ("```text\n" + "x" * 65537 + "\n```", "length"),
+            ("ARISU_POLICY_REFUSAL", "refused"),
+            (canonical_prompt + "\nARISU_POLICY_REFUSAL", "refused"),
+        ):
+            codex_stream([{"type": "item.completed", "item": {"type": "agent_message", "text": reply}}, complete])
+            cli.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'{"model":"test"}')))
+            with pytest.raises(SystemExit) as stopped:
+                runner.main()
+            output = capsys.readouterr().out
+            assert stopped.value.code == 1 and output.splitlines()[-1] == "ARISU_WORKBENCH_ERROR " + reason
+            assert "ARISU_RESULT " not in output
+        rate_limit = {"type": "error", "message": "unexpected status 429 Too Many Requests: private-team"}
+        for events, exit_code, code in (
+            ([assistant, empty_message, complete], 0, "empty_response"),
+            ([assistant, {**empty_message, "type": "item.started"}, complete], 0, "empty_response"),
+            ([assistant, *tool_reads, complete], 0, "empty_response"),
+            ([empty_message, failed_turn("unexpected status 401 Unauthorized: private-body")], 1, "auth"),
+            ([assistant, unknown, failed_turn("unexpected status 401 Unauthorized: private-body")], 1, "auth"),
+            ([rate_limit], 1, "rate_limit"),
+            ([rate_limit, failed_turn("private-unknown-error")], 1, "rate_limit"),
+            ([failed_turn("You've hit your usage limit. private-account")], 1, "usage_limit"),
+            ([assistant, failed_turn("request deadline exceeded: private-cause")], 1, "timeout"),
+            ([assistant, reconnect, failed_turn("stream disconnected before completion: private-cause")], 1, "connection"),
+            ([assistant, failed_turn("Your input exceeds the context window of this model. private-prompt")], 1, "token_limit"),
+            ([unknown], 1, "execution"),
+            ([assistant, unknown, complete], 0, "execution"),
+            ([assistant, reconnect], 0, "incomplete"),
+            ([assistant, complete], 1, "execution"),
+        ):
+            codex_stream(events, exit_code)
+            cli.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'{"model":"test"}')))
+            with pytest.raises(SystemExit) as stopped:
+                runner.main()
+            output, errors = capsys.readouterr()
+            assert stopped.value.code == 1 and output.splitlines()[-1] == "ARISU_CODEX_ERROR " + code, events
+            assert "ARISU_RESULT " not in output and "private-" not in output + errors and "Traceback" not in errors
 
     # Grok can emit init before MCP connects; required reads still gate final output.
-    monkeypatch.setattr(grok_provider, "inspect", lambda: {"policy_ready": True, "policy_revision": 6})
+    monkeypatch.setattr(
+        grok_provider,
+        "inspect",
+        lambda: {"policy_ready": True, "policy_revision": 7, "models": [{"id": "test", "context_windows": [256000, 500000]}]},
+    )
     monkeypatch.setattr(runner, "adapter_for", lambda agent: grok_provider)
+    for agent, model_id, window in (
+        ("grok", "test", 320000),
+        ("grok", "other", 500000),
+        ("grok", "test", 500000.0),
+        ("codex", "test", 500000),
+    ):
+        with pytest.raises(ValueError, match="context window is unavailable"):
+            runner.generate(agent, {"model": model_id, "context_window": window})
     init = {
         "type": "system",
         "subtype": "init",
@@ -705,12 +1145,12 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         "tools": ["search_tool", "use_tool"],
         "mcp_servers": [{"name": "workbench", "status": "pending"}],
     }
-    reads = [{"tool": "get_context", "arguments": {}}, {"tool": "read_skill", "arguments": {"path": "SKILL.md"}}]
-    result = {"type": "result", "subtype": "success", "result": "```text\nA quiet dolly shot.\n```"}
+    result = {"type": "result", "subtype": "success", "result": f"草稿如下。\r~~~~ markdown\r{prompt_body}\r~~~~~\r完成。"}
+    interim = {"type": "assistant", "message": {"content": [{"type": "text", "text": "```text\nA preliminary draft.\n```"}]}}
     for status in ("pending", "connected", "failed", "disabled", "needs-auth", "unknown", None):
         startup = {**init, "mcp_servers": [{"name": "workbench", "status": status}], "extra": {"future": True}}
         if status in ("pending", "connected"):
-            assert grok_provider.event(startup) == ""
+            assert grok_provider.event(startup) is None
         else:
             with pytest.raises(ValueError, match="Grok .*MCP"):
                 grok_provider.event(startup)
@@ -718,7 +1158,10 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         with pytest.raises(ValueError, match="Grok .*MCP"):
             grok_provider.event({**init, "mcp_servers": servers})
     for events, records, accepted in (
-        ([init, result], reads, True),
+        ([init, interim, result], reads, True),
+        ([init, interim, {"type": "result", "text": result["result"]}], reads, True),
+        ([init, interim, {**result, "result": "", "text": result["result"]}], reads, False),
+        ([init, interim, {"type": "result", "subtype": "success"}], reads, False),
         ([init], reads, False),
         ([init, result, result], reads, False),
         ([init, result], [], False),
@@ -731,16 +1174,216 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     ):
         wire = "".join(json.dumps(event) + "\n" for event in events)
         monkeypatch.setattr(runner, "audit", lambda records=records: records)
-        monkeypatch.setattr(
-            grok_provider, "command", lambda *args, wire=wire: [sys.executable, "-c", "import sys; sys.stdout.write(" + repr(wire) + ")"]
-        )
+
+        grok_command = Mock(return_value=[sys.executable, "-c", "import sys; sys.stdout.write(" + repr(wire) + ")"])
+        monkeypatch.setattr(grok_provider, "command", grok_command)
         if accepted:
-            runner.generate("grok", {"model": "test"})
-            assert "ARISU_RESULT " in capsys.readouterr().out
+            runner.generate("grok", {"model": "test", "context_window": 500000})
+            assert grok_command.call_args.kwargs == {"context_window": 500000}
+            final = json.loads(capsys.readouterr().out.splitlines()[-1].removeprefix("ARISU_RESULT "))["final"]
+            assert final == canonical_prompt and finalized_markdown(final) == prompt_body
         else:
             with pytest.raises(ValueError):
                 runner.generate("grok", {"model": "test"})
             assert "ARISU_RESULT " not in capsys.readouterr().out
+
+    # Both adapters use the same extraction contract. The limit counts prompt
+    # characters, and the policy refusal applies to the entire provider response.
+    largest_prompt = "雪" * 65536
+    assert contract.final_response(f"Here it is.\n```text\n{largest_prompt}\n```\nDone.") == largest_prompt
+    for rejected in (
+        "```text\n" + largest_prompt + "雪\n```",
+        "Here is the prompt:\n```text\n \t\n```",
+        "Here is the prompt:\n```text\nNo closing fence.",
+        "```text\nFirst draft.\n```\nRevised:\n```markdown\nSecond draft.\n```",
+        "```text\nStart.\n```markdown\nInner block.\n```\nEnd.\n```",
+        "```text\nA literal ``` in the prompt.\n```",
+        f"~~~markdown\n{canonical_prompt}\n~~~",
+        f"{canonical_prompt}\n~~~text\nAnother draft.\n~~~",
+        "~~~~text\nToo short.\n~~~",
+        "~~~text\nMismatched delimiters.\n```",
+    ):
+        with pytest.raises(ValueError):
+            contract.final_response(rejected)
+    for refused in ("ARISU_POLICY_REFUSAL\n" + canonical_prompt, canonical_prompt + "\nARISU_POLICY_REFUSAL"):
+        with pytest.raises(ValueError, match="refused"):
+            contract.final_response(refused)
+
+    # Grok's inline MCP limit applies to the decoded text. Its streaming event
+    # can be much larger after the result is serialized inside another JSON string.
+    brief = "画面描述" * 5100 + "End of brief."
+    (root / "context.json").write_text(json.dumps({**manifest, "requirements": brief}, ensure_ascii=False), encoding="utf-8")
+    text = "\t" * (contract.MAX_TEXT - 3) + "雪"
+    (skill / "SKILL.md").write_text(text, encoding="utf-8")
+    with monkeypatch.context() as native:
+        native.setenv("GROK_MAX_MCP_OUTPUT_BYTES", "20000")
+        native.setattr(runner, "audit", lambda: reads)
+        script = (
+            "import json, os, sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(assets)!r})\nfrom mcp_server import call\n"
+            f"print(json.dumps({init!r}))\n"
+            "for name, args in [('get_context', {}), ('read_skill', {'path': 'SKILL.md'})]:\n"
+            f"    value = call(name, args, Path({str(root)!r}), Path({str(skill)!r}))['content'][0]['text']\n"
+            "    value = value.encode()[:int(os.environ['GROK_MAX_MCP_OUTPUT_BYTES'])].decode()\n"
+            "    reply = {'type': 'MCP', 'server_name': 'workbench', 'tool_name': name, 'output': {'OkayOutput': value}}\n"
+            "    block = {'type': 'tool_result', 'tool_use_id': name, 'content': json.dumps(reply, ensure_ascii=False)}\n"
+            "    print(json.dumps({'type': 'user', 'message': {'content': [block]}}, ensure_ascii=False))\n"
+            f"print(json.dumps({result!r}))"
+        )
+        native.setattr(grok_provider, "command", lambda *args: [sys.executable, "-c", script])
+        runner.generate("grok", {"model": "test"})
+        output = capsys.readouterr().out
+        replies = [
+            json.loads(entry["details"])["output"]["OkayOutput"]
+            for line in output.splitlines()
+            if line.startswith("ARISU_ACTIVITY ")
+            for entry in json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"]
+            if entry["text"] == "Tool result"
+        ]
+        assert json.loads(replies[0])["requirements"] == brief and replies[1] == text and "ARISU_RESULT " in output
+
+        # The larger allowance belongs to result text alone, including when
+        # an otherwise valid tool result comes with oversized unrelated metadata.
+        for event in (init, {"type": "user", "message": {"content": [{"type": "tool_result", "content": "small"}]}}):
+            script = f"import json; print(json.dumps(dict({event!r}, extra='x' * {contract.MAX_TEXT})))"
+            with pytest.raises(ValueError, match="agent event exceeds limit"):
+                runner.generate("grok", {"model": "test"})
+            assert "ARISU_RESULT " not in capsys.readouterr().out
+
+    # Real Grok terminal errors omit result and can follow a complete-looking
+    # assistant draft. Only the classified cause and safe metadata leave the runner.
+    failure = {"type": "result", "subtype": "error_during_execution", "is_error": True, "stop_reason": None, "num_turns": 2}
+    draft = {"type": "assistant", "message": {"content": [{"type": "text", "text": result["result"]}]}}
+    for fields, expected in (
+        ({"subtype": "error_max_turns", "stop_reason": "cancelled"}, "turn_limit"),
+        ({"subtype": "error_max_structured_output_retries"}, "structured_output"),
+        ({"stop_reason": "refusal"}, "refusal"),
+        ({"stop_reason": "cancelled"}, "cancelled"),
+        ({**result, "is_error": False, "stop_reason": "max_tokens"}, "token_limit"),
+        ({"errors": ["context_length_exceeded"]}, "token_limit"),
+        ({"error": {"code": "max_output_tokens"}}, "token_limit"),
+        ({"errors": ["Not signed in. To authenticate without a browser, run:\n  grok login --device-code"]}, "auth"),
+        ({"errors": ["You have reached your free Grok Build usage limit"]}, "usage_limit"),
+        ({"errors": ["Too many requests for team private-team. Per-minute token limit reached."]}, "rate_limit"),
+        ({"errors": ["The service is temporarily at capacity. Please retry your request shortly."]}, "unavailable"),
+        ({"errors": ["The model stopped responding after 180s."]}, "timeout"),
+        ({"errors": ["Connection closed unexpectedly"]}, "connection"),
+        ({"errors": ["empty response from model (no content)"]}, "empty_response"),
+        (
+            {"subtype": "private-subtype", "stop_reason": "private-stop", "errors": ["private-prompt"], "result": "private-response"},
+            "execution",
+        ),
+    ):
+        wire = "\n".join(json.dumps(item) for item in (init, draft, {**failure, **fields}))
+        monkeypatch.setattr(grok_provider, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
+        with pytest.raises(runner.ProviderResultError) as rejected:
+            runner.generate("grok", {"model": "test"})
+        output = capsys.readouterr().out
+        assert str(rejected.value) == expected, fields
+        assert "private-" not in output and "ARISU_RESULT " not in output
+        entry = json.loads(output.splitlines()[-1].removeprefix("ARISU_ACTIVITY "))["entries"][0]
+        assert entry["kind"] == "details" and json.loads(entry["details"])["num_turns"] == 2
+
+    with monkeypatch.context() as cli:
+        cli.setattr(runner, "Runtime", nullcontext)
+        cli.setattr(runner.signal, "signal", lambda *args: None)
+        cli.setattr(sys, "argv", ["runner.py", "grok", "generate"])
+        cli.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'{"model":"test"}')))
+        with pytest.raises(SystemExit) as stopped:
+            runner.main()
+        assert stopped.value.code == 1
+        assert capsys.readouterr().out.splitlines()[-1] == "ARISU_GROK_ERROR execution"
+
+    # A Director task shares one audited writing-skill read across a film whose
+    # combined prompts exceed both 7000 characters and the single-prompt output cap.
+    with monkeypatch.context() as director:
+        path = "writing/1/SKILL.md"
+        director.setattr(
+            runner, "context", lambda: {"assets": [], "director": {"task": "plan", "writing_skills": [{"id": "base", "path": path}]}}
+        )
+        film = {"segments": [{"id": f"scene-{i}", "skill": "base", "prompt": "A quiet room. " * 300} for i in range(20)]}
+        film["segments"][0]["prompt"] += "Look up.\u2028Stay still."
+        payload = json.dumps(film, ensure_ascii=False)
+        message = {**result, "result": "```json\n" + payload + "\n```"}
+        wire = json.dumps(init) + "\n" + json.dumps(message)
+        director.setattr(grok_provider, "command", lambda *args: [sys.executable, "-c", "print(" + repr(wire) + ")"])
+        director.setattr(runner, "audit", lambda: reads)
+        with pytest.raises(runner.DirectorResponseError) as unread:
+            runner.generate("grok", {"model": "test"})
+        assert unread.value.reason == "skill_unread" and "ARISU_RESULT " not in capsys.readouterr().out
+        director.setattr(runner, "audit", lambda: [*reads, {"tool": "read_skill", "arguments": {"path": path}}])
+        with director.context() as invalid:
+            invalid.setattr(runner, "Runtime", nullcontext)
+            invalid.setattr(runner.signal, "signal", lambda *args: None)
+            invalid.setattr(sys, "argv", ["runner.py", "grok", "generate"])
+            for task, draft, reason in (
+                ("plan", [], "structure"),
+                ("plan", {"segments": []}, "structure"),
+                ("refine", {"segment": []}, "structure"),
+                ("plan", {"segments": [{"skill": []}]}, "skill"),
+                ("refine", {"segment": {"skill": {"id": "base"}}}, "skill"),
+                ("plan", {"segments": [{"skill": ""}]}, "skill"),
+                ("refine", {"segment": {"skill": "unknown"}}, "skill"),
+            ):
+                task_context = {"assets": [], "director": {"task": task, "writing_skills": [{"id": "base", "path": path}]}}
+                invalid.setattr(runner, "context", lambda task_context=task_context: task_context)
+                wire = json.dumps({**result, "result": "```json\n" + json.dumps(draft) + "\n```"})
+                invalid.setattr(grok_provider, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
+                invalid.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'{"model":"test"}')))
+                with pytest.raises(runner.DirectorResponseError):
+                    runner.main()
+                output = capsys.readouterr().out
+                assert json.loads(output.splitlines()[-1].removeprefix("ARISU_DIRECTOR_ERROR ")) == {"reason": reason}, draft
+                assert "ARISU_RESULT " not in output
+        # The host receives the complete JSON even when the provider adds commentary.
+        for agent, selected in (("grok", grok_provider), ("codex", provider)):
+            director.setattr(runner, "adapter_for", lambda agent, selected=selected: selected)
+            for label, before, after in (
+                ("json", "I used ``` for the plan below.\n\n", "\n```Done```."),
+                ("text", "", "\nThat completes the plan."),
+                ("markdown", "分镜草稿如下。\r\n", "\r\n请审阅。"),
+                ("", "", ""),
+            ):
+                response = before + "```" + label + " \t\r\n" + payload + "\r\n```" + after
+                events = (
+                    [init, {**result, "result": response}]
+                    if agent == "grok"
+                    else [waiting, {"type": "item.completed", "item": {"type": "agent_message", "text": response}}, complete]
+                )
+                wire = "\n".join(json.dumps(event) for event in events)
+                director.setattr(selected, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
+                runner.generate(agent, {"model": "test"})
+                output = next(
+                    line.removeprefix("ARISU_RESULT ") for line in capsys.readouterr().out.split("\n") if line.startswith("ARISU_RESULT ")
+                )
+                assert json.loads(output)["final"] == "```json\n" + payload + "\n```"
+        director.setattr(runner, "adapter_for", lambda agent: grok_provider)
+        # Wrong labels, incomplete fences and invalid JSON remain distinct from
+        # actual budget exhaustion. Never salvage or truncate an invalid result.
+        for response, error_type, reason in (
+            ("```python\n" + payload + "\n```", runner.DirectorResponseError, "format"),
+            ("```json\n" + payload, runner.DirectorResponseError, "format"),
+            ("```json\n\n```", runner.DirectorResponseError, "format"),
+            ("First draft:\n```json\n{}\n```\nRevised draft:\n" + message["result"], runner.DirectorResponseError, "format"),
+            ("ARISU_POLICY_REFUSAL\n" + message["result"], ValueError, "refused"),
+            ('Draft:\n```json\n{"segments":\n```', runner.DirectorResponseError, "json"),
+            ("```json\n" + "雪" * (256 * 1024 // 3 + 1) + "\n```", runner.DirectorBudgetError, "UTF-8 bytes"),
+        ):
+            # Use a fixture file so a size-limit case cannot hit the OS argv limit.
+            stream = tmp_path / "director-events.jsonl"
+            stream.write_text(json.dumps(init) + "\n" + json.dumps({**result, "result": response}) + "\n")
+            director.setattr(
+                grok_provider,
+                "command",
+                lambda *args, stream=stream: [sys.executable, "-c", "import sys; sys.stdout.write(open(sys.argv[1]).read())", str(stream)],
+            )
+            with pytest.raises(error_type, match=reason):
+                runner.generate("grok", {"model": "test"})
+            assert "ARISU_RESULT " not in capsys.readouterr().out
+        exhausted = json.dumps({"type": "error", "error": {"code": "context_length_exceeded"}})
+        director.setattr(grok_provider, "command", lambda *args: [sys.executable, "-c", "print(" + repr(exhausted) + ")"])
+        with pytest.raises(runner.DirectorBudgetError, match="context or output budget"):
+            runner.generate("grok", {"model": "test"})
 
     # A CLI burst must be visible before the provider is allowed to finish.
     # An incomplete stderr line must not block stdout, and UTF-8 may span reads.
@@ -826,7 +1469,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         partial("content_block_stop", index=1),
         message_stop,
     ):
-        assert grok_provider.event(item) == ""
+        assert grok_provider.event(item) is None
         assert display.render(item, "grok") is None
     with pytest.raises(runner.EventValidationError):
         grok_provider.event(
@@ -889,7 +1532,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
             (grok_provider, ["private-envelope"]),
         ):
             patches.setattr(runner, "adapter_for", lambda agent, selected=selected: selected)
-            patches.setattr(selected, "inspect", lambda: {"policy_ready": True, "policy_revision": 6, "version": "test-cli 1.0"})
+            patches.setattr(selected, "inspect", lambda: {"policy_ready": True, "policy_revision": 7, "version": "test-cli 1.0"})
             wire = json.dumps(invalid) + "\n"
             patches.setattr(selected, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
             with pytest.raises(ValueError):

@@ -28,7 +28,8 @@ that text. A result matching Finalized prompt is shown as Applied.
 Generation and results survive Undo/Redo and switching between open workflow tabs. Cancel,
 deleting the Workbench node, closing/replacing its workflow, or leaving the page releases the
 job. Imported and duplicated workflows start with no generation state.
-One generation runs at a time, with a ten-minute deadline. Builds have a thirty-minute deadline.
+One generation runs at a time. Queuing and preparing inputs have a shared ten-minute limit.
+Once preparation finishes, the agent has up to 60 minutes to generate the prompt. Builds have a thirty-minute deadline.
 Cancellation affects this job; it does not interrupt unrelated ComfyUI work.
 
 ## Motion Context
@@ -39,8 +40,7 @@ automatically when both are connected; click **Motion context** to expand or
 collapse its controls. The **Enable motion context** checkbox at the right of the header
 defaults to on and is available only when both sockets are connected. Clicking the checkbox
 does not expand or collapse the section. Switch it off for a
-first clip without disconnecting either wire; motion settings remain saved, and motion
-frames and notes are omitted from that generation.
+first clip without disconnecting either wire. The Workbench keeps the motion settings for the next continuation.
 
 Settings and reference preparation run on CPU without entering the video queue. Only
 motion preparation joins that queue, using the GPU for VAE decoding after earlier video
@@ -49,12 +49,29 @@ video cache entries. Memory pressure, model offloading, and changes to the video
 can still cause reloads or recomputation.
 
 - Load index **0** returns no previous context: the first clip needs no VAE decode.
-- Windows **5, 22, 39, 56** are video frames at 24 fps. Respectively **2, 4, 6, 8** ordered stills
-  describe the decoded tail to the agent, including both endpoints.
-- Audio context length is descriptive only. **0** follows video length; no
-  audio latent is decoded by this node.
-- Short or incompatible saved latents require corrected inputs; arbitrary
-  latent producers and upstream samplers are not accepted.
+- The agent sees the previous clip’s last delivered frame and one still every half second going
+  back through its last five seconds. Workbench assumes Motion Context will trim 17 frames from the end
+  of every clip, including the first. It samples the previous clip up to that cut and plans dialogue
+  and action to finish before the current clip’s cut. Enable Geiru drop on Motion Context to match.
+  Workbench sends the stills from earliest to latest,
+  up to ten in total. Shorter clips supply fewer stills. When Save Latent records the predecessor's
+  `pin_frames`, Workbench also skips that many frames at its start. Older latents without that
+  metadata can include repeated opening frames among the earliest stills.
+- Set Motion Context to **masked** with **Geiru drop** enabled. Connect its `latent` output to the sampler,
+  and its `trim_frames` and `geiru_drop` outputs to both Trim and Save Latent (`pin_frames` and `geiru_drop` on the saver).
+- Set **Video Frames** to match the render's **context_length**. In the MiniMax H3 example, that control is on **Sampling**.
+  The supported overlaps are **5, 22, 39, or 56** frames at 24 fps.
+  Prompt timestamps include that overlap regardless of how many stills the agent sees.
+  For example, at 22 frames, a beat one second after the join is about 1.92 seconds
+  into the prompt timeline.
+- Connect the prompt used by Hybrid to the `prompt` input of **H3 Motion Context Save Latent** when rendering each clip.
+  **Generate prompt** reads the recorded text from the previous clip selected by **Load Latent**.
+  The agent uses it for names, unfinished actions, camera direction and intended sound. The actual tail frames establish the opening picture.
+  A clip saved without a prompt still supplies its tail frames.
+- Describe the new action and any change of sound in **Requirements**. For example, ask to fade out the piano as the door opens.
+  The masked hold carries the predecessor's sound through its original end, 17 frames beyond the picture join.
+  With a 22-frame overlap, allow the first 39 sampled frames for that handoff before starting new dialogue.
+  The agent receives stills and text. Its opening follows the last delivered picture, including when a first keyframe is bound.
 
 ## Agent setup
 
@@ -63,19 +80,29 @@ node's **Setup** shortcut to the same interface. Build an image, complete the
 device-code login shown in Activity, and choose a supported model and effort.
 Only low, medium, and high efforts are exposed.
 
+Under **Grok Build → Context window (tokens)**, **Model default** follows the selected
+model and shows its default token count when available. Choose a larger listed window
+to give Grok more room for the brief, reference images, and conversation. Prompt and
+Director Workbench use the saved choice from the next generation. Selecting another
+model resets the window to its default.
+
 Docker must already be installed and accessible to the ComfyUI server process.
 If unavailable, the left column is disabled and Finalized prompt stays editable.
 Images use `python:3.13-slim-trixie` and official standalone CLI distributions.
-Updates preserve login; failed updates retain the usable image. Confirmed complete removal deletes only that provider’s owned images, containers, and login volume.
+If Workbench reports an outdated image, open **Agents**, select the named provider, and click **Update CLI** to resume generation.
+Images built before this check require one update per installed provider. After that, a change to shared agent code requires both images to be updated. A provider-specific change requires an update for that provider alone. Edits to mounted writing skills take effect on the next generation.
+Updates preserve login. A failed update keeps the previously installed image. Confirmed complete removal deletes only that provider’s owned images, containers, and login volume.
 
 Agent accounts are shared by trusted users of this ComfyUI installation.
 The existing ComfyUI access boundary is trusted; this feature adds no login.
 Provider credentials remain in dedicated Docker volumes, never workflows.
 Generation requires network access to the provider and may consume account usage.
 
-Bundled skills are **with-ref** (default; Ref2VA / Hybrid) and **no-ref** (T2VA / I2VA / FL2VA /
-L2VA). They share one MCP: `get_context` returns duration,
-aspect, requirements, trigger words, keyframes, grouped references, and motion stills;
+Bundled skills are **with-ref** (default for Ref2VA / Hybrid) and **no-ref** (T2VA / I2VA / FL2VA /
+L2VA). Both Workbenches read the same bundled or custom writing files.
+In `get_context`, `workbench` is `prompt` or `director`. Custom writing rules can use this field to select their instructions.
+Only a Prompt Workbench continuation can include `motion.previous_prompt`.
+The same MCP also supplies duration, aspect, requirements, trigger words, keyframes, grouped references and motion stills.
 `read_skill` serves selected `.md`/`.txt` skill documents. Raster assets include absolute mounted
 paths and unique IDs matching their initial-prompt attachments; image/file readers are disabled.
 MCP never transfers image bytes. Video references are ordered stills; audio is listed with notes
@@ -90,8 +117,10 @@ and login logs. Device-login URLs open directly in your browser.
 analysis directly, with context metadata, tool arguments, and loaded skill files in collapsed
 details. Expand a tool row to inspect its text. Repeated provider updates refresh the same row,
 preserving expanded details. Scroll up to pause following new output, or choose
-**Resume auto-scroll**. The **Output prompt** tab lets you edit the latest result and
-**Apply to Workbench**. You can also use **Apply output** directly on the node.
+**Resume auto-scroll**. The **Output prompt** tab preserves the text and indentation
+inside the agent’s single `markdown`, `text`, or unlabeled code block. Backtick and
+tilde fences are supported. Any introduction or closing remarks stay in Activity.
+Edit the prompt and choose **Apply to Workbench**, or use **Apply output** directly on the node.
 Generation sends a success or failure notification without opening a dialog.
 Starting another generation clears the previous output immediately. Activity and unapplied
 output stay outside the workflow and node data; only the node's saved fields, including
@@ -100,9 +129,9 @@ explicitly applied finalized text, travel with workflow copies.
 Only the current operation is retained until the next operation or server shutdown.
 There is no separate Docker log container. Output is paged without message clipping;
 exceeding the 16 MiB operation output budget stops the operation with an error.
-Use **Update CLI** for both installed providers to enable structured activity records in existing
-images, and whenever an image reports an incompatible Workbench policy. Older images retain
-plain-text log support; their multiline tool output has less reliable grouping.
+Codex and Grok show specific failure messages and expandable result details in Activity.
+When Codex reconnects or switches to HTTPS, Activity shows its progress and the same
+generation continues.
 
 Selected media and motion stills are cached beneath ComfyUI temp, bounded to 2 GiB and expired
 after 30 idle minutes. Closing/removing the workflow releases its interests.
