@@ -86,7 +86,7 @@ from .director import EMPTY_FILM, parse_document, segment_snapshot
 from .director_media import render_fingerprint, render_outputs
 from .media import build_bundle, read_audio, read_image, read_video, source_fingerprint, validate_source
 from .selflift_guides import has_pinned_head, masked_motion_prefix
-from .selflift_sampling import progressive_sample
+from .selflift_sampling import finishes_denoising, progressive_sample
 from .selflift_upscaler import learned_latent_lift, list_upscaler_models
 from .workbench import Generation, Workbench, motion_key
 from .workbench import service as workbench_service
@@ -1603,7 +1603,7 @@ class ArisuMiniMaxH3SelfLiftProgressiveSampler(io.ComfyNode):
                     "context_latent",
                     optional=True,
                     lazy=True,
-                    tooltip="Optional previous video for decoding a pinned or masked overlap in its original temporal context at low resolution.",
+                    tooltip="Optional previous latent for decoding the overlap in context and matching a finished masked continuation to the first Geiru-dropped step.",
                 ),
                 io.Int.Input(
                     "trim_frames",
@@ -1611,7 +1611,7 @@ class ArisuMiniMaxH3SelfLiftProgressiveSampler(io.ComfyNode):
                     min=0,
                     optional=True,
                     force_input=True,
-                    tooltip="Optional overlap length for preparing pinned or masked frames at low resolution. Connect trim_frames to Trim for the delivered clip.",
+                    tooltip="Optional overlap length for recognizing pinned or masked Motion Context frames. Connect the same output to Trim for the delivered clip.",
                 ),
                 io.Sampler.Input("sampler", tooltip="Use the standard Euler sampler with s_churn=0."),
                 io.Sigmas.Input("sigmas"),
@@ -1665,11 +1665,15 @@ class ArisuMiniMaxH3SelfLiftProgressiveSampler(io.ComfyNode):
 
     @classmethod
     def check_lazy_status(cls, trim_frames: int = 0, lowres_scale: float = 0.5, **inputs: Any) -> List[str]:
-        """Request decoder history only when preparing low-resolution Motion Context frames."""
+        """Request history for low-resolution guides or a finished masked continuation."""
         if "context_latent" not in inputs or inputs["context_latent"] is not None:
             return []
         if (trim_frames and lowres_scale != 1.0 and has_pinned_head(inputs["conditioning"], trim_frames)) or masked_motion_prefix(
-            inputs.get("latent_image", {}), trim_frames, lowres_scale, inputs.get("vae")
+            inputs.get("latent_image", {}),
+            trim_frames,
+            lowres_scale,
+            inputs.get("vae"),
+            match_join=finishes_denoising(inputs.get("sigmas")),
         ) is not None:
             return ["context_latent"]
         return []

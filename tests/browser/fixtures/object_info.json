@@ -2153,14 +2153,14 @@
         "context_latent": [
           "LATENT",
           {
-            "tooltip": "Optional previous video for decoding a pinned or masked overlap in its original temporal context at low resolution.",
+            "tooltip": "Optional previous latent for decoding the overlap in context and matching a finished masked continuation to the first Geiru-dropped step.",
             "lazy": true
           }
         ],
         "trim_frames": [
           "INT",
           {
-            "tooltip": "Optional overlap length for preparing pinned or masked frames at low resolution. Connect trim_frames to Trim for the delivered clip.",
+            "tooltip": "Optional overlap length for recognizing pinned or masked Motion Context frames. Connect the same output to Trim for the delivered clip.",
             "default": 0,
             "forceInput": true,
             "min": 0

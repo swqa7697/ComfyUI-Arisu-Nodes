@@ -269,6 +269,8 @@ def write_take(
     with open(path, "xb") as handle:
         writer = Writer(handle, width=width, height=height, fps=fps, pix_fmt=pix_fmt, encoder=encoder, crf=crf, color=color)
         try:
+            if encoder == "libsvtav1":
+                writer.video.options["svtav1-params"] = "enable-tf=0"
             for key, value in tags.items():
                 writer.output.metadata[key] = value
             if waveform is not None:

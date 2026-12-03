@@ -41,13 +41,15 @@ An initialized latent can carry one spatial mask or separate video and audio mas
 2. Decode the same final latent that you save for the next clip. Connect Motion Context's `trim_frames` and `geiru_drop` outputs to **Motion Context Trim** so picture and sound share the same cut. Geiru drop removes the last 17 frames of every sampled clip. Allow for this tail when timing dialogue or an ending action.
 3. For either hold, connect Motion Context's `trim_frames` and Load Latent's `context_latent` to SelfLift to decode the overlap with its original temporal context. Older pinned workflows that connect Hybrid's latent directly to SelfLift still work. Use Join Match with the pinned, untrimmed tail it was designed to compare. The v0.8 examples bypass Join Match for masked hold.
 
-With a **masked** hold, SelfLift decodes the carried picture, resizes it and encodes it at the low-resolution sampling size. This keeps fine lines in the first newly generated frames. The high-resolution stage uses the original held latent. The audio stays on its original grid through both stages.
+With a **masked** hold, SelfLift decodes the carried picture, resizes it and encodes it when the early sampling steps use a smaller grid. This keeps fine lines in the first newly generated frames. The high-resolution stage uses the original held latent. The audio stays on its original grid through both stages.
 
 At low resolution, SelfLift resizes Arisu Hybrid's fitted first/last images before VAE encoding. When the conditioning contains a recognizable sequence of pinned frames, SelfLift encodes those frames together. If the supplied history contains that sequence, preceding frames warm up the decoder. Otherwise the guide tokens themselves supply the pixels. Other keyframes keep their usual spatial resize. High-resolution steps use the original conditioning.
 
 With a **masked** hold and a learned upscaler, SelfLift compares the upscaled overlap with the same frames from the original latent. It matches the average level and contrast of each latent channel before full-resolution refinement, then restores the original held frames. A flat channel supplies only a level correction. SelfLift can also recognize the joint video and audio hold without the optional inputs.
 
 With a **pinned** hold, SelfLift takes its color reference from the timed keyframes in the conditioning. Both corrections use existing video latents. They add no VAE pass or denoiser evaluation and apply only when the spatial resolution changes. The audio continues on its original Euler schedule.
+
+With a **masked** hold and **Geiru drop**, connect the previous clip’s full latent to `context_latent` to match brightness and color at the join. When sampling reaches zero sigma, SelfLift finds the held frames in that clip and compares the first dropped latent step with the first newly generated step. If the channel levels are close enough, it shifts the generated video by the measured difference. This works at any spatial scale and uses only the saved and sampled latents, with zero additional VAE encodes or decodes. The held frames and audio keep their sampled values.
 
 If you use Motion Context's optional single-step refine pass, keep SelfLift on the main sampling branch and use the ordinary sampler for refinement.
 

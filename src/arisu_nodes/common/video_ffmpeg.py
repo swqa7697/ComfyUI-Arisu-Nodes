@@ -199,6 +199,9 @@ def encode_take_argv(
         str(inputs) if metadata is not None else "-1",
     ]
     argv += ["-vf", color_filter(pix_fmt, color), *encoder_args(encoder, crf)]
+    if encoder == "libsvtav1":
+        # Temporal filtering can shift the opening keyframe toward later frames of this take.
+        argv += ["-svtav1-params", "enable-tf=0"]
     if audio is not None:
         argv += ["-af", f"atrim=end_sample={audio[1]}", *aac_args(audio[2])]
     return [*argv, "-movflags", "+faststart+use_metadata_tags", "-f", "mp4", output]

@@ -1,4 +1,4 @@
-"""Execute-level tests for Save Video Segment on the native FFmpeg backend. Run via ``scripts/test-comfyui.sh``."""
+"""Execute-level tests for Save Video Segment. Run via ``scripts/test-comfyui.sh``."""
 
 from __future__ import annotations
 
@@ -130,6 +130,23 @@ def test_save_video_segment_publishes_measured_takes_and_leaves_nothing_on_failu
             with av.open(str(output / saved["video"]["path"])) as container:
                 assert container.streams.video[0].codec_context.name in (codec, "hevc", "libdav1d"), codec
         assert sizes[codec, low] > sizes[codec, high], codec
+
+    # Preserve a 2/255 brightness rise on the first frame of a textured AV1 take with either save backend.
+    y, x = torch.meshgrid(torch.arange(96), torch.arange(96), indexing="ij")
+    checker = (90 + 25 * ((x // 5 + y // 5) % 2)) / 255
+    pictures = checker[None, :, :, None].expand(24, -1, -1, 3).clone()
+    pictures[0] += 2 / 255
+    opening = InputImpl.VideoFromComponents(Types.VideoComponents(images=pictures, audio=None, frame_rate=Fraction(24)))
+    for backend in ("ffmpeg", "pyav"):
+        with monkeypatch.context() as patch:
+            if backend == "pyav":
+                patch.setattr(shutil, "which", lambda name: None)
+            saved = record(output, save(opening, project_prefix="codecs", clip_name="opening", codec="av1"))
+        assert saved["backend"] == backend
+        with av.open(str(output / saved["video"]["path"])) as container:
+            decoded = iter(container.decode(video=0))
+            first, second = (next(decoded).to_ndarray(format="gray").mean() for _ in range(2))
+            assert first - second > 1, backend
 
     # Refusals happen before anything is written, and never outside output.
     outside = tmp_path / "outside"

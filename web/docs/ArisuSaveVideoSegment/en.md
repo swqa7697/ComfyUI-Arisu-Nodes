@@ -31,6 +31,8 @@ continuous waveform, with no gap or shift at the joins.
 Changing the codec moves an untouched suggested value to the new codec's suggestion. A value you chose is kept,
 lowered only if it lies past the new range. The numbers are not comparable between codecs.
 
+SVT-AV1 temporal filtering is disabled when saving a take to preserve brightness changes in its opening frames. The resulting file can be larger at the same CRF.
+
 ## Outputs
 
 | Output  | Type  | Description                 |

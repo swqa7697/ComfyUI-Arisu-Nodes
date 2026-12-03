@@ -32,6 +32,7 @@ from .selflift_guides import (
     encode_masked_prefix,
     low_spatial_size,
     masked_motion_prefix,
+    match_dropped_tail,
     match_masked_lift,
     prepare_keyframes,
 )
@@ -78,6 +79,11 @@ def _validate_schedule(sigmas: torch.Tensor, transition_step: int):
         raise ValueError("SelfLift: only the final sigma may be zero")
     if sigmas[transition_step] >= 1:
         raise ValueError("SelfLift: the high-resolution starting sigma must be less than 1")
+
+
+def finishes_denoising(sigmas: Optional[torch.Tensor]) -> bool:
+    """Only a schedule with both sampling stages and a zero endpoint produces a clean join."""
+    return sigmas is not None and sigmas.ndim == 1 and sigmas.numel() >= 3 and sigmas[-1].item() == 0
 
 
 def _noise_masks(mask: Optional[Samples], streams: List[torch.Tensor]) -> Tuple[Optional[Samples], Optional[torch.Tensor]]:
@@ -208,15 +214,19 @@ def progressive_sample(
     source_video = streams[0].to(device)
     audio_streams = [s.to(device) for s in streams[1:]]
 
-    prefix = None
+    prefix = tail = None
+    match_join = context_latent is not None and finishes_denoising(sigmas)
     if video:
         low_video = torch.nn.functional.interpolate(source_video.float(), size=(t, h, w), mode="trilinear", align_corners=False).to(
             dtype=source_video.dtype
         )
-        prefix = masked_motion_prefix(latent_image, trim_frames, lowres_scale, vae)
+        prefix = masked_motion_prefix(latent_image, trim_frames, lowres_scale, vae, match_join=match_join)
         if prefix is not None:
-            # Spatial interpolation of compressed features does not encode the same picture on a smaller H3 grid.
-            low_video[:, :, : prefix.shape[2]] = encode_masked_prefix(prefix, vae, context_latent, h, w)
+            low_prefix, tail = encode_masked_prefix(prefix, vae, context_latent, h, w)
+            if (h, w) != (H, W):
+                # Spatial interpolation of compressed features does not encode the same picture on a smaller H3 grid.
+                low_video[:, :, : prefix.shape[2]] = low_prefix
+            del low_prefix
     else:
         low_video = torch.nn.functional.interpolate(source_video.float(), size=(h, w), mode="bilinear", align_corners=False).to(
             dtype=source_video.dtype
@@ -307,7 +317,7 @@ def progressive_sample(
     transition_timer.mark("paired_lifts")
     log_memory("transition lifts_ready", model.load_device)
     z_lat = z_lat_vae
-    if prefix is not None and latent_lifter is not None and z_lat is not None:
+    if prefix is not None and (h, w) != (H, W) and latent_lifter is not None and z_lat is not None:
         # Native inpainting held the same picture on the low grid. Measure the learned
         # lift on those rows before replacing them with the original high-resolution hold.
         z_lat = match_masked_lift(z_lat, prefix)
@@ -393,6 +403,10 @@ def progressive_sample(
             f"SelfLift: expected {total_steps - transition_step} high-resolution callbacks, received {high_evaluations}; check sampler wrappers"
         )
 
+    if match_join and tail is not None:
+        final_streams, final_nested = _streams(out)
+        final_streams[0] = match_dropped_tail(final_streams[0], tail, prefix.shape[2])
+        out = _pack(final_streams, final_nested)
     result = latent_image.copy()
     result["samples"] = out.to(device=comfy.model_management.intermediate_device(), dtype=comfy.model_management.intermediate_dtype())
     high_timer.finish()

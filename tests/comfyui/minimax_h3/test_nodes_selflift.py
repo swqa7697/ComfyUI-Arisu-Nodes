@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import comfy.latent_formats
 import comfy.model_base
@@ -211,7 +211,7 @@ def check_motion_guides(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.Mo
             return encoded.repeat(1, self.latent_channels // 3, 1, 1, 1)
 
     vae = MotionVae()
-    previous = torch.randn(1, 3, 12, 4, 8)
+    previous = torch.randn(1, 3, 12, 4, 8, generator=torch.Generator().manual_seed(17))
     audio = torch.ones(1, 1, 2)
     offsets = [0, 1, 5, 9, 13, 17, 18]
     tail = previous[:, :, -7:].split(1, dim=2)
@@ -271,12 +271,15 @@ def check_motion_guides(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.Mo
     assert lazy(**inputs, context_latent=None) == []
     mask[:, 2, 7, -1, -1] = 1
     clean = []
+    euler_states = []
 
     def inspect_stages(guider, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes):
         clean.append(comfy.utils.unpack_latents(latent_image, latent_shapes)[0].clone())
-        return cpu_euler(
-            guider, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes, lambda *_: None
-        )
+
+        def record(_model, _shapes, _mask, state, _prediction):
+            euler_states.append(state.clone())
+
+        return cpu_euler(guider, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes, record)
 
     with monkeypatch.context() as patch:
         patch.setattr(comfy.samplers.CFGGuider, "outer_sample", inspect_stages)
@@ -319,6 +322,69 @@ def check_motion_guides(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.Mo
         assert lazy(**implicit, context_latent=None) == []
         assert lazy(**(implicit | {"latent_image": {"samples": full_video, "noise_mask": full_mask}}), context_latent=None) == []
         vae.latent_channels = 3
+
+        def lift(tokens: torch.Tensor, size: Tuple[int, int], **_options: Any) -> torch.Tensor:
+            return torch.nn.functional.interpolate(tokens, size=(tokens.shape[2], *size), mode="nearest")
+
+        patch.setattr(h3, "learned_latent_lift", lift)
+        sampling.update(rho=0.0, w_min=0.5, w_max=1.0, upscaler_model="test.safetensors")
+
+        def render(
+            history: Optional[torch.Tensor], scale: float = 1.0, **overrides: Any
+        ) -> Tuple[Sequence[torch.Tensor], List[torch.Tensor]]:
+            context = {"samples": [history, sound]} if history is not None else None
+            encodes, decodes = len(vae.encoded_frames), len(vae.decoded_latents)
+            euler_states.clear()
+            options = inputs | sampling | {"lowres_scale": scale, "context_latent": context} | overrides
+            result = sample(**options)[0]["samples"].unbind()
+            # Only a resized hold needs its existing decoder warmup and encoder pass.
+            expected_calls = (1, 1) if scale < 1.0 else (0, 0)
+            assert (len(vae.encoded_frames) - encodes, len(vae.decoded_latents) - decodes) == expected_calls
+            return result, euler_states.copy()
+
+        # A continuation from the same held window can also carry the discarded five-token Geiru cycle.
+        shift = torch.tensor([0.08, -0.06, 0.04]).view(1, 3, 1, 1, 1)
+
+        def with_drop(sampled_video: torch.Tensor) -> torch.Tensor:
+            first = sampled_video[:, :, 7:8].mean((-2, -1), keepdim=True) + shift
+            # A later dropped step has a different level. Only the first corresponds to the join.
+            dropped = first.expand(1, 3, 5, 4, 8).clone()
+            dropped[:, :, 1:] += 1
+            return torch.cat((previous, dropped), dim=2)
+
+        for scale in (0.5, 1.0):
+            (baseline, baseline_audio), original_states = render(previous, scale)
+            (joined, audio_out), joined_states = render(with_drop(baseline), scale)
+            assert len(original_states) == len(joined_states) == 4
+            assert all(torch.equal(a, b) for a, b in zip(original_states, joined_states))
+            assert torch.equal(joined[:, :, :7], baseline[:, :, :7]) and torch.equal(audio_out, baseline_audio)
+            torch.testing.assert_close(joined[:, :, 7:] - baseline[:, :, 7:], shift.expand_as(joined[:, :, 7:]), rtol=0, atol=1e-6)
+
+        # On the full grid a completed run can use a wired predecessor without invoking the VAE.
+        # A partial schedule must return its still-noisy native state, including with an exact match.
+        full_grid = inputs | {"lowres_scale": 1.0, "context_latent": None}
+        partial = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.125])
+        assert lazy(**full_grid, sigmas=sampling["sigmas"]) == ["context_latent"]
+        assert lazy(**full_grid, sigmas=partial) == []
+        assert lazy(**inputs, context_latent=None, sigmas=partial) == ["context_latent"]
+        (unfinished, unfinished_audio), _ = render(previous, sigmas=partial)
+        (untouched, audio_out), _ = render(with_drop(unfinished), sigmas=partial)
+        assert torch.equal(untouched, unfinished) and torch.equal(audio_out, unfinished_audio)
+
+        # Unknown, unrelated or strongly mismatched history leaves both sampled streams intact.
+        mismatched = with_drop(baseline)
+        mismatched[:, 0, -5] += 100
+        for invalid in (None, with_drop(baseline) + 1, mismatched):
+            (untouched, audio_out), _ = render(invalid)
+            assert torch.equal(untouched, baseline) and torch.equal(audio_out, baseline_audio)
+
+        # Repeating the same five tokens makes both the dropped and undropped alignment exact.
+        cycle = previous[:, :, :5]
+        repeated = torch.cat((cycle, cycle, cycle[:, :, :2]), dim=2)
+        ambiguous = {**latent, "samples": NestedTensor([torch.cat((repeated[:, :, :7], video[:, :, 7:]), dim=2), sound])}
+        (unmatched, _), _ = render(None, latent_image=ambiguous)
+        (untouched, _), _ = render(repeated, latent_image=ambiguous)
+        assert torch.equal(untouched, unmatched)
     torch.testing.assert_close(clean[0][:, :, :7], pixels[offsets].movedim(-1, 0).unsqueeze(0))
     assert not torch.count_nonzero(clean[0][:, :, 7:])
     torch.testing.assert_close(clean[1], video, rtol=0, atol=0)
@@ -552,7 +618,7 @@ def check_motion_calibration_sampling(monkeypatch: pytest.MonkeyPatch):
             mean = region.mean()
             lifted[:, channel, :held_steps] = mean + (region - mean) * ratio + cast[:, channel]
         patch.setattr(selflift_sampling, "prepare_keyframes", lambda cond, *_: cond)
-        patch.setattr(selflift_sampling, "encode_masked_prefix", lambda prefix, *_: prefix[..., ::2, ::2])
+        patch.setattr(selflift_sampling, "encode_masked_prefix", lambda prefix, *_: (prefix[..., ::2, ::2], None))
         patch.setattr(selflift_sampling, "paired_lifts", lambda *args, **kwargs: (lifted, None))
         evaluations.clear()
         result = h3.ArisuMiniMaxH3SelfLiftProgressiveSampler.execute(

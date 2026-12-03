@@ -99,6 +99,27 @@ def match_masked_lift(lifted: torch.Tensor, prefix: torch.Tensor) -> torch.Tenso
     return (lifted * gain.to(lifted)).add_(offset.to(lifted))
 
 
+def match_dropped_tail(video: torch.Tensor, tail: torch.Tensor, held_steps: int) -> torch.Tensor:
+    """Match the finished video's first free step to the same step in its predecessor."""
+    axes = (2, 3, 4)
+    reference = tail.detach().to(device="cpu", dtype=torch.float64).mean(axes, keepdim=True)
+    current = video[:, :, held_steps : held_steps + 1].detach().to(device="cpu", dtype=torch.float64).mean(axes, keepdim=True)
+    offset = reference - current
+    spread = video[:, :, :held_steps].detach().to(device="cpu", dtype=torch.float64).std(axes, keepdim=True)
+    if not torch.isfinite(offset).all() or not torch.isfinite(spread).all():
+        raise ValueError("SelfLift: the Motion Context join contains non-finite latent values")
+    # A large channel shift is a poor reference for the rest of the clip.
+    if (offset.abs() > spread).any():
+        _LOGGER.warning("SelfLift: keeping the sampled levels because a join offset exceeds the held channel spread")
+        return video
+    if not offset.any():
+        return video
+    _LOGGER.info("[SelfLift join] channel offset to the dropped tail: mean %.4f max %.4f", offset.abs().mean(), offset.abs().max())
+    matched = video.clone()
+    matched[:, :, held_steps:] += offset.to(video)
+    return matched
+
+
 def _resize_latent(latent: torch.Tensor, h: int, w: int) -> torch.Tensor:
     """Preserve the spatial-only fallback for guides with no accompanying pixels."""
     frames = latent.transpose(1, 2).flatten(0, 1) if latent.ndim == 5 else latent
@@ -154,7 +175,7 @@ def low_spatial_size(height: int, width: int, scale: float) -> Tuple[int, int]:
     return max(2, round(height * scale / 2) * 2), max(2, round(width * scale / 2) * 2)
 
 
-def masked_motion_prefix(latent: Dict[str, Any], trim: int, scale: float, vae: VAE) -> Optional[torch.Tensor]:
+def masked_motion_prefix(latent: Dict[str, Any], trim: int, scale: float, vae: VAE, *, match_join: bool = False) -> Optional[torch.Tensor]:
     """Find a full-frame H3 hold; without explicit timing require a matching joint AV mask."""
     samples, masks = latent.get("samples"), latent.get("noise_mask")
     if not isinstance(samples, NestedTensor) or not isinstance(masks, NestedTensor):
@@ -166,7 +187,7 @@ def masked_motion_prefix(latent: Dict[str, Any], trim: int, scale: float, vae: V
     mask, audio_mask = denoise_masks
     if video.ndim != 5 or video.shape[0] != 1 or not all(video.shape) or mask.shape != video.shape:
         return None
-    if low_spatial_size(*video.shape[-2:], scale) == video.shape[-2:]:
+    if not match_join and low_spatial_size(*video.shape[-2:], scale) == video.shape[-2:]:
         return None
     model = getattr(vae, "first_stage_model", None)
     if isinstance(model, MiniMaxH3VideoVAE) and (not hasattr(model, "encoder") or not hasattr(model, "decoder")):
@@ -233,29 +254,34 @@ def _history_window(history: torch.Tensor, pinned: torch.Tensor, masked: bool) -
     return None
 
 
-def _motion_pixels(
-    video: torch.Tensor, vae: VAE, context_latent: Optional[Dict[str, Any]], trim: int, *, masked: bool = False
-) -> torch.Tensor:
-    first_frame = 0
-    if context_latent is not None:
-        history = _previous_video(context_latent)
-        start = _history_window(history, video, masked)
-        if start is not None:
-            end = start + video.shape[2]
-            model = getattr(vae, "first_stage_model", None)
-            stock = (
-                type(model) is MiniMaxH3VideoVAE
-                and getattr(model, "noncausal", None) is False
-                and getattr(model, "tokens_chunk_size", None) == 5
-                and getattr(model, "token_drop", None) == 3
-            )
-            first = max(0, start - 5) if stock else 0
-            if masked:
-                # The stock decoder blends the following chunk into the end of the held window.
-                # Whole-clip decoders can see beyond that chunk when producing the same frames.
-                end = min(history.shape[2], end + 5) if stock else history.shape[2]
-            video = history[:, :, first:end]
-            first_frame = (start - first) // 5 * 17
+def _motion_window(
+    video: torch.Tensor, vae: VAE, context_latent: Optional[Dict[str, Any]], *, masked: bool = False
+) -> Tuple[torch.Tensor, int, Optional[torch.Tensor]]:
+    """Resolve the decoder window and any Geiru-dropped step from the same exact overlap."""
+    if context_latent is None:
+        return video, 0, None
+    history = _previous_video(context_latent)
+    start = _history_window(history, video, masked)
+    if start is None:
+        return video, 0, None
+    end = start + video.shape[2]
+    tail = history[:, :, end : end + 1] if masked and end + 5 == history.shape[2] else None
+    model = getattr(vae, "first_stage_model", None)
+    stock = (
+        type(model) is MiniMaxH3VideoVAE
+        and getattr(model, "noncausal", None) is False
+        and getattr(model, "tokens_chunk_size", None) == 5
+        and getattr(model, "token_drop", None) == 3
+    )
+    first = max(0, start - 5) if stock else 0
+    if masked:
+        # The stock decoder blends the following chunk into the end of the held window.
+        # Whole-clip decoders can see beyond that chunk when producing the same frames.
+        end = min(history.shape[2], end + 5) if stock else history.shape[2]
+    return history[:, :, first:end], (start - first) // 5 * 17, tail
+
+
+def _motion_pixels(video: torch.Tensor, vae: VAE, first_frame: int, trim: int) -> torch.Tensor:
     expected = 1 if video.shape[2] == 1 else video_frame_count(video.shape[2])
     pixels = vae.decode(video)
     if pixels.ndim == 5 and pixels.shape[0] == 1:
@@ -265,10 +291,15 @@ def _motion_pixels(
     return pixels[first_frame : first_frame + trim]
 
 
-def encode_masked_prefix(prefix: torch.Tensor, vae: VAE, context_latent: Optional[Dict[str, Any]], h: int, w: int) -> torch.Tensor:
-    """Encode the held picture at the grid the early denoising steps actually see."""
-    pixels = _motion_pixels(prefix, vae, context_latent, video_frame_count(prefix.shape[2]), masked=True)
-    return _encode_pixels(pixels, vae, h, w, prefix, prefix.shape[2])
+def encode_masked_prefix(
+    prefix: torch.Tensor, vae: VAE, context_latent: Optional[Dict[str, Any]], h: int, w: int
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Prepare the hold on the low grid and identify the first step discarded by Geiru."""
+    window, first_frame, tail = _motion_window(prefix, vae, context_latent, masked=True)
+    if prefix.shape[-2:] == (h, w):
+        return prefix, tail
+    pixels = _motion_pixels(window, vae, first_frame, video_frame_count(prefix.shape[2]))
+    return _encode_pixels(pixels, vae, h, w, prefix, prefix.shape[2]), tail
 
 
 def prepare_keyframes(
@@ -293,7 +324,8 @@ def prepare_keyframes(
             signature = tuple(id(p) for p in parts)
             if any(p.shape[-2:] != (h, w) for p in parts):
                 if signature not in motion_cache:
-                    pixels = _motion_pixels(torch.cat(parts, dim=2), vae, context_latent, trim_frames)
+                    window, first_frame, _ = _motion_window(torch.cat(parts, dim=2), vae, context_latent)
+                    pixels = _motion_pixels(window, vae, first_frame, trim_frames)
                     encoded = _encode_pixels(pixels, vae, h, w, parts[0], len(rows))
                     motion_cache[signature] = encoded.split(1, dim=2)
                 replacements = dict(zip(rows, motion_cache[signature], strict=True))
