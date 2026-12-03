@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-03
+
 ### Added
 
 - Add MiniMax H3 Director Workbench to plan a film from a brief and an asset library. Choose a film-wide writing skill or lock one per segment. Plan each segment with the bindings its writer supports and its own timing and transition, including masked Motion Context continuations with Geiru drop before footage exists. Review and revise individual segments and resume rendering from the latent saved beside each take's video.
