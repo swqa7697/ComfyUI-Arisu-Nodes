@@ -27,7 +27,7 @@ from comfy_extras.nodes_custom_sampler import Guider_Basic
 from src.arisu_nodes.minimax_h3 import nodes as h3
 from src.arisu_nodes.minimax_h3 import selflift_sampling, selflift_tiling, selflift_upscaler
 from src.arisu_nodes.minimax_h3.core import video_frame_count
-from src.arisu_nodes.minimax_h3.selflift_guides import calibrate_motion_lift, encode_masked_prefix, prepare_keyframes
+from src.arisu_nodes.minimax_h3.selflift_guides import calibrate_motion_lift, encode_masked_prefix, match_masked_lift, prepare_keyframes
 
 pytestmark = pytest.mark.comfyui
 
@@ -642,6 +642,45 @@ def check_motion_calibration_sampling(monkeypatch: pytest.MonkeyPatch):
         recovered = (high_video - 0.5 * comfy.sample.prepare_noise(video, 18)) / 0.5
         torch.testing.assert_close(recovered[:, :, held_steps:], truth[:, :, held_steps:], rtol=1e-5, atol=2e-6)
         torch.testing.assert_close(result["samples"].unbind()[0][:, :, :held_steps], source[:, :, :held_steps])
+
+    # Move a chart of 64 equal-area patches to new positions in every free step.
+    # Independent, equal-variance color planes keep their marginal statistics even when mixed.
+    cells = torch.randn(64, 24, generator=generator)
+    colors = torch.linalg.qr(cells - cells.mean(0)).Q.T * 8
+    chart = colors.reshape(24, 8, 8).repeat_interleave(6, -2).repeat_interleave(6, -1)
+    moving = torch.stack([chart.roll((t, 2 * t), dims=(-2, -1)) for t in range(12)], dim=1).unsqueeze(0)
+    even, odd = moving[:, ::2], moving[:, 1::2]
+    mixed = torch.stack((0.96 * even - 0.28 * odd, 0.28 * even + 0.96 * odd), dim=2).flatten(1, 2)
+    torch.testing.assert_close(mixed.mean((-2, -1)), moving.mean((-2, -1)))
+    torch.testing.assert_close(mixed.std((-2, -1)), moving.std((-2, -1)))
+    prefix, body = moving[:, :, :held_steps], moving[:, :, held_steps:]
+
+    # Flat pictures can still anchor a mean. Even a reversed lighting change across the hold
+    # supplies no evidence about the colors of textures that first appear in the body.
+    levels = torch.arange(held_steps, dtype=mixed.dtype).view(1, 1, -1, 1, 1)
+    for flat_prefix in (torch.zeros_like(prefix), levels.expand_as(prefix)):
+        flat = torch.cat((flat_prefix, mixed[:, :, held_steps:]), dim=2)
+        flat_match = match_masked_lift(flat, flat_prefix.flip((2,)) + 0.25)
+        torch.testing.assert_close(flat_match[:, :, held_steps:], flat[:, :, held_steps:] + 0.25)
+
+    # Shuffling the patches anew in each held picture keeps every color and its frequency
+    # but destroys their correspondence. Keep the moving body's original colors in this case.
+    shuffled = torch.stack([colors[:, torch.randperm(64, generator=generator)] for _ in range(held_steps)], dim=1)
+    shuffled = shuffled.reshape_as(prefix[..., ::6, ::6]).repeat_interleave(6, -2).repeat_interleave(6, -1)
+    torch.testing.assert_close(match_masked_lift(moving, shuffled)[:, :, held_steps:], body)
+
+    # Alternate the sign of an independent ink color within each patch, so each pixel pair
+    # retains its base color. Mix only the fine strokes in the learned lift.
+    ink = torch.randn(24, 8, 8, generator=generator).repeat_interleave(6, -2).repeat_interleave(6, -1)
+    ink *= torch.tensor([0.65, -0.65]).repeat(chart.shape[-1] // 2)
+    strokes = torch.stack([ink.roll((t, 2 * t), dims=(-2, -1)) for t in range(moving.shape[2])], dim=1).unsqueeze(0)
+    stroke_cast = moving + 0.8 * strokes + 0.2 * strokes.roll(1, dims=1)
+    for label, source, target in (("patch colors", mixed, moving), ("fine strokes", stroke_cast, moving + strokes)):
+        matched = match_masked_lift(source, target[:, :, :held_steps])
+        body = target[:, :, held_steps:]
+        before = (source[:, :, held_steps:] - body).square().mean((1, 3, 4))
+        after = (matched[:, :, held_steps:] - body).square().mean((1, 3, 4))
+        assert (after < 0.5 * before).all(), label
 
 
 def check_motion_context_tiles():

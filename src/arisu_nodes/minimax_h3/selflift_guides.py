@@ -82,8 +82,134 @@ def calibrate_motion_lift(lifted: torch.Tensor, conditioning: Conditioning, trim
     return torch.cat(outputs, dim=0)
 
 
+def _blur_lift(frames: torch.Tensor) -> torch.Tensor:
+    """Separate broad colors from texture without mixing adjacent video frames."""
+    kernel = frames.new_tensor([1, 4, 6, 4, 1]).div_(16)
+    horizontal = kernel.view(1, 1, 1, 5).expand(frames.shape[1], 1, 1, 5)
+    broad = F.conv2d(F.pad(frames, (2, 2, 0, 0), mode="reflect"), horizontal, groups=frames.shape[1])
+    return F.conv2d(F.pad(broad, (0, 0, 2, 2), mode="reflect"), horizontal.transpose(2, 3), groups=frames.shape[1])
+
+
+def _center_picture(frames: torch.Tensor) -> torch.Tensor:
+    return frames - frames.mean((-2, -1), keepdim=True)
+
+
+def _channel_adjustment(features: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
+    return _center_picture((features.movedim(1, -1) @ matrix).movedim(-1, 1))
+
+
+def _fit_channel_residual(
+    source: torch.Tensor,
+    residual: torch.Tensor,
+    weights: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    ridge: float,
+    limit: float,
+    strength: float = 1.0,
+) -> Optional[torch.Tensor]:
+    """Fit a bounded correction on registered samples; return a matrix in native latent units."""
+    channels = source.shape[1]
+    basis = weights / scale
+    x = (source * basis).movedim(1, -1).reshape(-1, channels).double()
+    error = (residual * basis).movedim(1, -1).reshape_as(x).double()
+    gram = x.T @ x
+    energy = gram.diag().mean()
+    if energy <= 1e-8 * source.shape[-2] * source.shape[-1]:
+        return None
+    gram.diagonal().add_(ridge * energy)
+    transfer = torch.linalg.solve(gram, x.T @ error)
+    u, singular, vh = torch.linalg.svd(transfer, full_matrices=False)
+    transfer = (u * (strength * singular).clamp_max(limit)) @ vh
+    # A shuffled picture can have identical channel histograms. Fitting it
+    # would suppress real contrast. Require the known colors to be predictable.
+    if (x @ transfer - error).square().sum() >= 0.5 * (x + error).square().sum():
+        return None
+    units = scale.flatten()
+    return (transfer.float() / units[:, None]) * units[None, :]
+
+
+def _detail_transfer(
+    source: torch.Tensor, target: torch.Tensor, broad: torch.Tensor, coarse: torch.Tensor, weights: torch.Tensor, valid: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Learn fine color relationships and protect the contrast of edges seen in the hold."""
+    detail = source - broad
+    desired = target - _blur_lift(target)
+    corrected = source + _channel_adjustment(broad, coarse)
+    current = corrected - _blur_lift(corrected)
+    # Normalize each channel and give smooth areas and busy edges comparable influence.
+    scale = (detail.square() * weights).sum(0).mean((-2, -1), keepdim=True).sqrt().unsqueeze(0)
+    valid = valid & (scale > 1e-4)
+    scale = scale.clamp_min(0.05)
+    local_power = (detail / scale).square().mean(1, keepdim=True)
+    local = F.avg_pool2d(F.pad(local_power, (2, 2, 2, 2), mode="reflect"), 5, stride=1).sqrt().clamp_(0.65, 2.5)
+    fine = _fit_channel_residual(detail, desired - current, weights.sqrt() * valid / local, scale, ridge=0.15, limit=0.55)
+    if fine is None:
+        return None
+
+    # A least-squares fit softens imperfectly reconstructed edges. Use the
+    # measured target energy to restore a bounded fraction of the lost contrast.
+    delta = _channel_adjustment(detail, fine)
+    corrected = corrected + delta
+    current = corrected - _blur_lift(corrected)
+    basis = _center_picture(detail + delta)
+    basis = basis - _blur_lift(basis)
+
+    def average(values: torch.Tensor) -> torch.Tensor:
+        return (values.double() * weights).sum(0).mean((-2, -1))
+
+    difference = average(desired.square() - current.square())
+    cross = average(current * basis)
+    denominator = cross + (cross.square() + average(basis.square()) * difference).clamp_min(0).sqrt()
+    gain = torch.where(denominator > 1e-6, difference / denominator.clamp_min(1e-6), 0)
+    gain = (0.75 * gain).clamp(-0.18, 0.18).float() * valid.flatten()
+    return fine * (1 + gain) + torch.diag(gain)
+
+
+def _match_masked_features(video: torch.Tensor, prefix: torch.Tensor, reliable: torch.Tensor) -> None:
+    """Calibrate each new frame from its own features before full-resolution refinement."""
+    steps = len(prefix)
+    if steps < 5 or steps == len(video) or min(prefix.shape[-2:]) < 3 or not reliable.any():
+        return
+    source = video[:steps].detach().to(device="cpu", dtype=torch.float32)
+    target = prefix.detach().to(device="cpu", dtype=torch.float32)
+    if torch.equal(source, target):
+        return
+    # Give the five phases of an H3 cycle equal weight even in a partial final cycle.
+    phase = torch.arange(steps) % 5
+    weights = phase.bincount()[phase].float().reciprocal()
+    weights = (weights / weights.sum()).view(steps, 1, 1, 1)
+    broad = _blur_lift(source)
+    colors = _center_picture(broad)
+    scale = (colors.square() * weights).sum(0).mean((-2, -1), keepdim=True).sqrt().unsqueeze(0)
+    valid = reliable.reshape_as(scale) & (scale > 1e-4)
+    # The subsequent high-resolution denoising partly attenuates the coarse correction.
+    coarse = _fit_channel_residual(
+        colors,
+        _center_picture(_blur_lift(target)) - colors,
+        weights.sqrt() * valid,
+        scale.clamp_min(0.15),
+        ridge=0.005,
+        limit=1.25,
+        strength=1.3,
+    )
+    if coarse is None:
+        return
+    fine = _detail_transfer(source, target, broad, coarse, weights, valid)
+    coarse = coarse.to(video.device)
+    if fine is not None:
+        fine = fine.to(video.device)
+    for body in video[steps:].split(5):
+        frames = body.float()
+        broad = _blur_lift(frames)
+        change = _channel_adjustment(broad, coarse)
+        if fine is not None:
+            change += _channel_adjustment(frames - broad, fine)
+        body.add_(change.to(body))
+
+
 def match_masked_lift(lifted: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
-    """Restore the channel levels and contrast measured on the same held picture at target resolution."""
+    """Recover channel levels and shared spatial appearance from the same held picture at both resolutions."""
     overlap = lifted[:, :, : prefix.shape[2]]
     axes = (2, 3, 4)
     source_std, source_mean = torch.std_mean(overlap.detach().to(device="cpu", dtype=torch.float64), dim=axes, unbiased=False, keepdim=True)
@@ -96,7 +222,10 @@ def match_masked_lift(lifted: torch.Tensor, prefix: torch.Tensor) -> torch.Tenso
     reliable = (source_std > 1e-4) & (target_std > 1e-4) & (ratio >= 0.5) & (ratio <= 2.0)
     gain = torch.where(reliable, ratio, 1.0)
     offset = target_mean - source_mean * gain
-    return (lifted * gain.to(lifted)).add_(offset.to(lifted))
+    matched = (lifted * gain.to(lifted)).add_(offset.to(lifted))
+    for video, held, valid in zip(matched, prefix, reliable):
+        _match_masked_features(video.transpose(0, 1), held.transpose(0, 1), valid)
+    return matched
 
 
 def match_dropped_tail(video: torch.Tensor, tail: torch.Tensor, held_steps: int) -> torch.Tensor:
