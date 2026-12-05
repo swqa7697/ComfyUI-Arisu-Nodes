@@ -66,11 +66,10 @@ export async function browseAssets(ui, id) {
           if (!work.current()) return;
           if (expected && info.kind !== expected) throw new Error(`Choose a file of type ${expected} for this asset's bindings.`);
           item.kind = info.kind;
-          item.revision = info.revision;
           if (item.kind === 'image') item.crop = null;
           else {
             if (item.kind === 'video') item.include_audio = info.has_audio;
-            const result = await editMediaSelection(item, work);
+            const result = await editMediaSelection(item, work, { info });
             if (!result || !work.current()) return;
             Object.assign(item, result.draft);
           }
@@ -110,12 +109,11 @@ async function edit(ui, asset, binding, segmentId) {
   const ratio = ui.read().film.aspect_ratio;
   const keyframe = binding && ['first', 'last'].includes(binding.role);
   const item = boundMedia(asset, binding);
-  if (keyframe && item.crop_basis_ratio !== ratio) {
-    const info = await probe(item, work.signal);
-    if (!work.current()) return;
-    item.crop = cropFor(info, ratio);
-  }
-  const result = await editMediaSelection(item, work, { keyframe, ratio });
+  const info = await probe(item, work.signal);
+  if (!work.current()) return;
+  if (info.kind !== item.kind) throw new Error(`This asset requires a file of type ${item.kind}. Reselect it in Asset Library.`);
+  if (keyframe && item.crop_basis_ratio !== ratio) item.crop = cropFor(info, ratio);
+  const result = await editMediaSelection(item, work, { keyframe, ratio, info });
   if (!result || !work.current()) return;
   ui.change((next) => {
     const dest = segmentId
@@ -129,7 +127,6 @@ async function edit(ui, asset, binding, segmentId) {
       dest.clip = result.draft.clip;
       if (asset.kind === 'video') dest.include_audio = result.draft.include_audio;
     }
-    if (!segmentId) dest.revision = result.info.revision;
   });
 }
 

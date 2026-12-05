@@ -16,6 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
+from src.arisu_nodes.common.media import revision_for
 from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE, read_configuration
 from src.arisu_nodes.minimax_h3 import workbench_routes
 from src.arisu_nodes.minimax_h3.agent_docker import IMAGE_SOURCE_LABEL, POLICY_REVISION, image_source_digest
@@ -187,7 +188,13 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             root = tmp_path / "media"
             root.mkdir()
             Image.new("RGB", (20, 16), "red").save(root / "prop.png")
-            make_audio(root / "sound.wav")
+            sound = root / "sound.wav"
+            make_audio(sound)
+            saved_revision = revision_for(sound.stat())
+            # Restoring the same audio at its saved location gives it a new filesystem identity.
+            restored = root / "restored.wav"
+            shutil.copyfile(sound, restored)
+            restored.replace(sound)
             make_video(root / "pan.mkv")
             # A delivered take remains valid visual context after its latent has been removed.
             output = tmp_path / "output"
@@ -224,7 +231,14 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             }
             document["assets"].extend(
                 [
-                    {"id": "motion", "kind": "audio", "root": "input", "path": "sound.wav", "clip": {"start": 0, "end": 1}},
+                    {
+                        "id": "motion",
+                        "kind": "audio",
+                        "root": "input",
+                        "path": sound.name,
+                        "clip": {"start": 0, "end": 1},
+                        "revision": saved_revision,
+                    },
                     {
                         "id": video_id,
                         "kind": "video",
@@ -482,8 +496,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     ), result
                     if refused == "unused":
                         assert "never-opened.png" in result["error"]
-                # A legacy film can omit saved revisions. Review still refers to the
-                # media staged before generation, including when the file was replaced.
+                # Review still refers to the image staged before generation if it changes during the job.
                 submitted = deepcopy(document)
                 result = await director_job("refine", "replace source")
                 assert result["state"] == "failed" and "asset box" in result["error"] and not result["draft"]

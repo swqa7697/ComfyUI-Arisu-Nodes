@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep Director Workbench assets usable at their saved paths when files are replaced or their timestamps change. Existing workflows retain their crops, clips, and segment bindings.
+
 ## [1.4.0] - 2026-12-03
 
 ### Added

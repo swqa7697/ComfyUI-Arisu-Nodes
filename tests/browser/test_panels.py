@@ -833,9 +833,16 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     screenshot(page, name, "director-library-mixed")
     saved = json.loads(widget_value(page, node_id, "film_json"))
     assert saved["assets"][0]["path"] == "scene.png"
+    assert all("revision" not in asset for asset in saved["assets"])
     asset_id = saved["assets"][0]["id"]
     page.keyboard.press("Escape")
     expect(panel.get_by_role("button", name="Asset Library", exact=True)).to_be_focused()
+    # Older workflows kept a filesystem revision. Editing its crop and restoring the same path during draft review still work.
+    saved["assets"][0]["revision"] = "old-source-revision"
+    page.evaluate(
+        "([id, film]) => { window.comfyAPI.app.app.graph.getNodeById(id).widgets.find(w => w.name === 'film_json').value = film; }",
+        [node_id, json.dumps(saved)],
+    )
     edit_segment(page, "Assets & Skill")
     page.get_by_label("Bind an asset", exact=True).select_option(asset_id)
     expect(page.get_by_label("Role", exact=True)).to_have_value("image")
