@@ -208,7 +208,8 @@ def parse_document(text: str) -> Dict[str, Any]:
     for asset in _index(_list(doc.get("assets"), "assets", 256), "asset").values():
         asset.setdefault("muted", False)
         _text(asset.get("note", ""), "asset note", 4096)
-        _text(asset.get("revision", ""), "source revision", 128)
+        # Older films saved the file revision from the picker. Each job captures its own revision on first use.
+        asset.pop("revision", None)
         if asset.get("crop_basis_ratio") is not None and asset["crop_basis_ratio"] not in ASPECT_RATIO_LABELS:
             raise ValueError(f"Asset {asset['id']}: invalid crop basis")
         item = asset_resource(asset)

@@ -33,10 +33,9 @@ async function imageAt(item, signal) {
 }
 
 /** Open the shared crop or clip editor and confirm source identity before accepting the selection. */
-export async function editMediaSelection(item, task, { keyframe = false, ratio, preset = '' } = {}) {
-  const info = await probe(item, task.signal);
+export async function editMediaSelection(item, task, { keyframe = false, ratio, preset = '', info: initialInfo } = {}) {
+  const info = initialInfo ?? (await probe(item, task.signal));
   if (!task.current()) return;
-  if (item.revision && item.revision !== info.revision) throw new Error('Source changed; reselect it.');
   if (keyframe && info.kind !== 'image') throw new Error('Keyframes require an image');
   const draft = { ...item, kind: info.kind };
   let appliedRatio;

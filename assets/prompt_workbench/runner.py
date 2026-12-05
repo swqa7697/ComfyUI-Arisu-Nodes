@@ -208,9 +208,8 @@ def generate(agent: str, options: Dict[str, Any]):
             raise ProviderResultError("empty_response")
         content = final_response(final, director=bool(director))
         records = audit()
-        if not any(r["tool"] == "get_context" for r in records) or not any(
-            r["tool"] == "read_skill" and r["arguments"] == {"path": "SKILL.md"} for r in records
-        ):
+        read = {r["arguments"].get("path") for r in records if r["tool"] == "read_skill" and not r.get("missing_document")}
+        if not any(r["tool"] == "get_context" for r in records) or "SKILL.md" not in read:
             raise ValueError("agent did not read the required context and skill through the managed gate")
         if director:
             # A writing skill may serve many segments. Audit each distinct selection once.
@@ -230,7 +229,6 @@ def generate(agent: str, options: Dict[str, Any]):
                 if not isinstance(skill, str) or skill not in paths:
                     raise DirectorResponseError("skill")
                 required_paths.add(paths[skill])
-            read = {r["arguments"].get("path") for r in records if r["tool"] == "read_skill"}
             if not required_paths.issubset(read):
                 raise DirectorResponseError("skill_unread")
         label = "json" if director else "text"

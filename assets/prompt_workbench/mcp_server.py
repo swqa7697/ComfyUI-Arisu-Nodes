@@ -7,20 +7,43 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
-from contract import INPUTS, SKILL, context, skill_text
+from contract import INPUTS, SKILL, MissingFile, context, skill_text
 
 ROOT = INPUTS
 MAX_MESSAGE = 1024 * 1024
+MISSING_DOCUMENT = "arisu/missingDocument"
+
+
+class InvalidArguments(ValueError):
+    """The requested MCP tool or its arguments do not match the schema."""
 
 
 def call(name: str, arguments: Dict[str, Any], root: Path = ROOT, skill: Path = SKILL) -> Dict[str, Any]:
     """Read metadata and skill text only, never image bytes."""
     if name == "get_context" and arguments == {}:
         value = json.dumps(context(root), ensure_ascii=False)
-    elif name == "read_skill" and isinstance(arguments, dict) and set(arguments) == {"path"}:
-        value = skill_text(arguments["path"], skill)
+    elif name == "read_skill" and isinstance(arguments, dict) and set(arguments) == {"path"} and isinstance(arguments["path"], str):
+        try:
+            value = skill_text(arguments["path"], skill)
+        except MissingFile:
+            path = arguments["path"]
+            if path == "SKILL.md" or "%" in path or not path.isprintable() or not skill.is_dir():
+                raise
+            # A lookup inside the immutable skill mount can miss. Let the
+            # agent correct the name without counting this reply as a read.
+            return {
+                "_meta": {MISSING_DOCUMENT: True},
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "No staged skill document exists at that relative path. Read SKILL.md for the main guide. "
+                        "For Director, copy the writer's path from director.writing_skills in get_context. "
+                        "Resolve each reference from that writer's directory and retry read_skill.",
+                    }
+                ],
+            }
     else:
-        raise ValueError("unknown tool or arguments")
+        raise InvalidArguments("unknown tool or arguments")
     return {"content": [{"type": "text", "text": value}]}
 
 
@@ -41,7 +64,8 @@ def respond(message: Dict[str, Any], root: Path = ROOT, skill: Path = SKILL) -> 
                 },
                 {
                     "name": "read_skill",
-                    "description": "Read selected skill text, starting with SKILL.md and its relative references.",
+                    "description": "Read SKILL.md for the main guide. In Director, read writers at their director.writing_skills[].path "
+                    "and resolve references from the selected writer's directory.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {"path": {"type": "string"}},

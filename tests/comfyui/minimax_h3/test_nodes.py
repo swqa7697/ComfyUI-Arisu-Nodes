@@ -402,7 +402,15 @@ def test_studio_bundles_originals_and_rejects_invalid_or_conflicting_resources(t
         director.execute(json.dumps(film))
     second["prompt"] = "<Picture:first>"
     first["revision"] = resources.first.revision
+    saved_film = json.dumps(film)
+    before = director.fingerprint_inputs(saved_film)
     Image.new("RGB", (81, 61), "yellow").save(tmp_path / "frame.png")
+    assert director.fingerprint_inputs(saved_film) != before
+    updated = director.execute(saved_film)[2]
+    assert updated.first.id == "first" and updated.first.revision != resources.first.revision
+    with pytest.raises(StaleResource):
+        _run(resources=resources)
+    (tmp_path / "frame.png").unlink()
     for operation in (director.execute, director.fingerprint_inputs):
         with pytest.raises(ValueError, match="inside.*asset first"):
-            operation(json.dumps(film))
+            operation(saved_film)

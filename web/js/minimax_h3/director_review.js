@@ -20,10 +20,7 @@ export function applyDraft(doc, draft, submission) {
         throw new Error(
           needed + ` The ${role} role requires a file of type ${bindingKind(role)}. Restore the source or generate a new draft.`,
         );
-      if (
-        submitted &&
-        (asset.root !== submitted.root || asset.path !== submitted.path || (submitted.revision && asset.revision !== submitted.revision))
-      )
+      if (submitted && (asset.root !== submitted.root || asset.path !== submitted.path))
         throw new Error(needed + ' Its source has changed. Restore the submitted source or generate a new draft.');
     }
     if (!segment.prompt.includes('<')) continue;
