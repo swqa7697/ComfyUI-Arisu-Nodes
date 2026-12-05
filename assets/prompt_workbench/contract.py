@@ -25,6 +25,10 @@ class WorkbenchResponseError(ValueError):
     """Report a fixed prompt validation or Workbench policy error code to the host."""
 
 
+class MissingFile(ValueError):
+    """A contained relative name has no file in the staged snapshot."""
+
+
 class DirectorBudgetError(ValueError):
     """Identify a one-shot input or output limit for the host's review UI."""
 
@@ -64,7 +68,13 @@ def contained_file(root: Path, relative: str) -> Path:
         path = path / part
         if path.is_symlink():
             raise ValueError("symlink is not an authorized file")
-    if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError("unavailable file")
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        raise MissingFile("unavailable file") from None
+    if not stat.S_ISREG(mode):
         raise ValueError("unavailable file")
     return path
 
@@ -169,8 +179,10 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
 
 def skill_text(relative: str, root: Path = SKILL) -> str:
     """Read bounded UTF-8 skill documentation; never execute skill scripts."""
+    if not isinstance(relative, str) or Path(relative).suffix.lower() not in (".md", ".txt"):
+        raise ValueError("unavailable skill document")
     path = contained_file(root, relative)
-    if path.suffix.lower() not in (".md", ".txt") or path.stat().st_size > MAX_TEXT:
+    if path.stat().st_size > MAX_TEXT:
         raise ValueError("unavailable skill document")
     return read_text(path)
 

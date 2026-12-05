@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from contract import INPUTS, POLICY_REVISION, contained_file, read_text
 from events import EventValidationError, ProviderResultError, failure_reason
-from gate import authorize
+from gate import ToolDenied, check_call
 from process import rpc, run
 
 from agents.grok.hook import normalize
@@ -213,8 +213,10 @@ def _assistant(content: List[Dict[str, Any]]):
             if not isinstance(block.get("name"), str) or not isinstance(block.get("input"), dict):
                 raise EventValidationError("Grok malformed tool call")
             name, arguments = normalize({"toolName": block["name"], "toolInput": block["input"]})
-            if not authorize(name, arguments):
-                raise EventValidationError("Grok attempted a prohibited tool")
+            try:
+                check_call(name, arguments)
+            except ToolDenied as error:
+                raise EventValidationError(str(error)) from None
         elif kind in ("text", "thinking"):
             field = "text" if kind == "text" else "thinking"
             if not isinstance(block.get(field), str):

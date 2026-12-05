@@ -878,6 +878,51 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     codex_provider = importlib.import_module("agents.codex.adapter")
     grok_provider = importlib.import_module("agents.grok.adapter")
 
+    # A Director writer can quote another catalog number. Replay the lookup,
+    # native hook and streamed call, then read the reference at its actual path.
+    reference = skill / "writing/1/references/guide.txt"
+    reference.parent.mkdir(parents=True)
+    reference.write_text("The selected writer's guide.")
+    hook_audit = tmp_path / "lookup-audit.jsonl"
+    native_gate = importlib.import_module("gate")
+    with monkeypatch.context() as lookup:
+        check = native_gate.check_call
+        lookup.setattr(native_gate, "check_call", lambda n, a: check(n, a, root, skill))
+        lookup.setattr(grok_provider, "check_call", native_gate.check_call)
+        lookup.setattr(native_gate, "AUDIT", hook_audit)
+        for path, expected in (
+            ("writing/2/references/guide.txt", "missing"),
+            ("sequence-director/SKILL.md", "missing"),
+            ("writing/1/references/guide.txt", "read"),
+            ("SKILL.md", "read"),
+            ("../private.md", "denied"),
+            ("nested/private.md", "denied"),
+            ("%2e%2e/private.md", "denied"),
+            ("references/absent.py", "denied"),
+        ):
+            args = {"path": path}
+            envelope = {"tool_name": "workbench__read_skill", "tool_input": args}
+            hook_event = {"hook_event_name": "PreToolUse", "toolName": "use_tool", "toolInput": envelope}
+            lookup.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(hook_event).encode())))
+            native_gate.main(grok.normalize, "grok")
+            decision = json.loads(capsys.readouterr().out)
+            record = json.loads(hook_audit.read_text().splitlines()[-1])
+            block = {"type": "tool_use", "name": "use_tool", "input": envelope}
+            event = {"type": "assistant", "message": {"content": [block]}}
+            reply = module.respond({"method": "tools/call", "params": {"name": "read_skill", "arguments": args}}, root, skill)
+            if expected == "denied":
+                assert decision["decision"] == "deny" and not record["allowed"] and reply["isError"]
+                with pytest.raises(grok_provider.EventValidationError, match="read_skill rejected"):
+                    grok_provider.event(event)
+            else:
+                assert decision["decision"] == "allow" and record["allowed"] and not reply.get("isError")
+                assert grok_provider.event(event) is None
+                assert bool(record.get("missing_document")) == (expected == "missing")
+                if expected == "missing":
+                    assert "director.writing_skills" in reply["content"][0]["text"] and "selected writer's guide" not in str(reply)
+                else:
+                    assert reply["content"][0]["text"] == (skill / path).read_text()
+
     def local_path(value: str) -> Path:
         return tmp_path / Path(value).name
 
@@ -1307,11 +1352,12 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         message = {**result, "result": "```json\n" + payload + "\n```"}
         wire = json.dumps(init) + "\n" + json.dumps(message)
         director.setattr(grok_provider, "command", lambda *args: [sys.executable, "-c", "print(" + repr(wire) + ")"])
-        director.setattr(runner, "audit", lambda: reads)
+        lookup_miss = {"tool": "read_skill", "arguments": {"path": path}, "missing_document": True}
+        director.setattr(runner, "audit", lambda: [*reads, lookup_miss])
         with pytest.raises(runner.DirectorResponseError) as unread:
             runner.generate("grok", {"model": "test"})
         assert unread.value.reason == "skill_unread" and "ARISU_RESULT " not in capsys.readouterr().out
-        director.setattr(runner, "audit", lambda: [*reads, {"tool": "read_skill", "arguments": {"path": path}}])
+        director.setattr(runner, "audit", lambda: [*reads, lookup_miss, {"tool": "read_skill", "arguments": {"path": path}}])
         with director.context() as invalid:
             invalid.setattr(runner, "Runtime", nullcontext)
             invalid.setattr(runner.signal, "signal", lambda *args: None)
