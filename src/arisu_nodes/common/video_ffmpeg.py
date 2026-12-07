@@ -8,7 +8,7 @@ from fractions import Fraction
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from .media import FORMATS, UnsupportedMedia
-from .video import LAYOUTS, AudioInfo, ExportPlan, PlannedEntry, Probe, VideoInfo
+from .video import LAYOUTS, AudioInfo, ExportPlan, PlannedEntry, Probe, VideoInfo, valid_ticks
 
 # One local file per input: no network, no nested protocols, and only self-contained demuxers.
 FILE_INPUT = ["-protocol_whitelist", "file", "-format_whitelist", FORMATS]
@@ -109,7 +109,10 @@ def _audio(stream: Dict[str, Any], packets: List[Dict[str, Any]]) -> AudioInfo:
     base, rate, channels = _ratio(stream.get("time_base")), _integer(stream.get("sample_rate")), _integer(stream.get("channels"))
     if base is None or rate <= 0 or channels <= 0:
         raise UnsupportedMedia("audio parameters are unavailable")
-    ticks = _integer(stream.get("duration_ts")) or sum(_integer(packet.get("duration")) for packet in packets)
+    start = _integer(stream.get("start_pts"))
+    timed = [packet for packet in packets if type(packet.get("pts")) is int and _integer(packet.get("duration")) > 0]
+    end = max((packet["pts"] + _integer(packet["duration"]) for packet in timed), default=0)
+    ticks = valid_ticks(_integer(stream.get("duration_ts")), start, end) or sum(_integer(packet.get("duration")) for packet in packets)
     return AudioInfo(
         codec=str(stream.get("codec_name", "")),
         profile=str(stream.get("profile", "")),
@@ -117,7 +120,7 @@ def _audio(stream: Dict[str, Any], packets: List[Dict[str, Any]]) -> AudioInfo:
         channels=channels,
         layout=str(stream.get("channel_layout") or LAYOUTS.get(channels, "")),
         samples=round(ticks * base * rate),
-        start=_integer(stream.get("start_pts")) * base,
+        start=start * base,
         priming=_integer(stream.get("initial_padding")),
         extradata=str(stream.get("extradata_hash", "")),
     )

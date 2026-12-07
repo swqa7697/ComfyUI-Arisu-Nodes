@@ -46,7 +46,8 @@ def test_missing_ffmpeg_uses_pyav_with_a_warning_and_the_same_contracts(
     marker = poison_parent(tmp_path / "poison", monkeypatch)
     caplog.set_level(logging.WARNING, logger=video_jobs.logger.name)
 
-    records = [save(output, frames) for frames in (36, 30)]
+    # The second clip ends between two milliseconds, where the last packet alone marks the end of the valid sound.
+    records = [save(output, frames) for frames in (36, 31)]
     # Each save on the fallback path says why, which backend and which codec.
     saves = [entry for entry in caplog.records if "save" in entry.getMessage()]
     assert len(saves) == 2 and all(
@@ -55,7 +56,7 @@ def test_missing_ffmpeg_uses_pyav_with_a_warning_and_the_same_contracts(
     assert all(record["backend"] == "pyav" for record in records)
     assert [(record["video"]["frames"], record["audio"]["samples"], record["audio"]["embedded"]["samples"]) for record in records] == [
         (36, 48000, 48000),
-        (30, 40000, 40000),
+        (31, 41333, 41333),
     ]
     seen = read_markers(output / records[0]["video"]["path"])
     assert (seen["frames"], seen["flashes"], seen["times"], seen["samples"]) == (36, [6], [0.25], 48000) and abs(
@@ -100,9 +101,9 @@ def test_missing_ffmpeg_uses_pyav_with_a_warning_and_the_same_contracts(
     record = json.loads(done.args[2])
     # The fallback cannot copy packets, so it says so and encodes once to the same frame and sample plan.
     assert (record["backend"]["name"], record["video"]["operation"]) == ("pyav", "encode") and "PyAV" in record["video"]["reason"]
-    assert (record["video"]["frames"], record["audio"]["samples"]) == (66, 88000)
+    assert (record["video"]["frames"], record["audio"]["samples"]) == (67, 89333)
     seen = read_markers(output / record["film"]["path"])
-    assert (seen["frames"], seen["flashes"], seen["samples"]) == (66, [6, 42], 88000)
+    assert (seen["frames"], seen["flashes"], seen["samples"]) == (67, [6, 42], 89333)
     assert all(abs(found - planned) <= 8 for found, planned in zip(seen["clicks"], (8000, 56000))) and len(seen["clicks"]) == 2
     # Decoding of existing files ran in the isolated worker, which took nothing from the hostile parent.
     assert not marker.exists()

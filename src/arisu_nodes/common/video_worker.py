@@ -17,7 +17,7 @@ import numpy as np
 from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc
 
 from .media import UnsupportedMedia, open_media, streams
-from .video import LAYOUTS, AudioInfo, Probe, VideoInfo, legacy_segment, probe_json
+from .video import LAYOUTS, AudioInfo, Probe, VideoInfo, legacy_segment, probe_json, valid_ticks
 
 _AAC_FRAME = 1024
 _PRIMARIES = {"bt709": ColorPrimaries.BT709, "bt2020": ColorPrimaries.BT2020}
@@ -29,13 +29,28 @@ def _channels(stream: Any) -> int:
     return len(stream.layout.channels)
 
 
+def _valid(audio: Any, end: int) -> int:
+    """The valid length of an audio stream in its time base, given the ``end`` of its last packet."""
+    return valid_ticks(audio.duration or 0, audio.start_time or 0, end)
+
+
 def probe(path: str) -> Probe:
     """Measure packet timing with the linked libraries; this is never evidence for a packet copy."""
     with open(path, "rb") as handle, open_media(handle) as container:
         video, audio = streams(container)
         measured_video = measured_audio = None
+        stamps: List[int] = []
+        end = 0
+        for packet in container.demux([stream for stream in (video, audio) if stream is not None]):
+            if packet.pts is None:
+                continue
+            if video is not None and packet.stream.index == video.index:
+                if packet.size:
+                    stamps.append(packet.pts)
+            elif packet.duration:
+                end = max(end, packet.pts + packet.duration)
         if video is not None:
-            stamps = sorted(packet.pts for packet in container.demux(video) if packet.pts is not None and packet.size)
+            stamps.sort()
             nominal = video.average_rate or video.guessed_rate
             if not stamps or not nominal:
                 raise UnsupportedMedia("video timestamps are unavailable")
@@ -59,7 +74,7 @@ def probe(path: str) -> Probe:
             )
         if audio is not None:
             count = _channels(audio)
-            ticks = audio.duration or 0
+            ticks = _valid(audio, end)
             measured_audio = AudioInfo(
                 audio.codec.canonical_name,
                 "",
@@ -78,7 +93,7 @@ def _decode_audio(path: str, rate: int, channels: int) -> np.ndarray:
     """Decode the first audio track to ``[channels, samples]`` at ``rate``, placed by container time from zero.
 
     The linked decoder applies the leading trim of an encoded track but not the trailing one, so the stream
-    duration bounds the valid end.
+    duration and the last packet bound the valid end.
     """
     layout = LAYOUTS[channels]
     with open(path, "rb") as handle, open_media(handle) as container:
@@ -87,19 +102,19 @@ def _decode_audio(path: str, rate: int, channels: int) -> np.ndarray:
             raise UnsupportedMedia("no audio stream")
         resampler = av.AudioResampler(format="fltp", layout=layout, rate=rate)
         pieces: List[Tuple[int, np.ndarray]] = []
-        position = 0
-        for frame in container.decode(audio):
-            start = round(frame.pts * frame.time_base * rate) if frame.pts is not None else position
-            for converted in resampler.resample(frame):
-                samples = converted.to_ndarray()
-                pieces.append((start, samples))
-                start += samples.shape[1]
-            position = start
-        valid = (
-            round(audio.duration * audio.time_base * rate)
-            if audio.duration
-            else max((start + data.shape[1] for start, data in pieces), default=0)
-        )
+        position = end = 0
+        for packet in container.demux(audio):
+            if packet.pts is not None and packet.duration:
+                end = max(end, packet.pts + packet.duration)
+            for frame in packet.decode():
+                start = round(frame.pts * frame.time_base * rate) if frame.pts is not None else position
+                for converted in resampler.resample(frame):
+                    samples = converted.to_ndarray()
+                    pieces.append((start, samples))
+                    start += samples.shape[1]
+                position = start
+        ticks = _valid(audio, end)
+        valid = round(ticks * audio.time_base * rate) if ticks else max((start + data.shape[1] for start, data in pieces), default=0)
         output = np.zeros((channels, max(0, valid)), dtype=np.float32)
         for start, samples in pieces:
             left, right = max(0, start), min(valid, start + samples.shape[1])

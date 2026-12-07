@@ -107,6 +107,16 @@ class AudioInfo:
     extradata: str
 
 
+def valid_ticks(duration: int, start: int, end: int) -> int:
+    """The length of a track's valid sound in its own time base, or 0 when the container states neither measure.
+
+    The sound ends where the track's ``duration`` and the ``end`` of its last packet both allow. The FFmpeg 8 libraries
+    round the duration up to a millisecond and shorten the last packet; FFmpeg 9.1 writes the exact duration over
+    whole frames. ``start`` is the track's first valid timestamp.
+    """
+    return min((ticks for ticks in (duration, end - max(start, 0)) if ticks > 0), default=0)
+
+
 @dataclass(frozen=True)
 class Probe:
     """One file's streams; ``evidence`` is false when the probe cannot support a packet-copy decision."""
