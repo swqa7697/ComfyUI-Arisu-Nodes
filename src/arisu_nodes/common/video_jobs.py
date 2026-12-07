@@ -198,8 +198,12 @@ def probe_path(path: str, tools: Tools) -> Probe:
         raise UnsupportedMedia("unsupported or incomplete media") from error
 
 
-def count_samples(path: str, channels: int, tools: Tools) -> int:
-    """Count the samples a decoder delivers from the first audio track, after container trimming."""
+def count_samples(path: str, channels: int, measured: int, tools: Tools) -> int:
+    """Count the samples a player delivers from the first audio track, after container trimming.
+
+    ``measured`` is the probed length of the track. FFmpeg 8.0 also decodes the padding that fills the last AAC frame,
+    which FFmpeg 9.1 trims, so the decoded count is held to that length.
+    """
     if tools.ffmpeg is None:
         return int(worker({"task": "samples", "path": path})["samples"])
     process = subprocess.Popen(
@@ -220,7 +224,7 @@ def count_samples(path: str, channels: int, tools: Tools) -> int:
         process.stdout.close()
     if code != 0:
         raise MediaToolError("media tool failed; see the server log")
-    return total // (4 * channels)
+    return min(total // (4 * channels), measured)
 
 
 @lru_cache(maxsize=512)
@@ -364,7 +368,7 @@ def validate_export(path: str, plan: ExportPlan, tools: Tools):
     if good and plan.audio_operation is not None:
         good = audio is not None and audio.start == 0
         if good and plan.audio_operation == "encode":
-            good = count_samples(path, plan.channels, tools) == plan.samples
+            good = count_samples(path, plan.channels, audio.samples, tools) == plan.samples
     elif good:
         good = audio is None
     if not good:

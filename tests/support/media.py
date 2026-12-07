@@ -92,11 +92,17 @@ def read_markers(path: Path):
         if container.streams.audio:
             audio = container.streams.audio[0]
             resampler = av.AudioResampler(format="fltp", layout=audio.layout, rate=audio.rate)
-            pieces = [converted.to_ndarray() for frame in container.decode(audio) for converted in resampler.resample(frame)]
+            pieces, end = [], 0
+            for packet in container.demux(audio):
+                if packet.pts is not None and packet.duration:
+                    end = max(end, packet.pts + packet.duration)
+                pieces += [converted.to_ndarray() for frame in packet.decode() for converted in resampler.resample(frame)]
             wave_form = np.concatenate(pieces, axis=1) if pieces else np.zeros((1, 0), dtype=np.float32)
-            # PyAV applies the container's leading trim but not its trailing one; the stream duration marks the valid end.
-            if audio.duration:
-                wave_form = wave_form[:, : round(audio.duration * audio.time_base * audio.rate)]
+            # PyAV applies the container's leading trim but not its trailing one. The valid end is the earlier of the stream
+            # duration and the end of the last packet: which of the two is exact depends on the FFmpeg release that wrote the file.
+            bounds = [ticks for ticks in (audio.duration, end) if ticks]
+            if bounds:
+                wave_form = wave_form[:, : round(min(bounds) * audio.time_base * audio.rate)]
             samples = wave_form.shape[1]
             loud = np.flatnonzero(np.abs(wave_form[0]) > 0.4)
             clicks = [int(index) for position, index in enumerate(loud) if position == 0 or index - loud[position - 1] > 64]

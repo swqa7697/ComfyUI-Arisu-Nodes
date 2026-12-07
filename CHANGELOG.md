@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Export Assemble Video films with sound on a system FFmpeg 8, and without a system FFmpeg when the film does not end on a whole millisecond. These exports stopped with "the exported film does not match its plan". Save Video Segment now records the exact embedded sample count in the same cases.
+
 ## [1.4.1] - 2026-12-05
 
 ### Fixed

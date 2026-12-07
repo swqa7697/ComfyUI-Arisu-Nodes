@@ -964,7 +964,11 @@ class ArisuSaveVideoSegment(io.ComfyNode):
             measured = probe_path(reservation.part("video.part"), tools)
             if measured.video is None or measured.video.frames != frames or measured.video.start != 0 or not measured.video.constant:
                 raise RuntimeError("the encoded take does not match the delivered frames")
-            embedded = count_samples(reservation.part("video.part"), int(waveform.shape[0]), tools) if waveform is not None else 0
+            embedded = 0
+            if waveform is not None:
+                if measured.audio is None:
+                    raise RuntimeError("the encoded take does not carry the delivered sound")
+                embedded = count_samples(reservation.part("video.part"), int(waveform.shape[0]), measured.audio.samples, tools)
             saved = replace(measured.video, codec=spec.probe_name, fps=fps, pix_fmt=pix_fmt, color=("tv", color[2], color[0], color[1]))
             record = publish_take(
                 reservation,
