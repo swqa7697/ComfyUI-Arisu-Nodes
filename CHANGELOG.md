@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Let image previews shrink with the node in Load Image (Browse), Preview & Save Image, Preview & Save Image (Upscale), and Resize Image. On the classic canvas, a single image can fill a preview larger than its source resolution. In Nodes 2.0, enlarging a preview node gives the extra space to the image below its controls.
+- Preserve cached video results when Prompt Workbench prepares motion alongside another workflow on ComfyUI 0.48. Report preparation errors to the requesting client and in the queue history.
 
 ## [1.4.2] - 2026-12-07
 
