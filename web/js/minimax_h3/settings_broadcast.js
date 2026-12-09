@@ -401,7 +401,6 @@ app.registerExtension({
   name: 'Arisu.MiniMaxH3.SettingsBroadcast',
   init: installSelectionGuards,
   setup() {
-    watchRoutes();
     const graphToPrompt = app.graphToPrompt;
     if (graphToPrompt)
       app.graphToPrompt = async function (...args) {
@@ -423,6 +422,9 @@ app.registerExtension({
       }
       return queuePrompt.call(this, index, prompt, ...rest);
     };
+  },
+  beforeConfigureGraph(_workflow, _missingNodeTypes, context) {
+    watchRoutes(context?.graph);
   },
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (!(nodeData.name in HYBRID_WIDGETS) && !(nodeData.name in SETTINGS_KEYS) && nodeData.name !== STUDIO) return;

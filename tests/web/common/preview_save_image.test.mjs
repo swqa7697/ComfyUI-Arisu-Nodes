@@ -86,9 +86,12 @@ test('a failed save reports an error and hands the button back', async () => {
   let disabledInFlight;
   api.responses.push(() => {
     disabledInFlight = saveButton(node).disabled;
+    // A second click can reach the callback while the first save is pending in Nodes 2.0.
+    saveButton(node).callback();
     return jsonResponse(400, { error: 'path escapes the output directory' });
   });
   await clickSave(node);
+  assert.equal(api.calls.length, 1);
   assert.equal(disabledInFlight, true);
   assert.equal(saveButton(node).disabled, false);
   assert.deepEqual(toastSeverities(), ['error']);

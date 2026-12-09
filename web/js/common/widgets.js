@@ -50,15 +50,17 @@ function drawButton(ctx, node, label, x, y, width, height, disabled = false, cli
 export function addButton(node, label, onClick) {
   trackPointer(node);
   const widget = node.addWidget('button', label, null, onClick);
-  widget.draw = function (ctx, owner, width, y, height) {
+  // Customize the classic button painter. A legacy `draw` callback makes
+  // Nodes 2.0 stretch the last button row into the image preview's space.
+  widget.drawWidget = function (ctx, { width }) {
     drawButton(
       ctx,
-      owner,
+      node,
       this.label || this.name,
       MARGIN,
-      y,
+      this.y,
       width - 2 * MARGIN,
-      height,
+      this.height,
       this.disabled || this.computedDisabled,
       this.clicked,
     );

@@ -47,5 +47,6 @@ Path Builder ─▶ (path)
   fed by a link, the value from the last run is used.
 - Saved files are PNG with the preview's workflow metadata, like **Save Image**. The counter suffix
   means a second click never overwrites the first save.
-- The button is added by the pack's frontend script in the classic node canvas. If it is missing,
+- Drag the node's corner to resize the preview. A single image scales to fit, including above its original size. The saved PNG keeps its original dimensions.
+- The pack adds the **Save** button in the classic canvas and Nodes 2.0. If it is missing,
   check the browser console for a failed load of `preview_save_image.js`.

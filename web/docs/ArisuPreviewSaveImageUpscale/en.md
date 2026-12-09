@@ -45,8 +45,8 @@ Path Builder ─▶ (path)
 - The upscale runs on the GPU inside the save request, sharing it with any job that is running. It
   uses 512 px tiles with a 32 px overlap and halves the tile when memory runs out, like the stock
   node; very large images can still exceed available memory.
-- The saved size is the preview size times the model's factor (`4x-...` models give 4×). The preview
-  and the `images` output stay at the original size.
+- Drag the node’s corner to resize the on-screen preview. The `images` output keeps its original
+  dimensions. The saved size is the original size times the selected model’s factor (`4x-...` models give 4×).
 - Everything in the notes of **Preview & Save Image** applies: run first, `path` is read at click
   time, saved files carry the workflow metadata and a counter suffix.
 - Selecting a model does not queue a run; the model list refreshes when the node definitions are
