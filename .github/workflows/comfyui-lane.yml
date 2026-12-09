@@ -1,11 +1,12 @@
 name: ComfyUI lane
 
 on:
-  # Off the hour, because GitHub delays runs scheduled at :00; Monday early UTC so the
-  # week opens with a verdict on whatever ComfyUI released over the weekend. Schedules
-  # fire from the default branch only, and GitHub disables them after 60 days idle.
   schedule:
     - cron: '17 6 * * 1'
+  pull_request:
+    branches:
+      - main
+      - dev
   workflow_dispatch:
 
 permissions:
