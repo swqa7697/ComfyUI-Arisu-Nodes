@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import comfy.model_management
 import execution
@@ -42,32 +43,69 @@ def test_motion_preparation_preserves_video_cache_on_success_failure_and_interru
     monkeypatch.setattr(workbench_execution, "_pending", {})
     monkeypatch.setattr(workbench_execution, "_adapter", None)
     monkeypatch.setattr(execution.PromptExecutor, "execute_async", execution.PromptExecutor.execute_async)
-    server = SimpleNamespace(client_id=None, last_node_id=None, send_sync=lambda *args: None)
+    messages = []
+    server = SimpleNamespace(client_id=None, last_node_id=None, send_sync=lambda *args: messages.append(args))
     video = {"v": {"class_type": "ArisuCacheProbe", "inputs": {"value": 1}}}
-    for policy in (execution.CacheType.CLASSIC, execution.CacheType.LRU, execution.CacheType.RAM_PRESSURE):
-        runner = execution.PromptExecutor(server, cache_type=policy, cache_args={"lru": 8, "ram": 0, "ram_inactive": 0})
-        runner.execute(video, "video", {}, ["v"])
-        assert runner.success
+
+    def execute(graph: Dict[str, Any], prompt_id: str, extra_data: Dict[str, Any], outputs: List[str]) -> Any:
+        result = runner.execute(graph, prompt_id, extra_data, outputs)
+        # ComfyUI 0.48 returns the queue result. Earlier versions store it on the executor.
+        return result if hasattr(execution, "PromptRun") else runner
+
+    async def check_overlapping_video(runner: execution.PromptExecutor):
         cached = runner.caches
         baseline = calls.count(1)
-        for value in (2, -1, -2):
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        class Paused(Output):
+            async def run(self, value: int) -> Tuple[int]:
+                waiting.set()
+                await resume.wait()
+                return super().run(value)
+
+        monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "ArisuPausedProbe", Paused)
+        graph = {"w": {"class_type": "ArisuPausedProbe", "inputs": {"value": 4}}}
+        job = Generation("overlap", "w", "workflow", {}, {}, tmp_path, graph)
+        workbench_execution.register("overlap", job, graph)
+        task = asyncio.create_task(runner.execute_async(graph, "overlap", {}, ["w"]))
+        try:
+            await waiting.wait()
+            await runner.wait_for_start()
+            concurrent = await runner.execute_async(video, "concurrent-video", {}, ["v"])
+            assert concurrent.success and calls.count(1) == baseline
+        finally:
+            resume.set()
+        motion = await task
+        assert motion.success and calls[-1] == 4 and runner.caches is cached
+
+    for policy in (execution.CacheType.CLASSIC, execution.CacheType.LRU, execution.CacheType.RAM_PRESSURE):
+        runner = execution.PromptExecutor(server, cache_type=policy, cache_args={"lru": 8, "ram": 0, "ram_inactive": 0})
+        assert execute(video, "video", {}, ["v"]).success
+        cached = runner.caches
+        baseline = calls.count(1)
+        if hasattr(execution, "PromptRun"):
+            asyncio.run(asyncio.wait_for(check_overlapping_video(runner), timeout=10))
+        for value, event in ((2, "execution_success"), (-1, "execution_error"), (-2, "execution_interrupted")):
             graph = {"w": {"class_type": "ArisuCacheProbe", "inputs": {"value": value}}}
             job = Generation("motion", "w", "workflow", {}, {}, tmp_path, graph)
             workbench_execution.register("motion", job, graph)
             workbench_execution.install()
-            runner.execute(graph, "motion", {}, ["w"])
-            assert runner.caches is cached and runner.success == (value == 2)
-            runner.execute(video, "video-again", {}, ["v"])
-            assert runner.success and calls.count(1) == baseline
+            motion = execute(graph, "motion", {}, ["w"])
+            assert runner.caches is cached and motion.success == (value == 2)
+            assert motion.status_messages[-1][0] == event
+            assert execute(video, "video-again", {}, ["v"]).success and calls.count(1) == baseline
         # A copied graph cannot use a registered capability; no node executes.
         workbench_execution.register("motion", job, graph)
         before = list(calls)
-        runner.execute(dict(graph), "motion", {}, ["w"])
-        assert not runner.success and calls == before and runner.caches is cached
+        rejected = execute(dict(graph), "motion", {"client_id": "requester"}, ["w"])
+        assert not rejected.success and calls == before and runner.caches is cached
+        assert rejected.history_result == {"outputs": {}, "meta": {}} and job.prepared.is_set()
+        [(event, error)] = rejected.status_messages
+        assert event == "execution_error" and error["prompt_id"] == "motion" and messages[-1] == (event, error, "requester")
         # A browser marker alone cannot trigger isolation.
         ordinary = {"o": {"class_type": "ArisuCacheProbe", "inputs": {"value": 3}}}
-        runner.execute(ordinary, "unregistered", {"workbench": True}, ["o"])
-        assert runner.success and calls[-1] == 3 and runner.caches is cached
+        assert execute(ordinary, "unregistered", {"workbench": True}, ["o"]).success
+        assert calls[-1] == 3 and runner.caches is cached
 
     with monkeypatch.context() as changed:
         changed.setattr(execution.PromptExecutor, "execute_async", lambda *args: None)
@@ -151,8 +189,8 @@ def test_motion_preparation_preserves_video_cache_on_success_failure_and_interru
     }
     queued = Generation("queued", "w", "workflow", {}, {}, tmp_path, graph, roots=roots, cpu_context=True)
     workbench_execution.register("queued", queued, graph)
-    runner.execute(graph, "queued", {}, ["w"])
-    assert runner.success and received == [(slot, text)] and graph["l"]["inputs"]["latent_path"] == "clips"
+    assert execute(graph, "queued", {}, ["w"]).success
+    assert received == [(slot, text)] and graph["l"]["inputs"]["latent_path"] == "clips"
     selected, pinned = capture("clips", stock=True)
     assert selected.previous_prompt == text and pinned["l"]["inputs"]["latent_path"] == "clips/" + slot.name
     assert selected.graph["l"]["inputs"]["latent_path"] == ["p", 0]

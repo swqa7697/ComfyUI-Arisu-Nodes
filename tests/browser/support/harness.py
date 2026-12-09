@@ -401,6 +401,7 @@ class FixtureServer:
             "/prompt": {"exec_info": {"queue_remaining": 0}},
             "/embeddings": [],
             "/models": [],
+            "/internal/files/input": [],
             "/internal/folder_paths": {},
             "/experiment/models": [],
             "/features": {},
@@ -423,6 +424,10 @@ class FixtureServer:
         }
         if path in responses and method == "GET":
             return web.json_response(responses[path])
+        if path == "/view" and method == "GET" and request.query.get("filename") == "scene.png" and request.query.get("type") == "temp":
+            return web.Response(body=self.png, content_type="image/png")
+        if path == "/arisu/save_image" and method == "POST":
+            return web.json_response({"saved": [{"filename": "ComfyUI_00001_.png", "subfolder": ""}]})
         if path == "/arisu/workbench/logs":
             self.log_polls += 1
             job = request.query.get("job", "")
@@ -794,6 +799,24 @@ def add_node(page: Page, node_type: str, clear: bool = True) -> str:
     }""",
         [node_type, clear],
     )
+
+
+def resize_canvas_node(page: Page, node_id: str, width: Optional[int], height: int):
+    """Drag the bottom-right corner of a classic node to the requested graph dimensions."""
+    start, end = page.evaluate(
+        """([id, width, height]) => {
+            const app = window.comfyAPI.app.app, node = app.graph.getNodeById(id);
+            const { scale, offset } = app.canvas.ds, rect = app.canvas.canvas.getBoundingClientRect();
+            const corner = (w, h) => [rect.left + (offset[0] + node.pos[0] + w - 3) * scale,
+                rect.top + (offset[1] + node.pos[1] + h - 3) * scale];
+            return [corner(...node.size), corner(width ?? node.size[0], height)];
+        }""",
+        [node_id, width, height],
+    )
+    page.mouse.move(*start)
+    page.mouse.down()
+    page.mouse.move(*end, steps=8)
+    page.mouse.up()
 
 
 def screenshot(page: Page, name: str, state: str):

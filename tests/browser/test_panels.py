@@ -11,6 +11,7 @@ from playwright.sync_api import Locator, Page, expect, sync_playwright
 from tests.browser.support.assembly import inspect_assembly
 from tests.browser.support.director import edit_segment, inspect_draft_assets, inspect_project_render, inspect_render_recovery
 from tests.browser.support.harness import ASSEMBLY, DRAFT, STUDIO, WORKBENCH, FixtureServer, add_node, browser_page, contained, screenshot
+from tests.browser.support.image_previews import inspect_image_preview_resize, inspect_load_image_resize
 from tests.browser.support.node_layers import inspect_node_layers
 
 pytestmark = pytest.mark.browser
@@ -366,11 +367,18 @@ def inspect_set_get(page: Page):
                 source.outputs[1].type = getter.outputs[0].type = setter.inputs[0].type = node.inputs[index].type;
                 source.connect(1, setter, 0);
                 getter.connect(0, node, index);
-                if (node.inputs[index]?.link == null) throw Error(type + ': failed to connect ' + name);
-                const prompt = await app.graphToPrompt();
-                equal(prompt.output[node.id].inputs[name], [String(source.id), 1]);
-                if (prompt.output[setter.id] || prompt.output[getter.id]) throw Error('Virtual node serialized');
-                node.disconnectInput(node.inputs.findIndex(input => input.name === name));
+                if (node.inputs[index]?.link == null) {
+                    // Newer frontends accept only subgraph inputs at the DynamicCombo parent.
+                    const output = getter.outputs[0];
+                    if (node.inputs[index]?.type !== 'COMFY_DYNAMICCOMBO_V3' ||
+                        node.onConnectInput?.(index, output.type, output, getter, 0) !== false)
+                        throw Error(type + ': failed to connect ' + name);
+                } else {
+                    const prompt = await app.graphToPrompt();
+                    equal(prompt.output[node.id].inputs[name], [String(source.id), 1]);
+                    if (prompt.output[setter.id] || prompt.output[getter.id]) throw Error('Virtual node serialized');
+                    node.disconnectInput(node.inputs.findIndex(input => input.name === name));
+                }
                 app.graph.remove(getter); app.graph.remove(setter); app.graph.remove(source);
             }
             for (let slot = 0; slot < (node.outputs ?? []).length; slot++) {
@@ -517,6 +525,12 @@ def test_resource_studio():
                     contained(page, ".arisu-studio")
                     screenshot(page, name, "canvas")
                     inspect_node_layers(page, name)
+                # Preview outputs are keyed by node ID. Keep the synthetic runs and
+                # the workflow restore in their own frontend session.
+                name = f"image-previews-{width}"
+                with FixtureServer() as server, browser_page(browser, server, name, width, height) as page:
+                    inspect_load_image_resize(page, add_node(page, "ArisuLoadImage"), name)
+                    inspect_image_preview_resize(page, name)
         finally:
             browser.close()
 

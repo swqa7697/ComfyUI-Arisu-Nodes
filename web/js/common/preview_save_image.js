@@ -45,6 +45,7 @@ function savedName(file) {
 }
 
 async function save(node, button) {
+  if (button.disabled) return;
   const outputs = outputsOf(node);
   if (!outputs?.images?.length) {
     toast('warn', 'Nothing to save yet: run the workflow first, then click save.');

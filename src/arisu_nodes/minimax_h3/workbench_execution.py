@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import threading
+import weakref
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -24,6 +25,38 @@ logger = logging.getLogger(__name__)
 _lock = threading.RLock()
 _pending: Dict[str, Tuple[Any, Any]] = {}
 _adapter = None
+
+
+class _MotionExecutor:
+    """Give one execution private caches while the host retains scheduling and result state."""
+
+    __slots__ = ("_executor", "caches")
+
+    def __init__(self, executor: Any):
+        self._executor = executor
+        self.caches = execution.CacheSet(cache_type=executor.cache_type, cache_args=executor.cache_args)
+        if executor.cache_type == execution.CacheType.RAM_PRESSURE:
+            # ComfyUI may retain this callback until the last concurrent run ends.
+            # Keep pressure relief available without keeping a finished motion cache alive.
+            release_motion = weakref.WeakMethod(self.caches.outputs.ram_release)
+            release_video = executor.caches.outputs.ram_release
+
+            def release(target: int, free_active: bool = False, min_entry_size: int = 0) -> int:
+                motion = release_motion()
+                freed = motion(target, free_active=free_active, min_entry_size=min_entry_size) if motion is not None else 0
+                return freed + release_video(target, free_active=free_active, min_entry_size=min_entry_size)
+
+            self.caches.outputs.ram_release = release
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._executor, name)
+
+    def __setattr__(self, name: str, value: Any):
+        if name in self.__slots__:
+            object.__setattr__(self, name, value)
+        else:
+            # Before PromptRun, execute_async wrote the queue result directly on the executor.
+            setattr(self._executor, name, value)
 
 
 def install():
@@ -45,50 +78,39 @@ def install():
             if registration is None:
                 return await current(self, prompt, prompt_id, extra_data or {}, execute_outputs or [])
             job, approved = registration
-            original = self.caches
             try:
                 job.check_preparation_time()
                 if prompt is not approved or execute_outputs != [job.node_id]:
                     raise ValueError("Workbench motion preparation authorization expired")
                 if job.cpu_context and not job.director and "context_latent" in prompt[job.node_id]["inputs"]:
                     prompt = _pin_motion_source(job, prompt)
-                self.caches = execution.CacheSet(cache_type=self.cache_type, cache_args=self.cache_args)
-                if self.cache_type == execution.CacheType.RAM_PRESSURE:
-                    release_private = self.caches.outputs.ram_release
-
-                    def release(target: Any, free_active: bool = False, min_entry_size: int = 0) -> int:
-                        freed = release_private(target, free_active=free_active, min_entry_size=min_entry_size)
-                        # Keep normal pressure relief available without changing the video graph's cache keys.
-                        return freed + original.outputs.ram_release(target, free_active=free_active, min_entry_size=min_entry_size)
-
-                    self.caches.outputs.ram_release = release
-                return await current(self, prompt, prompt_id, extra_data or {}, execute_outputs or [])
+                return await current(_MotionExecutor(self), prompt, prompt_id, extra_data or {}, execute_outputs)
             except Exception:
                 logger.exception("Workbench isolated preparation failed")
                 job.error = "Motion preparation failed; check the server logs."
                 job.prepared.set()
-                self.success = False
-                self.history_result = {"outputs": {}, "meta": {}}
-                self.status_messages = []
-                self.add_message(
-                    "execution_error",
-                    {
-                        "prompt_id": prompt_id,
-                        "node_id": job.node_id,
-                        "node_type": "ArisuMiniMaxH3PromptWorkbench",
-                        "executed": [],
-                        "exception_message": job.error,
-                        "exception_type": "RuntimeError",
-                        "traceback": [],
-                        "current_inputs": {},
-                        "current_outputs": [],
-                    },
-                    broadcast=False,
-                )
-            finally:
-                if self.caches is not original and self.cache_type == execution.CacheType.RAM_PRESSURE:
-                    self.caches.outputs.__dict__.pop("ram_release", None)
-                self.caches = original
+                client_id = (extra_data or {}).get("client_id")
+                run = execution.PromptRun(prompt_id, client_id) if hasattr(execution, "PromptRun") else self
+                run.success = False
+                run.history_result = {"outputs": {}, "meta": {}}
+                run.status_messages = []
+                error = {
+                    "prompt_id": prompt_id,
+                    "node_id": job.node_id,
+                    "node_type": "ArisuMiniMaxH3PromptWorkbench",
+                    "executed": [],
+                    "exception_message": job.error,
+                    "exception_type": "RuntimeError",
+                    "traceback": [],
+                    "current_inputs": {},
+                    "current_outputs": [],
+                }
+                if run is self:
+                    self.server.client_id = client_id
+                    self.add_message("execution_error", error, broadcast=False)
+                    return None
+                self.add_message(run, "execution_error", error, broadcast=False)
+                return run
 
         _adapter = isolated
         execution.PromptExecutor.execute_async = isolated
