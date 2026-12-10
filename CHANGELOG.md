@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.4] - 2026-12-09
+
+### Fixed
+
+- Center Arisu dialogs in the viewport when opened, including the media browser and Workbench agent settings.
+
 ## [1.4.3] - 2026-12-09
 
 ### Fixed

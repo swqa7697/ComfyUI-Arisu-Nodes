@@ -1368,6 +1368,7 @@ def test_prompt_workbench():
                     expect(settings).to_be_visible()
                     agents.locator("#arisu-agent-codex").get_by_role("button", name="Remove Completely", exact=True).click()
                     confirmation = agents.locator("dialog[open]")
+                    contained(page, ".arisu-agents > dialog[open]")
                     confirmation.get_by_role("button", name="Cancel", exact=True).click()
                     expect(settings).to_be_visible()
                     expect(agents).to_be_visible()
