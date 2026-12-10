@@ -763,7 +763,7 @@ def browser_page(browser: Browser, server: FixtureServer, name: str, width: int 
 
 
 def contained(page: Page, selector: str):
-    """Assert the rendered panel/dialog fits the viewport without horizontal clipping.
+    """Assert the panel fits the viewport without horizontal clipping and any modal is centered.
 
     A new DOM widget gets its width one frame after the node appears, so the overflow check waits for the
     layout to settle; content that really overflows still fails when the wait runs out.
@@ -772,12 +772,16 @@ def contained(page: Page, selector: str):
         "selector => { const e = document.querySelector(selector); return !!e && e.clientWidth > 0 && e.scrollWidth <= e.clientWidth + 1; }",
         arg=selector,
     )
-    box = page.locator(selector).bounding_box()
+    element = page.locator(selector)
+    box = element.bounding_box()
     assert box and box["width"] > 0 and box["height"] > 0
     viewport = page.viewport_size
     assert box["x"] >= 0 and box["y"] >= 0, box
     assert box["x"] + box["width"] <= viewport["width"] + 1, box
     assert box["y"] + box["height"] <= viewport["height"] + 1, box
+    if element.evaluate("e => e.matches(':modal')"):
+        assert abs(box["x"] + box["width"] / 2 - viewport["width"] / 2) <= 1, (selector, box, viewport)
+        assert abs(box["y"] + box["height"] / 2 - viewport["height"] / 2) <= 1, (selector, box, viewport)
 
 
 def add_node(page: Page, node_type: str, clear: bool = True) -> str:

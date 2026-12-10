@@ -34,7 +34,7 @@ ${PANELS}{
 :is(.arisu-director,.arisu-director-dialog,.arisu-workbench,.arisu-agents,.arisu-activity-modal,.arisu-settings-entry){--arisu-action:var(--arisu-video);}
 :is(.arisu-assembly,.arisu-assembly-dialog){--arisu-accent:var(--arisu-video);}
 .arisu-settings{--arisu-accent:var(--p-primary-color,var(--fg-color,#ddd));}
-dialog${DIALOGS}[open]{border-radius:8px;box-shadow:0 12px 40px #0006;animation:none;}
+dialog${DIALOGS}[open]{margin:auto;border-radius:8px;box-shadow:0 12px 40px #0006;animation:none;}
 dialog${DIALOGS}[open]::backdrop{background:#0008;backdrop-filter:none;animation:none;}
 ${PANELS} :is(button,input,select,textarea){transition:background-color 120ms ease,border-color 120ms ease;}
 ${DIALOGS} :is(button,input,select,textarea){border-radius:4px;}
