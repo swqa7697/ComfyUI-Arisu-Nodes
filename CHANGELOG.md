@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Show render progress and highlight running nodes when Director Workbench renders a segment or a sequence. Each completed segment updates the preview on its Save Video Segment node.
+
 ## [1.4.4] - 2026-12-09
 
 ### Fixed

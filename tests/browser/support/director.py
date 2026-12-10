@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page, Route, expect
 
-from tests.browser.support.harness import FixtureServer
+from tests.browser.support.harness import FIXTURES, FixtureServer
 
 
 def edit_segment(page: Page, section: str = "Prompt"):
@@ -294,7 +294,17 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
     def node(kind: str, **inputs: Any) -> Dict[str, Any]:
         return {"class_type": kind, "inputs": inputs}
 
-    loader, save, latent, project = "previous", "save_segment", "save_latent", "films/night shoot"
+    save = page.evaluate(
+        """id => {
+            const {graph} = window.comfyAPI.app.app, director = graph.getNodeById(id);
+            const saver = LiteGraph.createNode('ArisuSaveVideoSegment');
+            graph.add(saver);
+            saver.pos = [director.pos[0] + director.size[0] + 40, director.pos[1]];
+            return String(saver.id);
+        }""",
+        director_id,
+    )
+    loader, latent, project = "previous", "save_latent", "films/night shoot"
     output = {
         director_id: node("ArisuMiniMaxH3DirectorWorkbench"),
         "hybrid": node("ArisuMiniMaxH3HybridToVideo", prompt=[director_id, 0], video_settings=[director_id, 1], resources=[director_id, 2]),
@@ -336,6 +346,7 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
     history: Dict[str, Any] = {}
     files: Dict[str, Any] = {}
     asked: List[Dict[str, List[str]]] = []
+    waiting: Dict[str, Route] = {}
 
     def submit(route: Route):
         if route.request.method != "POST":
@@ -353,7 +364,7 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
         history[key] = {
             "status": {"status_str": "success", "completed": True},
             "outputs": {
-                save: {"images": [{"type": "output", "subfolder": subfolder, "filename": "clip.mp4"}]},
+                save: {"images": [{"type": "output", "subfolder": subfolder, "filename": "clip.mp4"}], "animated": [True]},
                 latent: {"latents": [{"type": "output", "subfolder": subfolder, "filename": "clip_00001.safetensors"}]},
             },
         }
@@ -362,7 +373,7 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
 
     def check_history(route: Route):
         key = route.request.url.rsplit("/", 1)[1]
-        route.fulfill(json={key: history[key]} if key in history else {})
+        waiting[key] = route
 
     def check_file(route: Route):
         query = parse_qs(urlsplit(route.request.url).query)
@@ -372,6 +383,7 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
     page.route("**/api/prompt", submit)
     page.route("**/api/history/*", check_history)
     page.route("**/api/arisu/resources/director-take?*", check_file)
+    page.route("**/view?*filename=clip.mp4*", lambda route: route.fulfill(path=FIXTURES / "clip.webm", content_type="video/webm"))
     page.evaluate(
         """async graph => {
         const {app}=await import('/scripts/app.js');
@@ -386,7 +398,57 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
         first = page.locator(".segment-card").filter(has_text="Launch the paper boat")
         second = page.locator(".segment-card").filter(has_text="Follow the boat")
         first.click()
-        page.get_by_role("button", name="Render remaining segments", exact=True).click()
+        next_history = "**/api/history/*"
+        with page.expect_request(next_history) as pending:
+            page.get_by_role("button", name="Render remaining segments", exact=True).click()
+        for index in range(2):
+            key = pending.value.url.rsplit("/", 1)[1]
+            output_ui = history[key]["outputs"][save]
+            page.evaluate(
+                """async ([prompt_id, id]) => {
+                    const {app} = await import('/scripts/app.js'), {api} = await import('/scripts/api.js');
+                    app.canvas.centerOnNode(app.graph.getNodeById(id));
+                    api.dispatchCustomEvent('execution_start', {prompt_id});
+                    api.dispatchCustomEvent('executing', id);
+                    const running = {prompt_id, node_id: id, display_node_id: id, value: 1, max: 4, state: 'running'};
+                    api.dispatchCustomEvent('progress_state', {prompt_id, nodes: {[id]: running}});
+                }""",
+                [key, save],
+            )
+            page.wait_for_function(
+                """id => {
+                    const app = window.comfyAPI.app.app, saver = app.graph.getNodeById(id);
+                    return app.runningNodeId === id && app.progress?.value === 1 && saver.strokeStyles.running.call(saver);
+                }""",
+                arg=save,
+            )
+            page.evaluate(
+                """async ([prompt_id, node, output]) => {
+                    const {api} = await import('/scripts/api.js');
+                    api.dispatchCustomEvent('executed', {prompt_id, node, display_node: node, output});
+                    api.dispatchCustomEvent('executing', null);
+                }""",
+                [key, save, output_ui],
+            )
+            # The stock canvas preview must load this take's video on the actual saver.
+            page.wait_for_function(
+                """([id, dir]) => {
+                    const saver = window.comfyAPI.app.app.graph.getNodeById(id);
+                    const video = saver.videoContainer?.querySelector('video');
+                    return video?.videoWidth && new URL(video.currentSrc).searchParams.get('subfolder') === dir;
+                }""",
+                arg=[save, output_ui["images"][0]["subfolder"]],
+            )
+            page.evaluate(
+                """async prompt_id => (await import('/scripts/api.js')).api.dispatchCustomEvent('execution_success', {prompt_id})""",
+                key,
+            )
+            if index == 0:
+                with page.expect_request(next_history) as pending:
+                    waiting.pop(key).fulfill(json={key: history[key]})
+            else:
+                waiting.pop(key).fulfill(json={key: history[key]})
+        page.evaluate("id => { const app = window.comfyAPI.app.app; app.canvas.centerOnNode(app.graph.getNodeById(id)); }", director_id)
         expect(first).to_contain_text("Rendered")
         expect(second).to_contain_text("Rendered")
         assert len(jobs) == 2
@@ -429,3 +491,4 @@ def inspect_project_render(page: Page, server: FixtureServer, director_id: str):
         page.unroute("**/api/prompt", submit)
         page.unroute("**/api/history/*", check_history)
         page.unroute("**/api/arisu/resources/director-take?*", check_file)
+        page.unroute("**/view?*filename=clip.mp4*")
