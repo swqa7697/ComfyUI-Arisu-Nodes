@@ -43,6 +43,17 @@ PROVIDER_FAILURES = {
     "incomplete": "{provider} stopped before confirming that generation completed. See Generation Activity for details.",
     "execution": "{provider} reported an execution failure. See {provider} result details in Generation Activity.",
 }
+GROK_FAILURES = {
+    **PROVIDER_FAILURES,
+    "permission": "{provider} denied access. Check that your account can use the selected model.",
+    "model_not_found": "{provider} could not find the selected model. Refresh the model list and select an available model.",
+    "bad_request": "{provider} rejected the request. Check the model settings and attached media.",
+    "request_size": "{provider} rejected the request because it was too large. Shorten the brief or reduce the attached media.",
+    "http_error": "{provider} rejected the request. See the HTTP status in {provider} result details in Generation Activity.",
+    "invalid_response": "{provider} could not decode the service response. Try generating again.",
+    "no_details": "{provider} reported an execution failure without a specific cause. Try generating again.",
+    "execution": "Grok reported an unrecognized error. Workbench hid the original message to protect private inputs.",
+}
 
 
 class AgentBusy(ValueError):
@@ -589,7 +600,8 @@ class DockerAgents:
             nonlocal incomplete, response_error
             if line.startswith(error_marker):
                 reason = line.removeprefix(error_marker).strip()
-                response_error = PROVIDER_FAILURES.get(reason, PROVIDER_FAILURES["execution"]).format(provider=agent.capitalize())
+                failures = GROK_FAILURES if agent == "grok" else PROVIDER_FAILURES
+                response_error = failures.get(reason, PROVIDER_FAILURES["execution"]).format(provider=agent.capitalize())
                 self.log("[error] " + response_error)
             if line.startswith("ARISU_WORKBENCH_ERROR "):
                 reason = line.removeprefix("ARISU_WORKBENCH_ERROR ").strip()

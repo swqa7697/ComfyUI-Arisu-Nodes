@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Show why Grok generation failed in Prompt Workbench and Director Workbench. Activity includes the HTTP status and recognized error code when available, and distinguishes unrecognized errors from missing details.
 - Show render progress and highlight running nodes when Director Workbench renders a segment or a sequence. Each completed segment updates the preview on its Save Video Segment node.
 
 ## [1.4.4] - 2026-12-09

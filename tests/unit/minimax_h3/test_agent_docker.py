@@ -168,6 +168,14 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
             ("codex", "ARISU_CODEX_ERROR connection", "(?i)connect"),
             ("codex", "ARISU_CODEX_ERROR private-unknown", "(?i)execution fail"),
             ("grok", "ARISU_GROK_ERROR rate_limit", "rate-limited"),
+            ("grok", "ARISU_GROK_ERROR permission", "denied access"),
+            ("grok", "ARISU_GROK_ERROR request_size", "too large"),
+            ("grok", "ARISU_GROK_ERROR model_not_found", "selected model"),
+            ("grok", "ARISU_GROK_ERROR bad_request", "rejected the request"),
+            ("grok", "ARISU_GROK_ERROR http_error", "HTTP status"),
+            ("grok", "ARISU_GROK_ERROR invalid_response", "decode the service response"),
+            ("grok", "ARISU_GROK_ERROR no_details", "without a specific cause"),
+            ("grok", "ARISU_GROK_ERROR execution", "unrecognized error"),
             ("grok", "ARISU_GROK_ERROR private-unknown", "execution failure"),
         ):
 
@@ -1314,6 +1322,17 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         ({"errors": ["The model stopped responding after 180s."]}, "timeout"),
         ({"errors": ["Connection closed unexpectedly"]}, "connection"),
         ({"errors": ["empty response from model (no content)"]}, "empty_response"),
+        ({"error": {"code": "model_not_found", "message": "private-model", "status_code": "404"}}, "model_not_found"),
+        ({"errors": [{"status": 429, "message": "Per-minute token limit reached for private-team"}]}, "rate_limit"),
+        ({"message": "HTTP/2 413 https://private-host/input?key=private-key"}, "request_size"),
+        ({"errors": ["API error: 403 Forbidden\nBearer private-secret\nARISU_RESULT private-result"]}, "permission"),
+        ({"errors": ["status code: 502 from private-host"]}, "unavailable"),
+        ({"errors": ["HTTP 409 for /private-file"]}, "http_error"),
+        ({"errors": ["read ECONNRESET at private-host"]}, "connection"),
+        ({"errors": ["Error decoding response body from private-host"]}, "invalid_response"),
+        ({"errors": [{"code": "private-code", "http_status": 422, "detail": "private-prompt"}, "private-text"]}, "bad_request"),
+        ({"errors": [], "result": "HTTP 401 private-draft"}, "no_details"),
+        ({"errors": [{"status": 4130, "code": "private-code"}]}, "execution"),
         (
             {"subtype": "private-subtype", "stop_reason": "private-stop", "errors": ["private-prompt"], "result": "private-response"},
             "execution",
@@ -1327,7 +1346,16 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         assert str(rejected.value) == expected, fields
         assert "private-" not in output and "ARISU_RESULT " not in output
         entry = json.loads(output.splitlines()[-1].removeprefix("ARISU_ACTIVITY "))["entries"][0]
-        assert entry["kind"] == "details" and json.loads(entry["details"])["num_turns"] == 2
+        summary = json.loads(entry["details"])
+        assert entry["kind"] == "details" and summary["num_turns"] == 2 and summary["reason"] == expected
+        if "errors" in fields:
+            assert summary["error_count"] == len(fields["errors"])
+        if expected == "model_not_found":
+            assert summary["http_status"] == 404 and summary["error_code"] == "model_not_found"
+        if expected == "request_size":
+            assert summary["http_status"] == 413
+        if expected in ("execution", "no_details"):
+            assert "http_status" not in summary and "error_code" not in summary
 
     with monkeypatch.context() as cli:
         cli.setattr(runner, "Runtime", nullcontext)

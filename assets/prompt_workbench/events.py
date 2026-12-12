@@ -13,7 +13,12 @@ class EventValidationError(ValueError):
 
 
 class ProviderResultError(ValueError):
-    """A provider failure carrying only a Workbench-defined reason code."""
+    """A fixed failure reason with optional public protocol metadata."""
+
+    def __init__(self, reason: str, *, http_status: Optional[int] = None, error_code: str = ""):
+        super().__init__(reason)
+        self.http_status = http_status
+        self.error_code = error_code
 
 
 class ProviderNotice(NamedTuple):
@@ -114,7 +119,9 @@ def _servers(value: Any) -> Any:
     ]
 
 
-def diagnostic(event: Any, provider: str, version: Any, reason: str, kind: str = "error") -> str:
+def diagnostic(
+    event: Any, provider: str, version: Any, reason: str, kind: str = "error", *, failure: Optional[ProviderResultError] = None
+) -> str:
     """Describe a rejected envelope without rendering its content or tool payloads."""
     summary: Dict[str, Any] = {"provider": _scalar(provider), "cli_version": _scalar(version)}
     if isinstance(event, dict):
@@ -136,6 +143,14 @@ def diagnostic(event: Any, provider: str, version: Any, reason: str, kind: str =
                 summary["stop_reason"] = stop
             if type(event.get("num_turns")) is int and 0 <= event["num_turns"] <= 2**31 - 1:
                 summary["num_turns"] = event["num_turns"]
+            if failure is not None:
+                summary["reason"] = str(failure)
+                if failure.http_status is not None:
+                    summary["http_status"] = failure.http_status
+                if failure.error_code:
+                    summary["error_code"] = failure.error_code
+                if isinstance(event.get("errors"), list):
+                    summary["error_count"] = len(event["errors"])
         if provider == "grok" and "mcp_servers" in event:
             summary["mcp_servers"] = _servers(event["mcp_servers"])
     else:

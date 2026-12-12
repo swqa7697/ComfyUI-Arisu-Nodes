@@ -20,6 +20,8 @@ A film can contain up to 128 segments and 256 library assets. The saved film doc
 
 If Director reports an outdated agent image, open **Agent settings**, select the named provider, and click **Update CLI** before planning or refining a segment.
 
+If Grok fails during planning or refinement, open **Generation Results → Activity** and expand **Grok result details**. Check the failure category, HTTP status and recognized error code when available. Workbench hides raw error messages to protect private inputs.
+
 For longer briefs and plans, open **Agent settings → Grok Build → Context window (tokens)**.
 Keep **Model default** or choose a larger window offered by the selected model.
 This setting applies to both film planning and segment refinement.

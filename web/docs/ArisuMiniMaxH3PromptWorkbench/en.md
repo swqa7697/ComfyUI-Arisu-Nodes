@@ -130,6 +130,9 @@ Only the current operation is retained until the next operation or server shutdo
 There is no separate Docker log container. Output is paged without message clipping;
 exceeding the 16 MiB operation output budget stops the operation with an error.
 Codex and Grok show specific failure messages and expandable result details in Activity.
+Expand **Grok result details** to check the failure category, HTTP status and recognized error code
+when available. Workbench hides raw error messages because they may include private inputs.
+If Grok gives no specific cause, try generating again.
 When Codex reconnects or switches to HTTPS, Activity shows its progress and the same
 generation continues.
 

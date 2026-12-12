@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -16,6 +17,43 @@ from agents.grok.hook import normalize
 
 BASIC = ("low", "medium", "high")
 PROMPT_LIMIT = 384 * 1024 * 1024
+
+# Error strings can quote private inputs. Only these fixed codes and HTTP
+# status numbers may cross the container boundary with the failure reason.
+ERROR_CODES = {
+    "invalid_api_key": "auth",
+    "permission_denied": "permission",
+    "insufficient_quota": "usage_limit",
+    "rate_limit_exceeded": "rate_limit",
+    "context_length_exceeded": "token_limit",
+    "invalid_request_error": "bad_request",
+    "model_not_found": "model_not_found",
+    "request_too_large": "request_size",
+    "server_error": "unavailable",
+    "overloaded_error": "unavailable",
+    "econnreset": "connection",
+    "econnrefused": "connection",
+    "enotfound": "connection",
+    "etimedout": "timeout",
+}
+HTTP_FAILURES = {
+    400: "bad_request",
+    401: "auth",
+    403: "permission",
+    408: "timeout",
+    413: "request_size",
+    422: "bad_request",
+    429: "rate_limit",
+    504: "timeout",
+}
+ERROR_PHRASES = {
+    "permission": ("permission denied", "access denied", "forbidden"),
+    "model_not_found": ("model not found", "model does not exist"),
+    "request_size": ("payload too large", "request too large", "request entity too large"),
+    "bad_request": ("bad request", "invalid request"),
+    "connection": ("broken pipe", "unexpected eof", "stream ended unexpectedly", "dns error"),
+    "invalid_response": ("invalid json response", "failed to decode response", "error decoding response body"),
+}
 
 
 def _valid_window(value: Any) -> bool:
@@ -309,6 +347,58 @@ def _partial(value: Dict[str, Any]):
         raise EventValidationError("Grok unsupported partial event")
 
 
+def _http_status(item: Dict[str, Any]) -> Optional[int]:
+    """Read a client or server error status from structured error fields."""
+    for key in ("http_status", "status_code", "status", "code"):
+        number = item.get(key)
+        if isinstance(number, str) and re.fullmatch(r"[45][0-9]{2}", number):
+            number = int(number)
+        if type(number) is int and 400 <= number < 600:
+            return number
+    return None
+
+
+def _execution_error(value: Dict[str, Any]) -> ProviderResultError:
+    """Classify terminal errors without exporting provider text or arbitrary identifiers."""
+    errors = value.get("errors")
+    items = errors[:8] if isinstance(errors, list) else [errors]
+    messages: List[str] = []
+    status: Optional[int] = None
+    for item in [value, value.get("error"), *items]:
+        if isinstance(item, str):
+            messages.append(item[:2048])
+        elif isinstance(item, dict):
+            status = status or _http_status(item)
+            keys = ("code", "error_code", "message", "detail")
+            for key in keys if item is value else (*keys, "type"):
+                field = item.get(key)
+                if isinstance(field, str):
+                    messages.append(field[:2048])
+    detail = "\n".join(messages).strip().lower()
+    if status is None:
+        match = re.search(r"\b(?:http(?:/[0-9.]+)?(?: error)?|status(?: code)?|api error|error code)[:= \t]+([45][0-9]{2})\b", detail)
+        if match:
+            status = int(match[1])
+    code = next((word for word in re.findall(r"\w+", detail) if word in ERROR_CODES), "")
+    reason = failure_reason(value, detail)
+    # A per-minute token limit is a rate limit, not a context window limit.
+    if (status == 429 or code == "rate_limit_exceeded") and reason == "token_limit":
+        reason = "rate_limit"
+    elif reason == "execution":
+        if code:
+            reason = ERROR_CODES[code]
+        elif status is not None:
+            reason = HTTP_FAILURES.get(status, "unavailable" if status >= 500 else "http_error")
+        elif not detail:
+            reason = "no_details"
+        else:
+            for category, markers in ERROR_PHRASES.items():
+                if any(marker in detail for marker in markers):
+                    reason = category
+                    break
+    return ProviderResultError(reason, http_status=status, error_code=code)
+
+
 def _result(value: Dict[str, Any]) -> str:
     """Read the terminal status without treating a partial answer as a successful result."""
     subtype = value.get("subtype")
@@ -333,11 +423,7 @@ def _result(value: Dict[str, Any]) -> str:
         if not isinstance(result, str):
             raise EventValidationError("Grok malformed generation result")
         return result
-    # Grok puts service errors in errors[], sometimes without the HTTP status.
-    # These strings may quote private inputs. Export only a fixed reason code.
-    errors = value.get("errors")
-    detail = "\n".join(item[:2048] for item in errors[:8] if isinstance(item, str)) if isinstance(errors, list) else ""
-    raise ProviderResultError(failure_reason(value, detail))
+    raise _execution_error(value)
 
 
 def event(value: Dict[str, Any]) -> Optional[str]:
