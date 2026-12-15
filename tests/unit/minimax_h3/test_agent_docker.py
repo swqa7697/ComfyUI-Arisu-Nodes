@@ -79,6 +79,43 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
         assert set(selected) == {"w", "l", "v", "path", "prefix", "text"}
         assert selected["l"]["inputs"]["clip_index"] == clip_index
         assert selected["path"]["inputs"]["string_a"] == ["prefix", 0]
+    # Only the computed index enters the private graph. No math or third-party node is queued.
+    prompt["l"]["inputs"]["clip_index"] = ["r", 0]
+    prompt["r"] = {"class_type": "Reroute", "inputs": {"input": ["math", 1]}}
+    prompt["math"] = {
+        "class_type": "ComfyMathExpression",
+        "inputs": {"expression": "(a + b) // 2 - 1", "values.a": ["n", 0], "values.b": ["n", 0]},
+    }
+    for kind in ("PrimitiveInt", "PrimitiveNode", "INTConstant", "JWInteger", "easy int"):
+        prompt["n"] = {"class_type": kind, "inputs": {"value": 7}}
+        selected = preparation_graph(prompt, "w")
+        assert selected["l"]["inputs"]["clip_index"] == 6
+        assert set(selected) == {"w", "l", "v", "path", "prefix", "text"}
+        assert prompt["l"]["inputs"]["clip_index"] == ["r", 0]
+    prompt["n"] = {"class_type": "Primitive integer [Crystools]", "inputs": {"int": 1}}
+    assert preparation_graph(prompt, "w")["l"]["inputs"]["clip_index"] == 0
+    for expression, result in (("7 - 1", 6), ("(7 / 2) * 2", 7), ("-a + (+8 % 5)", 2), ("9999", 9999)):
+        prompt["math"]["inputs"]["expression"] = expression
+        assert preparation_graph(prompt, "w")["l"]["inputs"]["clip_index"] == result
+    for expression in ("a / 0", "2 ** 999999", "open('file')", "a.real", "a +", "a * 10000", "a" * 1000, "2 * 9223372036854775807"):
+        prompt["math"]["inputs"]["expression"] = expression
+        with pytest.raises(ValueError, match="clip_index"):
+            preparation_graph(prompt, "w")
+    prompt["math"]["inputs"]["expression"] = "a - 1"
+    for source in (["math", 0], ["math", 2], ["r", 0], ["missing", 0], ["s", 0], ["n", -1], ["n", False]):
+        prompt["r"]["inputs"]["input"] = source
+        with pytest.raises(ValueError, match="clip_index"):
+            preparation_graph(prompt, "w")
+    prompt["n"] = {"class_type": "ThirdPartyInteger", "inputs": {"value": 3}}
+    prompt["r"]["inputs"]["input"] = ["math", 1]
+    with pytest.raises(ValueError, match="clip_index"):
+        preparation_graph(prompt, "w")
+    assert set(preparation_graph(prompt, "w", False)) == {"w"}
+    for invalid in (True, 1.0, "1", -1, 10000):
+        prompt["l"]["inputs"]["clip_index"] = invalid
+        with pytest.raises(ValueError, match="clip_index"):
+            preparation_graph(prompt, "w")
+    prompt["l"]["inputs"]["clip_index"] = 1
     # Safe text builders must not admit arbitrary upstream execution.
     for forbidden in ("KSampler", "SaveImage", "ArisuMiniMaxH3PromptWorkbench"):
         prompt["text"]["class_type"] = forbidden

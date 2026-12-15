@@ -86,14 +86,34 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
         assert set(preparation) == {"w", "l", "v"}
         assert preparation["l"]["inputs"]["clip_index"] == previous
         assert graph["l"]["inputs"]["clip_index"] == ["index", 1]
-        # A dynamic number stays wired for the allowlisted CPU resolver.
+        # Resolve a linked number before pruning so neither producer enters the queue.
         graph["index"]["inputs"]["clip_number"] = ["n", 0]
         graph["n"] = {"class_type": "PrimitiveInt", "inputs": {"value": number}}
         preparation = preparation_graph(graph, "w")
+        assert set(preparation) == {"w", "l", "v"}
         assert context_inputs(preparation, "l", {}, ("clip_index",)) == {"clip_index": previous}
+        graph["l"]["inputs"]["clip_index"] = ["index", 0]
+        assert preparation_graph(graph, "w")["l"]["inputs"]["clip_index"] == number
     for invalid in (0, -1, 10000, True, 1.5, "1"):
         with pytest.raises(ValueError, match="clip_number"):
             index_node.execute(invalid)
+
+    # Integer outputs of existing CPU settings graphs stay usable as loader indices.
+    graph["settings"] = {
+        "class_type": "ArisuMiniMaxH3VideoSettings",
+        "inputs": {"aspect_ratio": "1:1 (Square)", "megapixels": 1.0, "duration": 5.0, "advertise_settings": False},
+    }
+    graph["l"]["inputs"]["clip_index"] = ["settings", 3]
+    preparation = preparation_graph(graph, "w")
+    assert context_inputs(preparation, "l", {}, ("clip_index",)) == {"clip_index": 124}
+    graph["settings"]["class_type"] = "ArisuMiniMaxH3VideoSettingsUpscale"
+    graph["factor"] = {"class_type": "PrimitiveFloat", "inputs": {"value": 2}}
+    graph["settings"]["inputs"]["upscale_factor"] = ["factor", 0]
+    graph["l"]["inputs"]["clip_index"] = ["settings", 5]
+    assert preparation_graph(graph, "w")["l"]["inputs"]["clip_index"] == 2048
+    graph["l"]["inputs"]["clip_index"] = ["settings", 4]
+    with pytest.raises(ValueError, match="clip_index"):
+        preparation_graph(graph, "w")
 
     def job(identifier: str, length: int = 22) -> Generation:
         directory = owner.temp / identifier

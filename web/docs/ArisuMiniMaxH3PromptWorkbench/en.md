@@ -42,6 +42,19 @@ defaults to on and is available only when both sockets are connected. Clicking t
 does not expand or collapse the section. Switch it off for a
 first clip without disconnecting either wire. The Workbench keeps the motion settings for the next continuation.
 
+**Generate prompt** reads the Load Latent `clip_index` before it queues motion preparation.
+Use a fixed integer from **0** to **9999**, or connect an integer source through an optional Reroute.
+Supported sources include the following nodes.
+
+- **Motion Context Clip Index** supplies the previous clip on `load_index`. For clip 7, it loads slot 6.
+- **Int** (`PrimitiveInt`), **Primitive** and the integer constants from KJNodes, ComfyUI-Various, Easy Use and Crystools supply a single value.
+- **Math Expression** (`ComfyMathExpression`) supplies its **INT** output. Use integer inputs, parentheses and `+`, `-`, `*`, `/`, `//` or `%`.
+  For example, connect **Int** to `a` and enter `a - 1`. Functions and powers are unsupported.
+- **Video Settings** and **Video Settings (Upscale)** supply integer dimensions and frame counts.
+
+If the index depends on an unsupported node, **Generate prompt** stops before queueing.
+Use a fixed index or disable motion context for that request. Normal rendering keeps the original connection for dynamic indices.
+
 Settings and reference preparation run on CPU without entering the video queue. Only
 motion preparation joins that queue, using the GPU for VAE decoding after earlier video
 jobs finish. Workbench uses a separate execution cache for this preparation, preserving

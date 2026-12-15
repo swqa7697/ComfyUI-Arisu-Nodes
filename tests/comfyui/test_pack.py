@@ -113,6 +113,26 @@ def test_pack_loads_like_comfyui(pack: ModuleType, tmp_path: Path, monkeypatch: 
         graph["index"]["inputs"]["clip_number"] = invalid
         assert pack._prepare_prompt(request)["prompt"]["load"]["inputs"]["clip_index"] == ["index", 1]
 
+    # A loader can also take a constant or an integer expression, including through a reroute.
+    graph["n"] = {"class_type": "PrimitiveInt", "inputs": {"value": 7}}
+    graph["index"]["inputs"]["clip_number"] = ["n", 0]
+    graph["math"] = {"class_type": "ComfyMathExpression", "inputs": {"expression": "a - 1", "values.a": ["n", 0]}}
+    graph["r"] = {"class_type": "Reroute", "inputs": {"value": ["math", 1]}}
+    graph["other"]["inputs"]["clip_index"] = ["r", 0]
+    queued = pack._prepare_prompt(request)["prompt"]
+    assert queued["load"]["inputs"]["clip_index"] == queued["other"]["inputs"]["clip_index"] == 6
+    assert graph["other"]["inputs"]["clip_index"] == ["r", 0]
+    assert queued["math"] == graph["math"] and queued["save"] == graph["save"]
+    graph["load"]["inputs"]["clip_index"] = ["n", 0]
+    assert pack._prepare_prompt(request)["prompt"]["load"]["inputs"]["clip_index"] == 7
+    # Unknown producers still run normally, even if they happen to have a widget called value.
+    graph["n"]["class_type"] = "ThirdPartyInteger"
+    assert pack._prepare_prompt(request) is request
+    graph["n"]["class_type"] = "PrimitiveInt"
+    for invalid in (True, -1, 10001, ["r", 0], ["math", 0], ["n", False]):
+        graph["n"]["inputs"]["value"] = invalid
+        assert pack._prepare_prompt(request) is request
+
     nodes = asyncio.run(extension.get_node_list())
     # Browser fixtures must describe the same nodes that the real loader registers.
     browser_definitions = json.loads((REPO_ROOT / "tests/browser/fixtures/object_info.json").read_text())

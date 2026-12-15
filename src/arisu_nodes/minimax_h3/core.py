@@ -9,11 +9,13 @@ multiple, and the reference sizing rules.
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
 import math
 import mimetypes
+import operator
 import re
 from dataclasses import dataclass
 from fractions import Fraction
@@ -838,35 +840,210 @@ def motion_clip_indices(clip_number: int) -> Tuple[int, int]:
     return clip_number, clip_number - 1
 
 
-def resolve_motion_load_indices(graph: Dict[str, Any]) -> Dict[str, Any]:
-    """Give Load Latent its literal index for the executor's file cache check.
+VIDEO_SETTINGS_IDS = ("ArisuMiniMaxH3VideoSettings", "ArisuMiniMaxH3VideoSettingsUpscale")
 
-    ComfyUI passes None for links to IS_CHANGED, but Motion Context converts
-    clip_index to int before it checks the file. Resolve only a direct wire
-    from a fixed Clip Index. Keep the workflow, other consumers and invalid
-    inputs intact so normal validation still applies.
+
+def video_settings_outputs(kind: str, inputs: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Calculate the CPU settings bundle and its scalar outputs in port order.
+
+    Args:
+        kind: A Video Settings node ID.
+        inputs: Resolved settings for this node.
+
+    Returns:
+        The bundle and all outputs, including the target canvas for Upscale.
+
+    Raises:
+        ValueError: A setting is outside its supported range.
+    """
+    upscale = kind == "ArisuMiniMaxH3VideoSettingsUpscale"
+    for name, low, high in (("megapixels", 0.1, 16), ("duration", 0.2, 150), ("upscale_factor", 1, 8)):
+        if name == "upscale_factor" and not upscale:
+            continue
+        number = inputs.get(name)
+        if type(number) not in (int, float) or not low <= number <= high:
+            raise ValueError("invalid video setting: " + name)
+    ratio = inputs.get("aspect_ratio")
+    if ratio not in ASPECT_RATIO_LABELS:
+        raise ValueError("invalid video setting: aspect_ratio")
+    width, height = canvas_from_megapixels(ratio, inputs["megapixels"])
+    length = frames_for_duration(inputs["duration"])
+    if upscale:
+        factor = inputs["upscale_factor"]
+        tw, th = scaled_canvas(width, height, factor)
+        return (VideoSettings(width, height, length, ratio, factor, tw, th), width, height, length, factor, tw, th, ratio)
+    return (VideoSettings(width, height, length, ratio), width, height, length, ratio)
+
+
+_SCALAR_INPUTS = {
+    "PrimitiveInt": ("value", int),
+    "PrimitiveFloat": ("value", float),
+    "PrimitiveBoolean": ("value", bool),
+    "PrimitiveString": ("value", str),
+    "PrimitiveNode": ("value", int),
+    "INTConstant": ("value", int),
+    "JWInteger": ("value", int),
+    "easy int": ("value", int),
+    "Primitive integer [Crystools]": ("int", int),
+}
+_ARITHMETIC = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+}
+
+
+def _integer_expression(expression: Any, values: Dict[str, int]) -> int:
+    """Read only bounded arithmetic on ComfyMathExpression's named integer inputs."""
+    if not isinstance(expression, str) or len(expression) > 256 or not expression.isascii():
+        raise ValueError("invalid integer expression")
+    try:
+        tree = ast.parse(expression.strip(), mode="eval")
+    except (SyntaxError, ValueError):
+        raise ValueError("invalid integer expression") from None
+
+    def number(node: ast.AST) -> Union[int, float]:
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            result = node.value
+        elif isinstance(node, ast.Name) and node.id in values:
+            result = values[node.id]
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            operand = number(node.operand)
+            result = -operand if isinstance(node.op, ast.USub) else operand
+        elif isinstance(node, ast.BinOp) and type(node.op) in _ARITHMETIC:
+            result = _ARITHMETIC[type(node.op)](number(node.left), number(node.right))
+        else:
+            raise ValueError("unsupported integer expression")
+        if not -(2**63) <= result < 2**63:
+            raise ValueError("integer expression out of range")
+        return result
+
+    # The INT output truncates once, after the entire expression.
+    try:
+        return int(number(tree.body))
+    except ArithmeticError:
+        raise ValueError("invalid integer arithmetic") from None
+
+
+def resolve_integer(graph: Dict[str, Any], value: Any) -> int:
+    """Resolve a literal or a known INT output without executing upstream nodes.
+
+    Args:
+        graph: ComfyUI API prompt.
+        value: Input literal or [node id, output slot] link.
+
+    Returns:
+        The exact integer for the selected output.
+
+    Raises:
+        TypeError: A source node has a malformed definition.
+        ValueError: The graph cannot be resolved within the supported scalar subset.
+    """
+    memo: Dict[Tuple[str, int], Any] = {}
+    visiting: Set[str] = set()
+
+    def integer(item: Any) -> int:
+        result = resolve(item)
+        if type(result) is not int or not -(2**63) <= result < 2**63:
+            raise ValueError("expected an integer")
+        return result
+
+    def resolve(item: Any) -> Any:
+        if not isinstance(item, list):
+            return item
+        if len(item) != 2 or not isinstance(item[0], str) or type(item[1]) is not int or item[1] < 0:
+            raise ValueError("invalid integer input")
+        key, slot = item
+        if (key, slot) in memo:
+            return memo[key, slot]
+        if key in visiting or len(visiting) + len(memo) >= 64:
+            raise ValueError("cyclic or oversized integer graph")
+        entry = graph.get(key)
+        if not isinstance(entry, dict) or not isinstance(entry.get("inputs"), dict) or not isinstance(entry.get("class_type"), str):
+            raise TypeError("invalid integer source")
+        kind, inputs = entry["class_type"], entry["inputs"]
+        visiting.add(key)
+        if kind in _SCALAR_INPUTS and slot == 0:
+            name, expected = _SCALAR_INPUTS[kind]
+            if inputs.keys() != {name}:
+                raise ValueError("invalid scalar inputs")
+            result = resolve(inputs[name])
+            # JSON serializes whole-number FLOAT widgets without a decimal point.
+            if expected is float and type(result) is int and -(2**63) <= result < 2**63:
+                result = float(result)
+            if type(result) is not expected:
+                raise ValueError("invalid scalar type")
+        elif kind == "Reroute" and slot == 0 and len(inputs) == 1:
+            result = resolve(next(iter(inputs.values())))
+        elif kind == MOTION_CLIP_INDEX_ID and slot in (0, 1) and inputs.keys() == {"clip_number"}:
+            result = motion_clip_indices(integer(inputs["clip_number"]))[slot]
+        elif kind in VIDEO_SETTINGS_IDS:
+            fields = {"aspect_ratio", "megapixels", "duration", "advertise_settings"}
+            upscale = kind.endswith("Upscale")
+            if upscale:
+                fields.add("upscale_factor")
+            if inputs.keys() != fields or slot not in ((1, 2, 3, 5, 6) if upscale else (1, 2, 3)):
+                raise ValueError("invalid video settings inputs or output")
+            settings = {name: resolve(v) for name, v in inputs.items()}
+            if type(settings["advertise_settings"]) is not bool:
+                raise ValueError("invalid video settings switch")
+            result = video_settings_outputs(kind, settings)[slot]
+        elif kind == "ComfyMathExpression" and slot == 1 and len(inputs) <= 27:
+            values = {}
+            for name, operand in inputs.items():
+                if name == "expression":
+                    continue
+                if not isinstance(name, str) or not re.fullmatch(r"values\.[a-z]", name):
+                    raise ValueError("invalid math input")
+                values[name[-1]] = integer(operand)
+            result = _integer_expression(inputs.get("expression"), values)
+        else:
+            raise ValueError("unsupported integer source or output slot")
+        visiting.remove(key)
+        memo[key, slot] = result
+        return result
+
+    return integer(value)
+
+
+def _motion_load_entry(graph: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Freeze only the loader's index. Preserve every other consumer of the link."""
+    inputs = entry.get("inputs")
+    if not isinstance(inputs, dict) or "clip_index" not in inputs:
+        return entry
+    value = inputs["clip_index"]
+    if type(value) is int and 0 <= value <= MAX_MOTION_CLIP:
+        return entry
+    try:
+        index = resolve_integer(graph, value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Cannot resolve Load Latent clip_index ({error}). Use a fixed integer or Motion Context Clip Index.") from None
+    if not 0 <= index <= MAX_MOTION_CLIP:
+        raise ValueError(f"Load Latent clip_index must be between 0 and {MAX_MOTION_CLIP}")
+    return {**entry, "inputs": {**inputs, "clip_index": index}}
+
+
+def resolve_motion_load_indices(graph: Dict[str, Any]) -> Dict[str, Any]:
+    """Give Load Latent a literal for IS_CHANGED, which receives None for links.
+
+    Leave dynamic or invalid inputs wired for normal ComfyUI validation and execution.
     """
     resolved = graph
     for key, entry in graph.items():
         if not isinstance(entry, dict) or entry.get("class_type") != "MiniMaxH3MotionContextLoadLatent":
             continue
-        inputs = entry.get("inputs")
-        link = inputs.get("clip_index") if isinstance(inputs, dict) else None
-        if not isinstance(link, list) or len(link) != 2 or not isinstance(link[0], str) or type(link[1]) is not int or link[1] != 1:
-            continue
-        source = graph.get(link[0])
-        if not isinstance(source, dict) or source.get("class_type") != MOTION_CLIP_INDEX_ID:
-            continue
-        controls = source.get("inputs")
-        if not isinstance(controls, dict) or controls.keys() != {"clip_number"}:
-            continue
         try:
-            _, previous = motion_clip_indices(controls["clip_number"])
+            loader = _motion_load_entry(graph, entry)
         except ValueError:
+            continue
+        if loader is entry:
             continue
         if resolved is graph:
             resolved = graph.copy()
-        resolved[key] = {**entry, "inputs": {**inputs, "clip_index": previous}}
+        resolved[key] = loader
     return resolved
 
 
@@ -1168,9 +1345,7 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
     allowed = {
         WORKBENCH_ID,
         "ArisuMiniMaxH3ResourceStudio",
-        "ArisuMiniMaxH3VideoSettings",
-        "ArisuMiniMaxH3VideoSettingsUpscale",
-        MOTION_CLIP_INDEX_ID,
+        *VIDEO_SETTINGS_IDS,
         "MiniMaxH3MotionContextLoadLatent",
         "VAELoader",
         "PrimitiveNode",
@@ -1213,7 +1388,7 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
         "context_latent": {"MiniMaxH3MotionContextLoadLatent"},
         "vae": {"VAELoader"},
         "resources": {"ArisuMiniMaxH3ResourceStudio"},
-        "video_settings": {"ArisuMiniMaxH3VideoSettings", "ArisuMiniMaxH3VideoSettingsUpscale"},
+        "video_settings": set(VIDEO_SETTINGS_IDS),
     }
     root = copy.deepcopy(root)
     inputs = root.get("inputs", {})
@@ -1243,6 +1418,10 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
             raise ValueError("unsupported preparation dependency")
         if key != node_id and entry["class_type"] == WORKBENCH_ID:
             raise ValueError("nested workbench dependency")
+        # Freeze only a reachable loader before traversing its dependencies.
+        # Integer producers never need permission to execute in the private queue.
+        if entry["class_type"] == "MiniMaxH3MotionContextLoadLatent":
+            entry = _motion_load_entry(prompt, entry)
         visiting.add(key)
         for value in entry["inputs"].values():
             if isinstance(value, list):
@@ -1250,8 +1429,6 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
         visiting.remove(key)
         selected[key] = copy.deepcopy(entry)
 
-    # Workbench submits its private graph directly, bypassing the prompt server.
-    prompt = resolve_motion_load_indices(prompt)
     visit(node_id)
     return selected
 

@@ -521,7 +521,9 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             await asyncio.sleep(0.01)
             # Enabled motion submits only the allowlisted motion dependencies.
             graph["w"]["inputs"].update(context_latent=["l", 0], vae=["v", 0])
-            graph["l"] = {"class_type": "MiniMaxH3MotionContextLoadLatent", "inputs": {"clip_index": 1, "latent_path": "context"}}
+            graph["l"] = {"class_type": "MiniMaxH3MotionContextLoadLatent", "inputs": {"clip_index": ["math", 1], "latent_path": "context"}}
+            graph["math"] = {"class_type": "ComfyMathExpression", "inputs": {"expression": "a - 1", "values.a": ["i", 0]}}
+            graph["i"] = {"class_type": "UnknownInteger", "inputs": {"value": 2}}
             graph["v"] = {"class_type": "VAELoader", "inputs": {"vae_name": "test"}}
             registered = []
             monkeypatch.setattr(workbench_routes.workbench_execution, "vae_identity", lambda job: "test-revision")
@@ -529,8 +531,15 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             response = await client.post(
                 "/arisu/workbench/generate", json={"node_id": "w", "workflow": "motion", "prompt": graph, "options": {}}
             )
+            assert response.status == 400 and "clip_index" in (await response.json())["error"]
+            assert not queued and not registered and not owner.agents.guard.locked()
+            graph["i"]["class_type"] = "PrimitiveInt"
+            response = await client.post(
+                "/arisu/workbench/generate", json={"node_id": "w", "workflow": "motion", "prompt": graph, "options": {}}
+            )
             assert response.status == 202 and (await response.json())["prompt_id"]
             assert len(queued) == 1 and set(queued[0][2]) == {"w", "l", "v"}
+            assert queued[0][2]["l"]["inputs"]["clip_index"] == 1
             assert registered[0][2] is queued[0][2]
             await asyncio.sleep(0.01)
             # Queue tracking cannot mistake a running video for completion of this job.
