@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Set one clip number in MiniMax H3 Motion Context Clip Index to load the previous clip and save the current one.
+
 ### Fixed
 
 - Show why Grok generation failed in Prompt Workbench and Director Workbench. Activity includes the HTTP status and recognized error code when available, and distinguishes unrecognized errors from missing details.

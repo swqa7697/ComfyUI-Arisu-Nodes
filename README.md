@@ -125,6 +125,7 @@ Click a node name for its full reference, also available through the node's righ
 | [MiniMax H3 Video Settings](web/docs/ArisuMiniMaxH3VideoSettings/en.md)                     | Set canvas size, aspect ratio, and duration in one bundle.                    |
 | [MiniMax H3 Video Settings (Upscale)](web/docs/ArisuMiniMaxH3VideoSettingsUpscale/en.md)    | Include a target size for latent upscaling.                                   |
 | [MiniMax H3 Unpack Video Settings](web/docs/ArisuMiniMaxH3UnpackVideoSettings/en.md)       | Extract individual settings, including frame count, from a Director or Video Settings bundle. |
+| [MiniMax H3 Motion Context Clip Index](web/docs/ArisuMiniMaxH3MotionContextClipIndex/en.md) | Set one clip number to load the previous clip and save the current one. |
 | [MiniMax H3 SelfLift Progressive Sampler](web/docs/ArisuMiniMaxH3SelfLiftProgressiveSampler/en.md) | Generate video and audio with progressive video upscaling. |
 
 ## Acknowledgments

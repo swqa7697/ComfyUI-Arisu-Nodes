@@ -817,6 +817,59 @@ def unpack_video_settings(settings: VideoSettings) -> Tuple[int, int, int, str, 
     )
 
 
+MOTION_CLIP_INDEX_ID = "ArisuMiniMaxH3MotionContextClipIndex"
+MAX_MOTION_CLIP = 9999
+
+
+def motion_clip_indices(clip_number: int) -> Tuple[int, int]:
+    """Return the Save Latent and Load Latent indices for a Motion Context clip.
+
+    Args:
+        clip_number: The clip to generate, starting at one.
+
+    Returns:
+        The current slot and the preceding slot. Load slot zero starts a new chain.
+
+    Raises:
+        ValueError: The clip number is outside the numbered slots of Save Latent.
+    """
+    if type(clip_number) is not int or not 1 <= clip_number <= MAX_MOTION_CLIP:
+        raise ValueError(f"clip_number must be an integer from 1 to {MAX_MOTION_CLIP}")
+    return clip_number, clip_number - 1
+
+
+def resolve_motion_load_indices(graph: Dict[str, Any]) -> Dict[str, Any]:
+    """Give Load Latent its literal index for the executor's file cache check.
+
+    ComfyUI passes None for links to IS_CHANGED, but Motion Context converts
+    clip_index to int before it checks the file. Resolve only a direct wire
+    from a fixed Clip Index. Keep the workflow, other consumers and invalid
+    inputs intact so normal validation still applies.
+    """
+    resolved = graph
+    for key, entry in graph.items():
+        if not isinstance(entry, dict) or entry.get("class_type") != "MiniMaxH3MotionContextLoadLatent":
+            continue
+        inputs = entry.get("inputs")
+        link = inputs.get("clip_index") if isinstance(inputs, dict) else None
+        if not isinstance(link, list) or len(link) != 2 or not isinstance(link[0], str) or type(link[1]) is not int or link[1] != 1:
+            continue
+        source = graph.get(link[0])
+        if not isinstance(source, dict) or source.get("class_type") != MOTION_CLIP_INDEX_ID:
+            continue
+        controls = source.get("inputs")
+        if not isinstance(controls, dict) or controls.keys() != {"clip_number"}:
+            continue
+        try:
+            _, previous = motion_clip_indices(controls["clip_number"])
+        except ValueError:
+            continue
+        if resolved is graph:
+            resolved = graph.copy()
+        resolved[key] = {**entry, "inputs": {**inputs, "clip_index": previous}}
+    return resolved
+
+
 @dataclass(frozen=True)
 class Resource:
     """Immutable source description; locations are relative and never capabilities."""
@@ -1117,6 +1170,7 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
         "ArisuMiniMaxH3ResourceStudio",
         "ArisuMiniMaxH3VideoSettings",
         "ArisuMiniMaxH3VideoSettingsUpscale",
+        MOTION_CLIP_INDEX_ID,
         "MiniMaxH3MotionContextLoadLatent",
         "VAELoader",
         "PrimitiveNode",
@@ -1196,6 +1250,8 @@ def preparation_graph(prompt: Any, node_id: str, motion_enabled: bool = True) ->
         visiting.remove(key)
         selected[key] = copy.deepcopy(entry)
 
+    # Workbench submits its private graph directly, bypassing the prompt server.
+    prompt = resolve_motion_load_indices(prompt)
     visit(node_id)
     return selected
 

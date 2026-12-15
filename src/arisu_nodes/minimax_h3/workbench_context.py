@@ -6,7 +6,15 @@ import math
 from typing import Any, Dict, Tuple
 
 from ..common.core import join_path
-from .core import ASPECT_RATIO_LABELS, VideoSettings, canvas_from_megapixels, frames_for_duration, scaled_canvas
+from .core import (
+    ASPECT_RATIO_LABELS,
+    MOTION_CLIP_INDEX_ID,
+    VideoSettings,
+    canvas_from_megapixels,
+    frames_for_duration,
+    motion_clip_indices,
+    scaled_canvas,
+)
 from .media import build_bundle
 
 
@@ -42,6 +50,8 @@ def context_inputs(
                 result = (inputs.get("delimiter", "").join((inputs["string_a"], inputs["string_b"])),)
             elif kind == "ArisuPathBuilder":
                 result = (join_path([inputs.get("segment_" + str(i), "") for i in range(1, 17)]),)
+            elif kind == MOTION_CLIP_INDEX_ID:
+                result = motion_clip_indices(inputs.get("clip_number"))
             elif kind in ("ArisuMiniMaxH3VideoSettings", "ArisuMiniMaxH3VideoSettingsUpscale"):
                 for name, low, high in (("megapixels", 0.1, 16), ("duration", 0.2, 150), ("upscale_factor", 1, 8)):
                     if name == "upscale_factor" and not kind.endswith("Upscale"):
