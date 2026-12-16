@@ -1,0 +1,49 @@
+{
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "description": "Repository boundaries, intentional exceptions, media authorization, workflow state and release requirements."
+    },
+    {
+      "path": "README.md",
+      "description": "Supported installations, server settings, optional agent setup and the public node list.",
+      "scope": ["__init__.py", "pyproject.toml", "src/arisu_nodes/*/nodes.py", "src/arisu_nodes/common/paths.py", "example_workflows/**"]
+    },
+    {
+      "path": "web/docs/ArisuLoadImage/en.md",
+      "description": "Trusted workflow restoration, root selection, image format restrictions and preview behavior.",
+      "scope": ["src/arisu_nodes/common/routes.py", "web/js/common/load_image.js", "web/js/common/selection_context.js"]
+    },
+    {
+      "path": "web/docs/ArisuMiniMaxH3HybridToVideo/en.md",
+      "description": "Bundle ownership, tag numbering, conditioning order and reference timing.",
+      "scope": ["src/arisu_nodes/minimax_h3/nodes.py", "src/arisu_nodes/minimax_h3/media.py", "web/js/minimax_h3/settings_broadcast.js"]
+    },
+    {
+      "path": "web/docs/ArisuMiniMaxH3SelfLiftProgressiveSampler/en.md",
+      "description": "Sampling stages, tiling, masks and Motion Context integration.",
+      "scope": ["src/arisu_nodes/minimax_h3/selflift*.py", "web/js/minimax_h3/selflift.js"]
+    },
+    {
+      "path": "web/docs/ArisuMiniMaxH3PromptWorkbench/en.md",
+      "description": "Generate and Apply semantics, supported clip index sources, preparation and agent output constraints.",
+      "scope": [
+        "src/arisu_nodes/minimax_h3/workbench*.py",
+        "src/arisu_nodes/minimax_h3/agent_docker.py",
+        "web/js/minimax_h3/prompt_workbench.js",
+        "web/js/minimax_h3/workbench_sessions.js",
+        "assets/prompt_workbench/**"
+      ]
+    },
+    {
+      "path": "web/docs/ArisuMiniMaxH3DirectorWorkbench/en.md",
+      "description": "Plan and draft lifetimes, render wiring, delivered frame counts and requirements to resume a sequence.",
+      "scope": ["src/arisu_nodes/minimax_h3/director*.py", "web/js/minimax_h3/director*.js"]
+    },
+    {
+      "path": "web/docs/ArisuAssembleVideo/en.md",
+      "description": "Take identity, join and export behavior, deletion scope and rebinding imported edits.",
+      "scope": ["src/arisu_nodes/common/video*.py", "web/js/common/assembl*.js", "web/js/common/take_sources.js"]
+    }
+  ]
+}
