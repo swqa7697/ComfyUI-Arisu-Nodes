@@ -1,6 +1,6 @@
 ---
 name: ui-optimize
-description: Improve existing ComfyUI-Arisu-Nodes panels through real-browser inspection and verification. Use for layout, accessibility, interaction or motion polish, and screenshot-driven usability improvements.
+description: "Improve ComfyUI-Arisu-Nodes panels with local UI skill discovery, real-browser before/after comparisons and interaction checks. Use for responsive layout, accessibility, interaction, motion or screenshot-driven usability improvements."
 ---
 
 # Optimize the ComfyUI frontend
@@ -12,16 +12,22 @@ Read the [optional browser lane instructions](../../../AGENTS.md#optional-browse
 and the [owning journeys](../../../tests/browser/test_panels.py). Render the shipped extension
 in the real ComfyUI frontend using the existing fixture host.
 
-## Choose design and motion companions
+## Discover design and motion companions on every run
 
-Look up companions in the current agent's skill catalog. Announce each exact canonical
-name before use, read the instructions at the catalog location, and load references for
-the specific interaction. Use `emil-design-eng` for design and interaction polish when
-available, including its Before/After/Why table for a UI code review. Select further
-companions according to the observed problem and their invocation policies.
+Before choosing changes, search the current catalog and inspect local UI skills under
+`~/.agents/skills` when present. Search descriptions for design, accessibility,
+responsive layout, testing, input and motion guidance beyond the examples below.
+Check frontmatter and invocation metadata. Respect user exclusions and explicit-only
+settings such as `disable-model-invocation` or `allow_implicit_invocation: false`.
+
+Select only relevant, permitted companions. Announce each exact canonical name,
+including any plugin namespace, before use. Read the selected instructions at the
+catalog paths. Do not install, fetch or copy companions. If none are available,
+report the limitation briefly and continue with the browser procedure below.
 
 | Companion | Use in this checkout |
 | --- | --- |
+| `emil-design-eng` | Use for hierarchy, spacing, interaction and visual feedback. Include a Before/After/Why table for UI code review. |
 | `find-animation-opportunities` | Assess the target during baseline inspection, even when motion was not explicitly requested. Record justified candidates and why others were rejected. |
 | `animate` | Assess a concrete candidate if discovery is unavailable, or implement a justified transition with interruption, exit and reduced-motion behavior. |
 | `remove-animations` | Remove distracting or slow motion and check visibility, focus and cleanup after removal. |
@@ -33,9 +39,8 @@ companions according to the observed problem and their invocation policies.
 | `break-ui` | Exercise contract-bounded worst-case data for a dedicated stress assessment. Keep diagnostic controls in the development fixture. |
 
 Honor explicit-only policies, including those for `prototype` and `pick-ui-library`.
-If a companion is unavailable, continue with the real-browser workflow. Keep discovery
-and audit passes read-only. For an improvement request, carry justified findings through
-implementation and verification. For an assessment request, deliver the findings.
+Keep discovery and audit passes read-only. For an improvement request, carry justified
+findings through implementation and verification. For an assessment, report the findings.
 
 Evaluate motion by frequency, purpose, speed and function. An occasional dialog opening
 may benefit from visual continuity. Canvas dragging, keyboard commands and frequent
@@ -45,50 +50,60 @@ useful reduced-motion feedback. If no candidate improves the scoped task, record
 
 ## Establish the target and baseline
 
-- Inspect the requested panel's shipped scripts, owning web regression, and browser journey.
-  Start with the user's reported problem; if no panel is specified, inspect Resource Studio
-  and Prompt Workbench and prioritize the clearest observed usability problems.
+- Start with the reported problem. Without a named panel, inspect Resource Studio
+  and Prompt Workbench first. Trace `WEB_DIRECTORY` in `__init__.py` through the
+  relevant `app.registerExtension` hook to the widget, state owner, owning
+  `tests/web/` regression and browser fixture. Reuse `web/js/common/theme.js`,
+  `dom.js` and existing widgets. Keep `common` independent of `minimax_h3`.
 - Preserve the existing ComfyUI design language and default appearance. Do not add a theme
   matrix, adopt a new design system, or redesign unrelated panels without that scope.
 - Run `make browser-install` once at the beginning of a new optimization task to refresh the
-  latest stable frontend. Keep that installed version throughout the comparison loop; do not
-  pin or downgrade it to make tests pass. Record the version from the generated diagnostics.
-- Capture a fresh baseline using the relevant journey:
+  latest stable frontend in `.misc/browser/env/`. Keep that version throughout
+  the comparisons. Never pin or downgrade to make tests pass.
 
-  ```bash
-  make test-browser ARGS="-k resource_studio"
-  make test-browser ARGS="-k prompt_workbench"
-  ```
+Choose the matching journey in `tests/browser/test_panels.py` for a fresh baseline.
+Source paths in the table are relative to `web/js/`.
 
-  Use `make test-browser` for both. The journeys cover 1440×900 and 1024×768 with Nodes 2.0
-  disabled. `make inspect-browser` is optional for interactive exploration on a desktop;
-  headless Chromium and saved PNGs are sufficient for the automated loop.
-- Inspect the actual PNGs in `.misc/browser/results/{studio,workbench}-{1440,1024}/` with an
-  available image-viewing tool. Read `diagnostics.json` and use `trace.zip` when an interaction
-  or layout failure needs explanation. Do not claim visual inspection from DOM text alone.
+| Panel and source | Browser command | Result directory prefix |
+| --- | --- | --- |
+| Resource Studio (`minimax_h3/resource_studio.js`), native nodes and layers | `make test-browser ARGS="-k resource_studio"` | `studio-` |
+| Load Image and previews (`common/load_image.js`, `common/preview_save_image.js`) | `make test-browser ARGS="-k resource_studio"` | `image-previews-` |
+| Prompt and Director (`minimax_h3/prompt_workbench.js`, `minimax_h3/director_workbench.js`), Assemble Video (`common/assemble_video.js`) | `make test-browser ARGS="-k prompt_workbench"` | `workbench-` |
+
+Use `make test-browser` for both journeys. The loopback fixture uses synthetic
+APIs and media with Nodes 2.0 disabled. Use `make inspect-browser` for optional
+desktop exploration. Keep the same Chromium, fixture, zoom, pixel ratio, theme,
+locale and state at 1440×900 and 1024×768. Retain the 390×620 Director dialog
+check when relevant.
+
+- Open the actual PNGs in `.misc/browser/results/<prefix><width>/`, for example
+  `.misc/browser/results/image-previews-1024/`. Read `diagnostics.json` and inspect
+  `trace.zip` to investigate failures. DOM text alone cannot establish appearance.
 - Before rerunning, copy the relevant baseline screenshots and diagnostics to a fresh
-  `.misc/browser/reviews/<task>/before/` directory: scenario outputs are replaced on each run.
+  `.misc/browser/reviews/<task>/before/` directory. Each run replaces scenario outputs.
   Save matching final captures in `after/`. Record the revision, relevant local edits,
   commands, viewports and browser/frontend versions alongside sanitized diagnostics.
   Keep subsequent comparison copies under that same task directory, logs under
   `.misc/browser/logs/`, and temporary scripts under `.misc/browser/scratch/`. Create no files
-  directly in `.misc/` and no tracked screenshot baselines or review reports. Use `/tmp` for
-  unrelated disposable scratchpads. `.tmp/` is developer-managed; agents must not write there.
+  directly in `.misc/` and no tracked screenshot baselines or review reports. Follow
+  session rules for disposable files and leave `.tmp/` untouched.
 
-## Repeat: inspect → change → render → compare
+## Inspect, change, render and compare
 
-1. Identify a small, concrete improvement from the baseline. State the problem and the
-   observable result that would resolve it: for example, labels remain readable after a node
-   resize, primary actions remain reachable, or dialog controls fit without horizontal clipping.
-2. Check the states relevant to that problem: empty/populated content, long labels and text,
+1. Set an observable goal based on the baseline. A node resize might need to keep
+   labels readable, primary actions reachable or dialog controls free of clipping.
+2. Check relevant states including empty and populated content, long labels and text,
    loading/error/unavailable states, crop/clip or review/settings dialogs, and canvas zoom and
    node resizing. Judge hierarchy, spacing, alignment, text contrast, control density, focus,
-   keyboard access, scrolling, and whether the next action is clear. Avoid decorative changes
-   without a usability benefit.
+   keyboard access, scrolling, and whether the next action is clear. Check Escape,
+   focus containment and return, touch targets and keyboard alternatives to drag.
 3. Make a focused change in the shipped frontend. Preserve workflow values, undo behavior,
-   selection provenance, path authorization, and async cancellation. Keep test-only helpers out
-   of `web/`; do not alter server behavior merely to simplify a visual change.
-4. Run the affected browser journey and relevant existing web regression. Reuse or extend the
+   selection provenance, path authorization, and async cancellation. Preserve
+   LiteGraph hook receivers, return values and vetoes. Check `selection_context.js`
+   for media restoration and `workbench_sessions.js` for job and draft lifetimes.
+   ComfyUI loads every shipped JS module. Keep test helpers out of `web/`.
+4. Run the affected browser journey and `make test-web ARGS="--test-name-pattern=name"`
+   with a matching scenario name. Confirm the test ran. Reuse or extend the
    owning scenario according to the repository's test-growth ladder. For an uncovered UI,
    extend the real-frontend fixture/journey enough to exercise it before claiming improvement.
    Keep fixtures faithful to actual route and schema contracts, with synthetic data only.
@@ -98,13 +113,13 @@ useful reduced-motion feedback. If no candidate improves the scoped task, record
    Playwright's `page.emulate_media(reduced_motion="no-preference")`. Use a recording or
    performance trace for timing or smoothness claims. Record any unverified device behavior.
 6. Open the new screenshots at both viewport sizes and compare the same state with the saved
-   baseline. Verify interactions through real browser mouse/keyboard input, not only programmatic
-   state changes. Check that the intended improvement occurred without displaced controls,
-   clipped content, broken media, lost focus, or new console errors. Preserve useful comparison
+   baseline. Verify interactions through real browser mouse and keyboard input,
+   including repeated input. Check for displaced controls, clipped content, broken
+   media, lost focus or new console errors. Preserve useful comparison
    screenshots under `.misc/browser/reviews/<task>/` before the next run.
 7. Keep the change only if the evidence supports it. Otherwise revise or undo that batch while
    preserving unrelated user work. Continue until the requested problems are resolved and the
-   affected states remain usable; stop speculative polishing once those criteria are met.
+   affected states remain usable. Stop polishing once those criteria are met.
 
 A green test does not prove good appearance. A screenshot does not prove an interaction works.
 Use both. Do not weaken layout assertions, hide errors, shrink the viewport coverage, or remove
@@ -113,18 +128,20 @@ fixture from a defect in the shipped UI. Do not add diagnostic exceptions to con
 
 ## Finish with evidence
 
-Run `make tidy`, then `make lint test`, the full `make test-browser`, `make test-count`, and
-`make build`. Run `make test-comfyui` when schema, Python integration, or frontend imports change,
+For implementation work, run `make tidy`, then `make lint test`, the full
+`make test-browser`, `make test-count` and `make build`. Check `.agents/comfyui-env.md`
+and `make comfyui-path` before install-dependent checks. Use the read-only
+`make test-comfyui` wrapper when schema, Python integration or frontend imports change
 and before requesting a manual live-install E2E, as required by the project rules. After any
 final rendering change, inspect freshly regenerated screenshots again. Update user-facing help
-or README only when behavior or usage changes; document user-visible changes under Unreleased.
+or README only as needed under AGENTS.md. Record user-visible changes under Unreleased.
 
-Report the visible improvements, the outcome of the motion assessment, checks run, browser
+Report Before/After/Why, the selected companions, the motion decision, checks run, browser
 and frontend versions, and remaining limitations. Link directly to representative before/after
 PNGs using the session's screenshot-access guidance. If browser setup or image viewing is unavailable, complete
-independent work and report that visual verification is blocked; do not substitute mock renders
-or claim the UI is verified. Do not loop on the same environmental failure without new evidence.
+independent work and report the gap in visual verification. Do not substitute mock renders
+or claim the UI is verified. Clean up owned previews when no longer needed.
 
-The browser host uses fake APIs: it does not establish live backend, model, or agent correctness.
-Keep the live ComfyUI install untouched; never restart it, run generation against a real account,
-or use it as an asset/output destination. Follow the repository's Git authorization rules.
+The fixture cannot establish live backend, model or agent correctness. Never restart the
+live service, use the live installation as a destination or generate with a real account.
+A UI polish request alone grants no permission to stage, commit, push or publish.
