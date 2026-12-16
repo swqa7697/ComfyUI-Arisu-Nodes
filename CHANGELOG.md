@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-15
+
 ### Added
 
 - Set one clip number in MiniMax H3 Motion Context Clip Index to load the previous clip and save the current one.
