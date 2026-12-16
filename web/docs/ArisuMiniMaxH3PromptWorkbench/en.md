@@ -145,7 +145,9 @@ exceeding the 16 MiB operation output budget stops the operation with an error.
 Codex and Grok show specific failure messages and expandable result details in Activity.
 Expand **Grok result details** to check the failure category, HTTP status and recognized error code
 when available. Workbench hides raw error messages because they may include private inputs.
-If Grok gives no specific cause, try generating again.
+For HTTP 403, check `reason`. A value of `permission` means Workbench could not identify why Grok denied the request.
+If Grok reports `content_policy`, review the brief, reference media and writing skill.
+For `subscription` or `model_access`, check whether your plan includes the selected model.
 When Codex reconnects or switches to HTTPS, Activity shows its progress and the same
 generation continues.
 

@@ -23,6 +23,8 @@ PROMPT_LIMIT = 384 * 1024 * 1024
 ERROR_CODES = {
     "invalid_api_key": "auth",
     "permission_denied": "permission",
+    "permission-denied": "permission",
+    "content_policy_violation": "content_policy",
     "insufficient_quota": "usage_limit",
     "rate_limit_exceeded": "rate_limit",
     "context_length_exceeded": "token_limit",
@@ -46,7 +48,23 @@ HTTP_FAILURES = {
     429: "rate_limit",
     504: "timeout",
 }
+# Grok wraps several different refusals in the same 403 permission-denied
+# envelope. Only the reported detail can distinguish them, even after tool use.
+DENIAL_PHRASES = {
+    "content_policy": ("content violates usage guidelines", "failed check: safety_check_type_"),
+    "refusal": ("i can't help with that request", "the model refused to continue"),
+    "subscription": ("requires a grok subscription",),
+    "model_access": (
+        "does not have access to model",
+        "does not have access to the model",
+        "doesn't have access to model",
+        "doesn't have access to the model",
+    ),
+    "auth": ("unauthenticated:bad-credentials", "oauth2 access token could not be validated"),
+    "usage_limit": ("used all available credits", "reached its monthly spending limit"),
+}
 ERROR_PHRASES = {
+    **DENIAL_PHRASES,
     "permission": ("permission denied", "access denied", "forbidden"),
     "model_not_found": ("model not found", "model does not exist"),
     "request_size": ("payload too large", "request too large", "request entity too large"),
@@ -370,16 +388,22 @@ def _execution_error(value: Dict[str, Any]) -> ProviderResultError:
         elif isinstance(item, dict):
             status = status or _http_status(item)
             keys = ("code", "error_code", "message", "detail")
-            for key in keys if item is value else (*keys, "type"):
+            for key in keys if item is value else (*keys, "type", "error"):
                 field = item.get(key)
                 if isinstance(field, str):
                     messages.append(field[:2048])
-    detail = "\n".join(messages).strip().lower()
+    detail = "\n".join(messages).strip().lower().replace("’", "'")
     if status is None:
         match = re.search(r"\b(?:http(?:/[0-9.]+)?(?: error)?|status(?: code)?|api error|error code)[:= \t]+([45][0-9]{2})\b", detail)
         if match:
             status = int(match[1])
-    code = next((word for word in re.findall(r"\w+", detail) if word in ERROR_CODES), "")
+    # A permission-denied wrapper can precede a more specific provider code.
+    code = ""
+    for word in re.findall(r"[\w-]+", detail):
+        if word in ERROR_CODES:
+            code = word
+            if ERROR_CODES[word] != "permission":
+                break
     reason = failure_reason(value, detail)
     # A per-minute token limit is a rate limit, not a context window limit.
     if (status == 429 or code == "rate_limit_exceeded") and reason == "token_limit":
@@ -391,11 +415,12 @@ def _execution_error(value: Dict[str, Any]) -> ProviderResultError:
             reason = HTTP_FAILURES.get(status, "unavailable" if status >= 500 else "http_error")
         elif not detail:
             reason = "no_details"
-        else:
-            for category, markers in ERROR_PHRASES.items():
-                if any(marker in detail for marker in markers):
-                    reason = category
-                    break
+    if reason in ("permission", "execution"):
+        phrases = DENIAL_PHRASES if reason == "permission" else ERROR_PHRASES
+        for category, markers in phrases.items():
+            if any(marker in detail for marker in markers):
+                reason = category
+                break
     return ProviderResultError(reason, http_status=status, error_code=code)
 
 

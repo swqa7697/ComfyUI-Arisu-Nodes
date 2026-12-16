@@ -45,7 +45,10 @@ PROVIDER_FAILURES = {
 }
 GROK_FAILURES = {
     **PROVIDER_FAILURES,
-    "permission": "{provider} denied access. Check that your account can use the selected model.",
+    "permission": "{provider} denied access to this request. Workbench could not identify the specific restriction.",
+    "content_policy": "{provider} blocked this request under its content policy. Review the brief, attached media and skill text.",
+    "subscription": "The selected model requires a Grok subscription. Check your plan or select another model.",
+    "model_access": "{provider} reported that your account cannot use the selected model. Select a model available to your account.",
     "model_not_found": "{provider} could not find the selected model. Refresh the model list and select an available model.",
     "bad_request": "{provider} rejected the request. Check the model settings and attached media.",
     "request_size": "{provider} rejected the request because it was too large. Shorten the brief or reduce the attached media.",

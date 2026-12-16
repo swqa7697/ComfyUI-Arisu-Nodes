@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Load the same Motion Context clip for rendering and Prompt Workbench when an integer constant, a reroute or a basic Math Expression supplies the index.
-- Show why Grok generation failed in Prompt Workbench and Director Workbench. Activity includes the HTTP status and recognized error code when available, and distinguishes unrecognized errors from missing details.
+- Show why Grok generation failed in Prompt Workbench and Director Workbench. Activity includes the HTTP status and recognized error code when available and distinguishes unrecognized errors from missing details. For HTTP 403, Workbench identifies content, subscription or model restrictions only when Grok reports them.
 - Show render progress and highlight running nodes when Director Workbench renders a segment or a sequence. Each completed segment updates the preview on its Save Video Segment node.
 - Spell out “minutes” in the Target Film Runtime label in Director Workbench.
 

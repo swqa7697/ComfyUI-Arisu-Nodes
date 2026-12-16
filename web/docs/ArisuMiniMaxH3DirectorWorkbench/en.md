@@ -22,6 +22,8 @@ If Director reports an outdated agent image, open **Agent settings**, select the
 
 If Grok fails during planning or refinement, open **Generation Results → Activity** and expand **Grok result details**. Check the failure category, HTTP status and recognized error code when available. Workbench hides raw error messages to protect private inputs.
 
+For HTTP 403, check `reason`. A value of `permission` means Workbench could not identify why Grok denied the request. If Grok reports `content_policy`, review the film brief, segment instructions, assets and writing skill. For `subscription` or `model_access`, check whether your plan includes the selected model.
+
 For longer briefs and plans, open **Agent settings → Grok Build → Context window (tokens)**.
 Keep **Model default** or choose a larger window offered by the selected model.
 This setting applies to both film planning and segment refinement.

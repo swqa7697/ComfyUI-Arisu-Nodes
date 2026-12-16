@@ -205,7 +205,10 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
             ("codex", "ARISU_CODEX_ERROR connection", "(?i)connect"),
             ("codex", "ARISU_CODEX_ERROR private-unknown", "(?i)execution fail"),
             ("grok", "ARISU_GROK_ERROR rate_limit", "rate-limited"),
-            ("grok", "ARISU_GROK_ERROR permission", "denied access"),
+            ("grok", "ARISU_GROK_ERROR permission", "denied access.*could not identify"),
+            ("grok", "ARISU_GROK_ERROR content_policy", "content policy"),
+            ("grok", "ARISU_GROK_ERROR subscription", "subscription"),
+            ("grok", "ARISU_GROK_ERROR model_access", "selected model"),
             ("grok", "ARISU_GROK_ERROR request_size", "too large"),
             ("grok", "ARISU_GROK_ERROR model_not_found", "selected model"),
             ("grok", "ARISU_GROK_ERROR bad_request", "rejected the request"),
@@ -1344,6 +1347,42 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     # assistant draft. Only the classified cause and safe metadata leave the runner.
     failure = {"type": "result", "subtype": "error_during_execution", "is_error": True, "stop_reason": None, "num_turns": 2}
     draft = {"type": "assistant", "message": {"content": [{"type": "text", "text": result["result"]}]}}
+
+    def failure_details(fields: Dict[str, Any], expected: str) -> Dict[str, Any]:
+        wire = "\n".join(json.dumps(item) for item in (init, draft, {**failure, **fields}))
+        monkeypatch.setattr(grok_provider, "command", lambda *args: [sys.executable, "-c", "print(" + repr(wire) + ")"])
+        with pytest.raises(runner.ProviderResultError) as rejected:
+            runner.generate("grok", {"model": "test"})
+        output = capsys.readouterr().out
+        assert str(rejected.value) == expected, fields
+        assert "private-" not in output and "ARISU_RESULT " not in output
+        entry = json.loads(output.splitlines()[-1].removeprefix("ARISU_ACTIVITY "))["entries"][0]
+        summary = json.loads(entry["details"])
+        assert entry["kind"] == "details" and summary["num_turns"] == fields.get("num_turns", 2) and summary["reason"] == expected
+        if "errors" in fields:
+            assert summary["error_count"] == len(fields["errors"])
+        return summary
+
+    # Grok 1.0.112 embeds a JSON diagnostic inside an errors[] string. The
+    # same status and turn count can accompany very different restrictions.
+    for detail, expected in (
+        ("Request failed (HTTP 403).", "permission"),
+        ("permission-denied: private-unrecognized", "permission"),
+        ("permission-denied: Content violates usage guidelines. Failed check: SAFETY_CHECK_TYPE_private-check", "content_policy"),
+        ("permission-denied: I can't help with that request.", "refusal"),
+        ("permission-denied: The model 'private-model' requires a Grok subscription.", "subscription"),
+        ("unauthenticated:bad-credentials: The OAuth2 access token could not be validated.", "auth"),
+        ("permission-denied: Your team private-team has used all available credits.", "usage_limit"),
+    ):
+        message = "API error (status 403 Forbidden): " + detail
+        error = "Internal error: " + json.dumps({"message": message, "http_status": 403}, indent=2)
+        summary = failure_details({"num_turns": 4, "errors": [error]}, expected)
+        assert summary["http_status"] == 403
+        assert summary.get("error_code") == ("permission-denied" if detail.startswith("permission-denied:") else None)
+
+    error = {"status": 403, "code": "permission-denied", "error_code": "content_policy_violation"}
+    assert failure_details({"errors": [error]}, "content_policy")["error_code"] == "content_policy_violation"
+
     for fields, expected in (
         ({"subtype": "error_max_turns", "stop_reason": "cancelled"}, "turn_limit"),
         ({"subtype": "error_max_structured_output_retries"}, "structured_output"),
@@ -1363,6 +1402,11 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         ({"errors": [{"status": 429, "message": "Per-minute token limit reached for private-team"}]}, "rate_limit"),
         ({"message": "HTTP/2 413 https://private-host/input?key=private-key"}, "request_size"),
         ({"errors": ["API error: 403 Forbidden\nBearer private-secret\nARISU_RESULT private-result"]}, "permission"),
+        (
+            {"error": {"status": 403, "code": "permission_denied", "error": "Team private-team doesn’t have access to the model"}},
+            "model_access",
+        ),
+        ({"errors": ["Content violates usage guidelines."]}, "content_policy"),
         ({"errors": ["status code: 502 from private-host"]}, "unavailable"),
         ({"errors": ["HTTP 409 for /private-file"]}, "http_error"),
         ({"errors": ["read ECONNRESET at private-host"]}, "connection"),
@@ -1375,18 +1419,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
             "execution",
         ),
     ):
-        wire = "\n".join(json.dumps(item) for item in (init, draft, {**failure, **fields}))
-        monkeypatch.setattr(grok_provider, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
-        with pytest.raises(runner.ProviderResultError) as rejected:
-            runner.generate("grok", {"model": "test"})
-        output = capsys.readouterr().out
-        assert str(rejected.value) == expected, fields
-        assert "private-" not in output and "ARISU_RESULT " not in output
-        entry = json.loads(output.splitlines()[-1].removeprefix("ARISU_ACTIVITY "))["entries"][0]
-        summary = json.loads(entry["details"])
-        assert entry["kind"] == "details" and summary["num_turns"] == 2 and summary["reason"] == expected
-        if "errors" in fields:
-            assert summary["error_count"] == len(fields["errors"])
+        summary = failure_details(fields, expected)
         if expected == "model_not_found":
             assert summary["http_status"] == 404 and summary["error_code"] == "model_not_found"
         if expected == "request_size":
