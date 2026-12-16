@@ -604,7 +604,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     expect(brief).to_have_value("")
     requirements += "\n\nMaintain the soft morning light."
     brief.fill(requirements)
-    target = film.get_by_role("spinbutton", name="Target Film Runtime (min, optional)")
+    target = film.get_by_role("spinbutton", name="Target Film Runtime (minutes, optional)")
     pixels = film.get_by_role("spinbutton", name="Megapixels")
     expect(target).to_have_value("0.2")
     target.fill("1.5")

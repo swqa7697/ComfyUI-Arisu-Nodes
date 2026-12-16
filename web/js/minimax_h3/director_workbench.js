@@ -290,7 +290,7 @@ function filmView(ui, doc) {
             filmNumber('Megapixels', f.megapixels, { min: '0.1', max: '16', required: true }, update('megapixels')),
           ),
           ...generationRange(ui, f),
-          filmNumber('Target Film Runtime (min, optional)', minutes, { min: '0', placeholder: 'Approximate total length' }, saveTarget),
+          filmNumber('Target Film Runtime (minutes, optional)', minutes, { min: '0', placeholder: 'Approximate total length' }, saveTarget),
           ...(legacyTarget ? [legacyTarget] : []),
         ]),
         group('Planning', [
