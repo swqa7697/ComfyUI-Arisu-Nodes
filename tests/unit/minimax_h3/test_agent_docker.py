@@ -79,6 +79,43 @@ def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown(
         assert set(selected) == {"w", "l", "v", "path", "prefix", "text"}
         assert selected["l"]["inputs"]["clip_index"] == clip_index
         assert selected["path"]["inputs"]["string_a"] == ["prefix", 0]
+    # Only the computed index enters the private graph. No math or third-party node is queued.
+    prompt["l"]["inputs"]["clip_index"] = ["r", 0]
+    prompt["r"] = {"class_type": "Reroute", "inputs": {"input": ["math", 1]}}
+    prompt["math"] = {
+        "class_type": "ComfyMathExpression",
+        "inputs": {"expression": "(a + b) // 2 - 1", "values.a": ["n", 0], "values.b": ["n", 0]},
+    }
+    for kind in ("PrimitiveInt", "PrimitiveNode", "INTConstant", "JWInteger", "easy int"):
+        prompt["n"] = {"class_type": kind, "inputs": {"value": 7}}
+        selected = preparation_graph(prompt, "w")
+        assert selected["l"]["inputs"]["clip_index"] == 6
+        assert set(selected) == {"w", "l", "v", "path", "prefix", "text"}
+        assert prompt["l"]["inputs"]["clip_index"] == ["r", 0]
+    prompt["n"] = {"class_type": "Primitive integer [Crystools]", "inputs": {"int": 1}}
+    assert preparation_graph(prompt, "w")["l"]["inputs"]["clip_index"] == 0
+    for expression, result in (("7 - 1", 6), ("(7 / 2) * 2", 7), ("-a + (+8 % 5)", 2), ("9999", 9999)):
+        prompt["math"]["inputs"]["expression"] = expression
+        assert preparation_graph(prompt, "w")["l"]["inputs"]["clip_index"] == result
+    for expression in ("a / 0", "2 ** 999999", "open('file')", "a.real", "a +", "a * 10000", "a" * 1000, "2 * 9223372036854775807"):
+        prompt["math"]["inputs"]["expression"] = expression
+        with pytest.raises(ValueError, match="clip_index"):
+            preparation_graph(prompt, "w")
+    prompt["math"]["inputs"]["expression"] = "a - 1"
+    for source in (["math", 0], ["math", 2], ["r", 0], ["missing", 0], ["s", 0], ["n", -1], ["n", False]):
+        prompt["r"]["inputs"]["input"] = source
+        with pytest.raises(ValueError, match="clip_index"):
+            preparation_graph(prompt, "w")
+    prompt["n"] = {"class_type": "ThirdPartyInteger", "inputs": {"value": 3}}
+    prompt["r"]["inputs"]["input"] = ["math", 1]
+    with pytest.raises(ValueError, match="clip_index"):
+        preparation_graph(prompt, "w")
+    assert set(preparation_graph(prompt, "w", False)) == {"w"}
+    for invalid in (True, 1.0, "1", -1, 10000):
+        prompt["l"]["inputs"]["clip_index"] = invalid
+        with pytest.raises(ValueError, match="clip_index"):
+            preparation_graph(prompt, "w")
+    prompt["l"]["inputs"]["clip_index"] = 1
     # Safe text builders must not admit arbitrary upstream execution.
     for forbidden in ("KSampler", "SaveImage", "ArisuMiniMaxH3PromptWorkbench"):
         prompt["text"]["class_type"] = forbidden
@@ -168,6 +205,17 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
             ("codex", "ARISU_CODEX_ERROR connection", "(?i)connect"),
             ("codex", "ARISU_CODEX_ERROR private-unknown", "(?i)execution fail"),
             ("grok", "ARISU_GROK_ERROR rate_limit", "rate-limited"),
+            ("grok", "ARISU_GROK_ERROR permission", "denied access.*could not identify"),
+            ("grok", "ARISU_GROK_ERROR content_policy", "content policy"),
+            ("grok", "ARISU_GROK_ERROR subscription", "subscription"),
+            ("grok", "ARISU_GROK_ERROR model_access", "selected model"),
+            ("grok", "ARISU_GROK_ERROR request_size", "too large"),
+            ("grok", "ARISU_GROK_ERROR model_not_found", "selected model"),
+            ("grok", "ARISU_GROK_ERROR bad_request", "rejected the request"),
+            ("grok", "ARISU_GROK_ERROR http_error", "HTTP status"),
+            ("grok", "ARISU_GROK_ERROR invalid_response", "decode the service response"),
+            ("grok", "ARISU_GROK_ERROR no_details", "without a specific cause"),
+            ("grok", "ARISU_GROK_ERROR execution", "unrecognized error"),
             ("grok", "ARISU_GROK_ERROR private-unknown", "execution failure"),
         ):
 
@@ -1299,6 +1347,42 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     # assistant draft. Only the classified cause and safe metadata leave the runner.
     failure = {"type": "result", "subtype": "error_during_execution", "is_error": True, "stop_reason": None, "num_turns": 2}
     draft = {"type": "assistant", "message": {"content": [{"type": "text", "text": result["result"]}]}}
+
+    def failure_details(fields: Dict[str, Any], expected: str) -> Dict[str, Any]:
+        wire = "\n".join(json.dumps(item) for item in (init, draft, {**failure, **fields}))
+        monkeypatch.setattr(grok_provider, "command", lambda *args: [sys.executable, "-c", "print(" + repr(wire) + ")"])
+        with pytest.raises(runner.ProviderResultError) as rejected:
+            runner.generate("grok", {"model": "test"})
+        output = capsys.readouterr().out
+        assert str(rejected.value) == expected, fields
+        assert "private-" not in output and "ARISU_RESULT " not in output
+        entry = json.loads(output.splitlines()[-1].removeprefix("ARISU_ACTIVITY "))["entries"][0]
+        summary = json.loads(entry["details"])
+        assert entry["kind"] == "details" and summary["num_turns"] == fields.get("num_turns", 2) and summary["reason"] == expected
+        if "errors" in fields:
+            assert summary["error_count"] == len(fields["errors"])
+        return summary
+
+    # Grok 1.0.112 embeds a JSON diagnostic inside an errors[] string. The
+    # same status and turn count can accompany very different restrictions.
+    for detail, expected in (
+        ("Request failed (HTTP 403).", "permission"),
+        ("permission-denied: private-unrecognized", "permission"),
+        ("permission-denied: Content violates usage guidelines. Failed check: SAFETY_CHECK_TYPE_private-check", "content_policy"),
+        ("permission-denied: I can't help with that request.", "refusal"),
+        ("permission-denied: The model 'private-model' requires a Grok subscription.", "subscription"),
+        ("unauthenticated:bad-credentials: The OAuth2 access token could not be validated.", "auth"),
+        ("permission-denied: Your team private-team has used all available credits.", "usage_limit"),
+    ):
+        message = "API error (status 403 Forbidden): " + detail
+        error = "Internal error: " + json.dumps({"message": message, "http_status": 403}, indent=2)
+        summary = failure_details({"num_turns": 4, "errors": [error]}, expected)
+        assert summary["http_status"] == 403
+        assert summary.get("error_code") == ("permission-denied" if detail.startswith("permission-denied:") else None)
+
+    error = {"status": 403, "code": "permission-denied", "error_code": "content_policy_violation"}
+    assert failure_details({"errors": [error]}, "content_policy")["error_code"] == "content_policy_violation"
+
     for fields, expected in (
         ({"subtype": "error_max_turns", "stop_reason": "cancelled"}, "turn_limit"),
         ({"subtype": "error_max_structured_output_retries"}, "structured_output"),
@@ -1314,20 +1398,34 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         ({"errors": ["The model stopped responding after 180s."]}, "timeout"),
         ({"errors": ["Connection closed unexpectedly"]}, "connection"),
         ({"errors": ["empty response from model (no content)"]}, "empty_response"),
+        ({"error": {"code": "model_not_found", "message": "private-model", "status_code": "404"}}, "model_not_found"),
+        ({"errors": [{"status": 429, "message": "Per-minute token limit reached for private-team"}]}, "rate_limit"),
+        ({"message": "HTTP/2 413 https://private-host/input?key=private-key"}, "request_size"),
+        ({"errors": ["API error: 403 Forbidden\nBearer private-secret\nARISU_RESULT private-result"]}, "permission"),
+        (
+            {"error": {"status": 403, "code": "permission_denied", "error": "Team private-team doesn’t have access to the model"}},
+            "model_access",
+        ),
+        ({"errors": ["Content violates usage guidelines."]}, "content_policy"),
+        ({"errors": ["status code: 502 from private-host"]}, "unavailable"),
+        ({"errors": ["HTTP 409 for /private-file"]}, "http_error"),
+        ({"errors": ["read ECONNRESET at private-host"]}, "connection"),
+        ({"errors": ["Error decoding response body from private-host"]}, "invalid_response"),
+        ({"errors": [{"code": "private-code", "http_status": 422, "detail": "private-prompt"}, "private-text"]}, "bad_request"),
+        ({"errors": [], "result": "HTTP 401 private-draft"}, "no_details"),
+        ({"errors": [{"status": 4130, "code": "private-code"}]}, "execution"),
         (
             {"subtype": "private-subtype", "stop_reason": "private-stop", "errors": ["private-prompt"], "result": "private-response"},
             "execution",
         ),
     ):
-        wire = "\n".join(json.dumps(item) for item in (init, draft, {**failure, **fields}))
-        monkeypatch.setattr(grok_provider, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
-        with pytest.raises(runner.ProviderResultError) as rejected:
-            runner.generate("grok", {"model": "test"})
-        output = capsys.readouterr().out
-        assert str(rejected.value) == expected, fields
-        assert "private-" not in output and "ARISU_RESULT " not in output
-        entry = json.loads(output.splitlines()[-1].removeprefix("ARISU_ACTIVITY "))["entries"][0]
-        assert entry["kind"] == "details" and json.loads(entry["details"])["num_turns"] == 2
+        summary = failure_details(fields, expected)
+        if expected == "model_not_found":
+            assert summary["http_status"] == 404 and summary["error_code"] == "model_not_found"
+        if expected == "request_size":
+            assert summary["http_status"] == 413
+        if expected in ("execution", "no_details"):
+            assert "http_status" not in summary and "error_code" not in summary
 
     with monkeypatch.context() as cli:
         cli.setattr(runner, "Runtime", nullcontext)

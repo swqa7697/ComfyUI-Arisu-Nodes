@@ -1330,6 +1330,60 @@
     "essentials_category": null,
     "has_intermediate_output": false
   },
+  "ArisuMiniMaxH3MotionContextClipIndex": {
+    "input": {
+      "required": {
+        "clip_number": [
+          "INT",
+          {
+            "tooltip": "The clip to generate. Start at 1 to load no previous clip.",
+            "default": 1,
+            "socketless": true,
+            "min": 1,
+            "max": 9999,
+            "step": 1
+          }
+        ]
+      }
+    },
+    "input_order": {
+      "required": [
+        "clip_number"
+      ]
+    },
+    "is_input_list": false,
+    "output": [
+      "INT",
+      "INT"
+    ],
+    "output_is_list": [
+      false,
+      false
+    ],
+    "output_name": [
+      "save_index",
+      "load_index"
+    ],
+    "output_tooltips": [
+      "Connect to clip_index on H3 Motion Context Save Latent.",
+      "Connect to clip_index on H3 Motion Context Load Latent. Clip 1 sends 0."
+    ],
+    "output_matchtypes": null,
+    "name": "ArisuMiniMaxH3MotionContextClipIndex",
+    "display_name": "MiniMax H3 Motion Context Clip Index",
+    "description": "Set the current clip number once. Save Latent writes this clip and Load Latent reads the previous clip.",
+    "python_module": "custom_nodes.arisu",
+    "category": "Arisu Nodes/MiniMax H3",
+    "output_node": false,
+    "deprecated": false,
+    "experimental": false,
+    "dev_only": false,
+    "api_node": false,
+    "price_badge": null,
+    "search_aliases": null,
+    "essentials_category": null,
+    "has_intermediate_output": false
+  },
   "ArisuMiniMaxH3UnpackVideoSettings": {
     "input": {
       "required": {

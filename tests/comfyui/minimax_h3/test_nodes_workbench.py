@@ -18,8 +18,9 @@ from safetensors.torch import save_file
 
 from src.arisu_nodes.common.media import MediaRef, revision_for
 from src.arisu_nodes.minimax_h3 import media, nodes, workbench, workbench_execution
-from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, workbench_options
+from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, preparation_graph, workbench_options
 from src.arisu_nodes.minimax_h3.workbench import Generation, Workbench, job_context, skill_catalog
+from src.arisu_nodes.minimax_h3.workbench_context import context_inputs
 from src.arisu_nodes.minimax_h3.workbench_media import stage
 from tests.support.media import make_audio, make_av, make_video
 from tests.support.workers import assert_worker_isolated, poison_parent
@@ -69,6 +70,50 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
     assert node.check_lazy_status() == []
     assert node.execute(**inputs(context_latent=latent, vae=vae)).result == ("original prompt",)
     assert vae.calls == 0
+
+    # Generate must select the same predecessor as a normal render, including no file at clip one.
+    index_node = nodes.ArisuMiniMaxH3MotionContextClipIndex
+    for number, previous in ((1, 0), (4, 3), (9999, 9998)):
+        assert index_node.execute(number).result == (number, previous)
+        graph = {
+            "w": {"class_type": "ArisuMiniMaxH3PromptWorkbench", "inputs": {"context_latent": ["l", 0], "vae": ["v", 0]}},
+            "v": {"class_type": "VAELoader", "inputs": {}},
+            "l": {"class_type": "MiniMaxH3MotionContextLoadLatent", "inputs": {"clip_index": ["index", 1]}},
+            "index": {"class_type": "ArisuMiniMaxH3MotionContextClipIndex", "inputs": {"clip_number": number}},
+            "save": {"class_type": "MiniMaxH3MotionContextSaveLatent", "inputs": {"clip_index": ["index", 0]}},
+        }
+        preparation = preparation_graph(graph, "w")
+        assert set(preparation) == {"w", "l", "v"}
+        assert preparation["l"]["inputs"]["clip_index"] == previous
+        assert graph["l"]["inputs"]["clip_index"] == ["index", 1]
+        # Resolve a linked number before pruning so neither producer enters the queue.
+        graph["index"]["inputs"]["clip_number"] = ["n", 0]
+        graph["n"] = {"class_type": "PrimitiveInt", "inputs": {"value": number}}
+        preparation = preparation_graph(graph, "w")
+        assert set(preparation) == {"w", "l", "v"}
+        assert context_inputs(preparation, "l", {}, ("clip_index",)) == {"clip_index": previous}
+        graph["l"]["inputs"]["clip_index"] = ["index", 0]
+        assert preparation_graph(graph, "w")["l"]["inputs"]["clip_index"] == number
+    for invalid in (0, -1, 10000, True, 1.5, "1"):
+        with pytest.raises(ValueError, match="clip_number"):
+            index_node.execute(invalid)
+
+    # Integer outputs of existing CPU settings graphs stay usable as loader indices.
+    graph["settings"] = {
+        "class_type": "ArisuMiniMaxH3VideoSettings",
+        "inputs": {"aspect_ratio": "1:1 (Square)", "megapixels": 1.0, "duration": 5.0, "advertise_settings": False},
+    }
+    graph["l"]["inputs"]["clip_index"] = ["settings", 3]
+    preparation = preparation_graph(graph, "w")
+    assert context_inputs(preparation, "l", {}, ("clip_index",)) == {"clip_index": 124}
+    graph["settings"]["class_type"] = "ArisuMiniMaxH3VideoSettingsUpscale"
+    graph["factor"] = {"class_type": "PrimitiveFloat", "inputs": {"value": 2}}
+    graph["settings"]["inputs"]["upscale_factor"] = ["factor", 0]
+    graph["l"]["inputs"]["clip_index"] = ["settings", 5]
+    assert preparation_graph(graph, "w")["l"]["inputs"]["clip_index"] == 2048
+    graph["l"]["inputs"]["clip_index"] = ["settings", 4]
+    with pytest.raises(ValueError, match="clip_index"):
+        preparation_graph(graph, "w")
 
     def job(identifier: str, length: int = 22) -> Generation:
         directory = owner.temp / identifier

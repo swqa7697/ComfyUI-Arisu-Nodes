@@ -48,6 +48,8 @@ from .core import (
     FRAME_TAG_MODES,
     H3_HEADER_LIMIT,
     H3_WEIGHT_DTYPES,
+    MAX_MOTION_CLIP,
+    MOTION_CLIP_INDEX_ID,
     MOTION_WINDOWS,
     REF_IMAGE_SIZE_MODES,
     VIDEO_LATENT_CHANNELS,
@@ -67,6 +69,7 @@ from .core import (
     h3_selection,
     keyframe_canvases,
     latent_size,
+    motion_clip_indices,
     motion_tail,
     order_picture_items,
     parse_resources,
@@ -1299,6 +1302,40 @@ class ArisuMiniMaxH3UnpackVideoSettings(io.ComfyNode):
         return io.NodeOutput(*unpack_video_settings(video_settings))
 
 
+class ArisuMiniMaxH3MotionContextClipIndex(io.ComfyNode):
+    """Set both Motion Context indices from the number of the clip to generate."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        """Declare one clip number and the corresponding Save and Load indices."""
+        return io.Schema(
+            node_id=MOTION_CLIP_INDEX_ID,
+            display_name="MiniMax H3 Motion Context Clip Index",
+            category="Arisu Nodes/MiniMax H3",
+            description="Set the current clip number once. Save Latent writes this clip and Load Latent reads the previous clip.",
+            inputs=[
+                io.Int.Input(
+                    "clip_number",
+                    default=1,
+                    min=1,
+                    max=MAX_MOTION_CLIP,
+                    step=1,
+                    socketless=True,
+                    tooltip="The clip to generate. Start at 1 to load no previous clip.",
+                ),
+            ],
+            outputs=[
+                io.Int.Output("save_index", tooltip="Connect to clip_index on H3 Motion Context Save Latent."),
+                io.Int.Output("load_index", tooltip="Connect to clip_index on H3 Motion Context Load Latent. Clip 1 sends 0."),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, clip_number: int) -> io.NodeOutput:
+        """Return the current and previous clip indices for Save Latent and Load Latent."""
+        return io.NodeOutput(*motion_clip_indices(clip_number))
+
+
 def _resource_roots() -> Dict[str, str]:
     return image_roots(folder_paths.get_input_directory(), folder_paths.get_output_directory())
 
@@ -1741,5 +1778,6 @@ NODES: List[Type[io.ComfyNode]] = [
     ArisuMiniMaxH3VideoSettings,
     ArisuMiniMaxH3VideoSettingsUpscale,
     ArisuMiniMaxH3UnpackVideoSettings,
+    ArisuMiniMaxH3MotionContextClipIndex,
     ArisuMiniMaxH3SelfLiftProgressiveSampler,
 ]

@@ -237,8 +237,9 @@ def generate(agent: str, options: Dict[str, Any]):
         final = f"```{label}\n{content}{newline}```"
         print("ARISU_AUDIT " + json.dumps(records), flush=True)
         print("ARISU_RESULT " + json.dumps({"final": final}, ensure_ascii=False), flush=True)
-    except ProviderResultError:
-        print(diagnostic(event, agent, details.get("version"), agent.capitalize() + " result details", kind="details"), flush=True)
+    except ProviderResultError as error:
+        record = diagnostic(event, agent, details.get("version"), agent.capitalize() + " result details", kind="details", failure=error)
+        print(record, flush=True)
         raise
     finally:
         lines.close()

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any, Dict, Tuple
 
 from ..common.core import join_path
-from .core import ASPECT_RATIO_LABELS, VideoSettings, canvas_from_megapixels, frames_for_duration, scaled_canvas
+from .core import ASPECT_RATIO_LABELS, VIDEO_SETTINGS_IDS, video_settings_outputs
 from .media import build_bundle
 
 
@@ -42,22 +41,8 @@ def context_inputs(
                 result = (inputs.get("delimiter", "").join((inputs["string_a"], inputs["string_b"])),)
             elif kind == "ArisuPathBuilder":
                 result = (join_path([inputs.get("segment_" + str(i), "") for i in range(1, 17)]),)
-            elif kind in ("ArisuMiniMaxH3VideoSettings", "ArisuMiniMaxH3VideoSettingsUpscale"):
-                for name, low, high in (("megapixels", 0.1, 16), ("duration", 0.2, 150), ("upscale_factor", 1, 8)):
-                    if name == "upscale_factor" and not kind.endswith("Upscale"):
-                        continue
-                    number = inputs.get(name)
-                    if type(number) not in (int, float) or not math.isfinite(number) or not low <= number <= high:
-                        raise ValueError("invalid video setting: " + name)
-                width, height = canvas_from_megapixels(inputs["aspect_ratio"], inputs["megapixels"])
-                length = frames_for_duration(inputs["duration"])
-                ratio = inputs["aspect_ratio"]
-                if kind.endswith("Upscale"):
-                    factor = inputs["upscale_factor"]
-                    tw, th = scaled_canvas(width, height, factor)
-                    result = (VideoSettings(width, height, length, ratio, factor, tw, th), width, height, length, factor, tw, th, ratio)
-                else:
-                    result = (VideoSettings(width, height, length, ratio), width, height, length, ratio)
+            elif kind in VIDEO_SETTINGS_IDS:
+                result = video_settings_outputs(kind, inputs)
             elif kind == "ArisuMiniMaxH3ResourceStudio":
                 if inputs["aspect_ratio"] not in ASPECT_RATIO_LABELS:
                     raise ValueError("invalid resource aspect ratio")

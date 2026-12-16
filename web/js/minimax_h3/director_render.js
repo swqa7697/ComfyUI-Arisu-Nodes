@@ -123,6 +123,71 @@ async function request(path, init) {
   return response.json();
 }
 
+async function registerRgthreePrompt(job, graph) {
+  if (!globalThis.rgthree) return;
+  try {
+    // The progress bar retains the prompt while Director reuses its graph for later segments.
+    const prompt = { output: structuredClone(graph) };
+    const { SERVICE } = await import('../../../../rgthree/common/prompt_service.js');
+    SERVICE.getOrMakePrompt(job).setPrompt(prompt);
+    SERVICE.dispatchProgressUpdate();
+  } catch (error) {
+    console.warn('Cannot register the Director render with rgthree.', error);
+  }
+}
+
+// app.queuePrompt rebuilds the live graph. Director submits a snapshot with its own ID for
+// lost-response recovery, then registers the job with the same execution store as the Run button.
+async function submitRender(id, { output, workflow }, targets, workflowOwner) {
+  const startTime = performance.now();
+  // The extension manager is the workspace Pinia store. ComfyUI exposes no submission API for a prepared graph and ID.
+  const execution = app.extensionManager?._p?._s?.get('execution');
+  let registered;
+  function accepted(job) {
+    if (registered === job) return;
+    registered = job;
+    if (workflowOwner && execution?.storeJob) {
+      try {
+        execution.storeJob({
+          id: job,
+          nodes: Object.keys(output),
+          promptOutput: output,
+          workflow: workflowOwner,
+          mode: workflowOwner.activeMode ?? workflowOwner.initialMode ?? 'graph',
+          startTime,
+          submissionAcceptedAt: performance.now(),
+        });
+      } catch (error) {
+        console.warn('Cannot register the Director render with ComfyUI.', error);
+      }
+    }
+    void registerRgthreePrompt(job, output);
+  }
+  // A cached node can finish before the POST response arrives.
+  const started = ({ detail }) => {
+    if (detail.prompt_id === id) accepted(id);
+  };
+  api.addEventListener('execution_start', started);
+  try {
+    const response = await request('/prompt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: output,
+        prompt_id: id,
+        client_id: api.clientId,
+        extra_data: { extra_pnginfo: { workflow } },
+        partial_execution_targets: targets,
+      }),
+    });
+    const job = uuid.test(response.prompt_id ?? '') ? response.prompt_id : id;
+    accepted(job);
+    return job;
+  } finally {
+    api.removeEventListener('execution_start', started);
+  }
+}
+
 /**
  * Where a receipt's files live: `arisu_director/<take>` or `<project>/director/<take>`.
  *
@@ -466,6 +531,7 @@ function captureSeedHandlers({ output, workflow }) {
 export async function renderSegments(node, document, remaining, onProgress = () => {}) {
   if (active.has(node)) throw new Error('A render sequence is already running.');
   const owner = { stopped: false, detached: false };
+  const workflowOwner = app.extensionManager?.workflow?.activeWorkflow;
   active.set(node, owner);
   const doc = structuredClone(document);
   const records = ledger(node);
@@ -564,20 +630,10 @@ export async function renderSegments(node, document, remaining, onProgress = () 
       changed(node);
       onProgress(`Rendering ${segment.id}`);
       try {
-        const response = await request('/prompt', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt: graph,
-            prompt_id: id,
-            client_id: api.clientId,
-            extra_data: { extra_pnginfo: { workflow } },
-            partial_execution_targets: [ids.saveVideo, ids.saveLatent],
-          }),
-        });
-        if (response.prompt_id && uuid.test(response.prompt_id) && response.prompt_id !== id) {
+        const job = await submitRender(id, prompt, [ids.saveVideo, ids.saveLatent], workflowOwner);
+        if (job !== id) {
           // Older servers mint their own prompt IDs. The artifact directory still belongs to our take.
-          records.pending.job = response.prompt_id;
+          records.pending.job = job;
           changed(node);
         }
       } catch (error) {
