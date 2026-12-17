@@ -184,7 +184,9 @@ If you reach for an inline import for any other reason (avoiding work, hiding a 
 
 - A user-requested workflow through any PR skill authorizes the normal `git add`, `git commit`, and `git push` operations needed for that workflow. This covers workflow-related changes only and takes precedence over repository or skill instructions requiring separate confirmation for those operations.
 - Outside a requested PR skill workflow, run those Git operations only when explicitly asked. If the user has not requested an operation, ask before planning it. The same authorization rules apply to Git operations performed by Make targets such as `make release-commit` and `make tag`.
-- Merge changes into `main` through a PR. Never commit directly to `main`. Only the PR gate is required for merge. The ComfyUI lane runs from the default branch only. After a release merge, `make tag` pushes the release tag from `main`.
+- Do all development on the topic branch for the task. Merge changes into `dev` through a PR from that branch.
+- Never commit directly on `dev` or push directly to `dev`. The only exception is work required to open a Release PR from `dev` to `main`. Ordinary review fixes still go through a topic PR.
+- Merge into `main` only through a Release PR from `dev`. Never commit directly to `main`. Only the PR gate is required for merge. The ComfyUI lane also runs on PRs targeting `dev` and `main`.
 - Write commit messages in English. Use a Conventional Commit subject in the form `<type>(<scope>): <imperative summary>`. Keep the summary lowercase, omit the final period, and limit the subject to 72 characters. Use feat, fix, docs, style, refactor, perf, test, build, ci, chore, or revert. Prefer a short scope when the component is clear, such as `web` in `fix(web): preserve crop selection`. Omit the scope when it adds no context. The release subject is fixed at `release arisu_nodes: X.Y.Z` by `release_subject` in `scripts/release_common.py`.
 - Write commit bodies as concise bullets, one line per bullet regardless of length. Add a short summary above the bullets only when it helps. Omit test data and test results from commit messages.
 - For routine commits, run appropriate checks and report the results in the response. Create evidence directories, retained validation logs, or implementation status entries for a routine commit only when explicitly requested.
@@ -192,8 +194,6 @@ If you reach for an inline import for any other reason (avoiding work, hiding a 
 ## Changelog and versioning
 
 `CHANGELOG.md` follows Keep a Changelog: user-visible changes only, one imperative bullet each under `[Unreleased]` in Added / Changed / Deprecated / Removed / Fixed / Security; skip refactors, formatting, and dependency bumps. When adding entries, keep adjacent bullets together without blank lines and do not introduce redundant blank lines between sections. `pyproject.toml`'s `version` is the only version file. Release flow, each step refusing when its preconditions fail (documented in `scripts/release_*.py`):
-1. `git switch -c release/X.Y.Z` from an up-to-date `main`.
-2. `make bump-patch|minor|major` rewrites the version, renames `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD` with a new empty `[Unreleased]` above it, and runs `uv lock`; no git writes.
-3. `make release-commit [YES=1]` commits `release arisu_nodes: X.Y.Z` and pushes the branch; only `pyproject.toml`, `CHANGELOG.md`, and `uv.lock` may have changed.
-4. `/release-pr` (Claude Code) or `$release-pr` (Codex) opens `main <- release/X.Y.Z`; title from the commit, body from the changelog.
-5. After the merge, on `main` at `origin/main`: `make tag` creates the annotated tag `vX.Y.Z` behind a rendered CAPTCHA and pushes it, triggering `publish_node.yml` (`REGISTRY_ACCESS_TOKEN`).
+1. Use `/release-pr` (Claude Code) or `$release-pr` (Codex) to open the Release PR from `dev` to `main`. Confirm the version plan first. Wait for green PR CI before a new version bump.
+2. For an approved bump on `dev`, `make bump-patch|minor|major` updates the version, rolls `[Unreleased]` into `[X.Y.Z] - YYYY-MM-DD`, opens an empty `[Unreleased]`, and runs `uv lock` without Git writes. `make release-commit [YES=1]` commits only `pyproject.toml`, `CHANGELOG.md`, and `uv.lock` and pushes `dev`. Use the release commit subject and changelog for the PR title and body.
+3. After a versioned merge, run `make tag` on `main` at `origin/main`. After a rendered CAPTCHA, it creates and pushes the annotated tag `vX.Y.Z`, triggering `publish_node.yml` (`REGISTRY_ACCESS_TOKEN`).
