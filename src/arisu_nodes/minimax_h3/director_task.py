@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
-from ..common.media import MediaRef
+from ..common.media import MediaRef, revision_for, source_file
 from . import director
 from .core import (
     CLIP_FRAME_STEP,
@@ -18,13 +18,13 @@ from .core import (
     MIN_CLIP_FRAMES,
     MOTION_WINDOWS,
     RESOURCE_LIMITS,
+    MotionFootageError,
     ResourceBundle,
     h3_json,
     min_masked_frames,
 )
-from .director_media import director_video_ref, library_resources, segment_resources, validate_draft_media
+from .director_media import director_video_ref, library_resources, segment_resources, validate_draft_media, verify_director_video
 
-ROLES = ("first", "last", "image", "video", "audio")
 DIRECTOR_SKILL = "bundled:sequence-director"
 MAX_SKILL_BYTES = 32 * 1024 * 1024
 
@@ -52,8 +52,8 @@ def writing_catalog(skills: Dict[str, Path]) -> Dict[str, Dict[str, Any]]:
             inputs = data["inputs"]
             if (
                 isinstance(inputs, list)
-                and len(inputs) <= len(ROLES)
-                and all(role in ROLES for role in inputs)
+                and len(inputs) <= len(director.ROLES)
+                and all(role in director.ROLES for role in inputs)
                 and all(isinstance(data[k], str) and 0 < len(data[k].strip()) <= 512 for k in ("purpose", "characteristics"))
             ):
                 row.update(purpose=data["purpose"], characteristics=data["characteristics"], inputs=inputs, automatic=True)
@@ -153,6 +153,12 @@ class DirectorTask:
 
     def prepare_resources(self, roots: Mapping[str, str]) -> ResourceBundle:
         """Freeze the revisions inspected by the agent and each planning reference's effective soundtrack."""
+        if self.predecessor:
+            try:
+                self.check_predecessor(roots)
+            except MotionFootageError:
+                # A missing take at capture permits the existing plan-only revision.
+                self.predecessor = None
         doc = self.document
         plan = self.task == "plan"
         resources = library_resources(doc, roots) if plan else segment_resources(doc, roots, doc["selected"])
@@ -164,6 +170,19 @@ class DirectorTask:
             assets[item.id] = asset
         self.prepared_document = {**doc, "assets": list(assets.values())}
         return resources
+
+    def check_predecessor(self, roots: Mapping[str, str]):
+        """Pin the take at preparation and reject replacement after its frames enter review."""
+        item = self.predecessor
+        if item is None:
+            raise MotionFootageError("The predecessor is unavailable. Prepare the revision again.")
+        verify_director_video(roots, item)
+        try:
+            with source_file(roots, item) as handle:
+                if not item.revision:
+                    self.predecessor = MediaRef(item.root, item.path, revision_for(os.fstat(handle.fileno())))
+        except (OSError, ValueError):
+            raise MotionFootageError("The predecessor changed. Prepare the revision again.") from None
 
     def fixed_choices(self) -> Dict[str, str]:
         """Return writing skill restrictions for existing segments and newly planned segments."""
@@ -242,7 +261,7 @@ class DirectorTask:
                 "overlap_windows": [int(value) for value in MOTION_WINDOWS],
                 "min_sample_frames_by_overlap": {value: min_masked_frames(int(value)) for value in MOTION_WINDOWS},
                 "max_segments": director.MAX_SEGMENTS,
-                "max_bindings_per_role": {role: RESOURCE_LIMITS.get(role, 1) for role in ROLES},
+                "max_bindings_per_role": {role: RESOURCE_LIMITS.get(role, 1) for role in director.ROLES},
                 "max_result_utf8_bytes": director.RESULT_LIMIT,
             },
         }
@@ -265,13 +284,29 @@ class DirectorTask:
             raw = h3_json(fence[1])
         except ValueError:
             raise ValueError("Incomplete or malformed Director JSON; a token limit has not been confirmed.") from None
+        result = self.validated_result(raw, roots, attachment_sources=attachment_sources)
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+    def validated_result(
+        self,
+        raw: Dict[str, Any],
+        roots: Mapping[str, str],
+        *,
+        attachment_sources: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Normalize a full plan or replacement and verify the task's media before review."""
         prepared = self.prepared_document or self.document
         result = director.validate_draft(
             self.document, self.task, raw, attachment_sources=attachment_sources, prepared_assets=prepared["assets"]
         )
+        self.validate_writers(result["segments"] if self.task == "plan" else [result["segment"]])
+        validate_draft_media(prepared, result, self.task, roots)
+        return result
+
+    def validate_writers(self, segments: List[Dict[str, Any]]):
+        """Enforce locked choices and automatic eligibility before writing and after assembly."""
         fixed = self.fixed_choices()
-        rows: List[Dict[str, Any]] = result["segments"] if self.task == "plan" else [result["segment"]]
-        for segment in rows:
+        for segment in segments:
             key = segment["skill"]
             required = fixed.get(segment["id"], self.document["film"]["writing_skill"])
             row = self.catalog.get(key)
@@ -284,5 +319,3 @@ class DirectorTask:
                 raise ValueError(f"Segment {segment['id']}: {key} does not support the bound asset roles.")
             if not required and not segment["skill_reason"].strip():
                 raise ValueError(f"Segment {segment['id']}: explain the automatic skill selection.")
-        validate_draft_media(prepared, result, self.task, roots)
-        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))

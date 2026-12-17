@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Use shared Chat Completions profiles or local ComfyUI models to draft prompts in Prompt Workbench and to plan films or revise segments in Director Workbench.
+- Review the destination, writing guides, selected frames, estimated cost and call limit before API or local generation. Approve segment writing after planning and retry a failed step without repeating completed work.
+
 ## [1.5.0] - 2026-12-15
 
 ### Added

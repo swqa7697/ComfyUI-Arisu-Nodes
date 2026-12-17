@@ -1298,6 +1298,31 @@ def finalized_markdown(text: str) -> str:
     return content
 
 
+def validate_direct_prompt(prompt: str, skill: str):
+    """Check direct prose independently of its Markdown or structured-response envelope."""
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
+        raise ValueError("Expected one complete prompt of up to 65,536 characters.")
+    if "ARISU_POLICY_REFUSAL" in prompt:
+        raise ValueError("Request refused by Workbench policy.")
+    if re.search(
+        r"[\x00\ud800-\udfff]|```|^[ \t]*~{3,}|<\||"
+        r"</?(?:think(?:ing)?|analysis|reasoning|tool(?:_calls?|_use|_response)?|function_call|invoke)(?:\s|/?>)|"
+        r'"(?:tool_calls?|function_call|reasoning_content)"\s*:',
+        prompt,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        raise ValueError("The prompt contains invalid text, a nested fence, reasoning or a tool record.")
+    if skill in ("bundled:no-ref", "bundled:with-ref") and len(prompt) > 7000:
+        raise ValueError("The selected writer allows at most 7,000 characters per prompt.")
+
+
+def direct_prompt(text: str, skill: str) -> str:
+    """Extract one complete direct writer answer, retaining its indentation and line breaks."""
+    prompt = finalized_markdown(text)
+    validate_direct_prompt(prompt, skill)
+    return prompt
+
+
 def workbench_options(value: Any) -> Dict[str, Any]:
     """Validate the generation snapshot without allowing executable configuration."""
     if not isinstance(value, dict):
@@ -1317,7 +1342,19 @@ def workbench_options(value: Any) -> Dict[str, Any]:
         if not isinstance(item, str) or len(item) > limit or "\x00" in item:
             raise ValueError("invalid " + key)
         result[key] = item
-    if result["agent"] not in AGENT_IDS:
+    if result["agent"] in ("api", "native"):
+        for key in ("selection_id", "revision"):
+            item = value.get(key)
+            if not isinstance(item, str) or not 1 <= len(item) <= 256 or "\x00" in item:
+                raise ValueError("Select the current model or profile in Workbench.")
+            result[key] = item
+        if result["agent"] == "native" and "native_options" in value:
+            if not isinstance(value["native_options"], dict):
+                raise ValueError("Invalid native options.")
+            result["native_options"] = dict(value["native_options"])
+        if set(value) - set(result) - {"context_length", "reference_notes", "frame_picture_tags"}:
+            raise ValueError("Unknown Workbench option. Configure the connection in Settings.")
+    elif result["agent"] not in AGENT_IDS:
         raise ValueError("unsupported agent")
     length = str(value.get("context_length", "22"))
     if length not in MOTION_WINDOWS:

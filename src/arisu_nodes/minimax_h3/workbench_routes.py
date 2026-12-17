@@ -4,28 +4,104 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import threading
+import time
 import uuid
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Dict
 
 import execution
 import folder_paths
 from aiohttp import web
 
-from ..common.http import body
+from ..common.http import body as json_body
+from ..common.http import require_same_origin
 from ..common.paths import image_roots
-from . import workbench_execution
-from .agent_docker import AgentBusy
-from .core import preparation_graph, workbench_options
+from . import agent_api, agent_native, workbench_execution
+from .agent_activity import AgentBusy
+from .agent_backends import GenerationRequest
+from .agent_budget import token_estimate
+from .agent_generation import dispatch
+from .core import h3_json, preparation_graph, workbench_options
 from .director_task import DIRECTOR_SKILL, DirectorTask, writing_catalog
 from .workbench import Workbench, skill_catalog
 
 logger = logging.getLogger(__name__)
 
 
+def _decode(raw: bytes) -> Any:
+    """Reject ambiguous settings and approvals without reflecting private request fields."""
+    try:
+        return h3_json(raw.decode("utf-8"))
+    except ValueError:
+        raise ValueError("Invalid Workbench JSON.") from None
+
+
+async def body(request: web.Request) -> Dict[str, Any]:
+    """Apply strict JSON handling to every Workbench action."""
+    return await json_body(request, decode=_decode)
+
+
 def register_routes(server: Any, owner: Workbench):
     """Register bounded actions without exposing Docker's general command surface."""
     routes = server.routes
     tasks = set()
+    owner.server = server
+    owner.profiles.native = agent_native
+    submissions = asyncio.Lock()
+
+    def owned(request: web.Request, identifier: str) -> Any:
+        require_same_origin(request)
+        job = owner.get(identifier)
+        if job.direct and (not job.owner_token or request.headers.get("X-Arisu-Owner") != job.owner_token):
+            raise ValueError("Unavailable job.")
+        return job
+
+    def explicit(value: Dict[str, Any], cancelled: threading.Event) -> Dict[str, Any]:
+        agent, operation = value.get("agent"), value.get("action")
+        if agent == "native" and operation == "refresh" and set(value) == {"agent", "action"}:
+            return {"native": agent_native.catalog()}
+        fields = {"agent", "action", "id", "revision"}
+        if operation == "test" and value.get("confirm") is True:
+            fields.add("confirm")
+            if agent == "native":
+                fields.add("options")
+        elif operation != "models" or agent != "api":
+            raise ValueError("Confirm a test completion or choose model listing.")
+        if set(value) - fields:
+            raise ValueError("Unsupported settings action fields.")
+        options = workbench_options(
+            {
+                "agent": agent,
+                "selection_id": value.get("id"),
+                "revision": value.get("revision"),
+                **({"native_options": value["options"]} if "options" in value else {}),
+            }
+        )
+        if not owner.agents.guard.acquire(blocking=False):
+            raise AgentBusy("Workbench is busy")
+        try:
+            selection = owner.profiles.resolve(options)
+            if operation == "models":
+                key = owner.profiles.credential(selection)
+                return {"models": asyncio.run(agent_api.exchange(selection, key, None, time.monotonic() + 30, cancelled))}
+            request = GenerationRequest("test", "Write one short synthetic camera direction.", "Pan slowly across a blue cube.", ())
+            if agent == "api":
+                generation = selection["generation"]
+                selection["generation"] = {**generation, "output_tokens": min(64, generation["output_tokens"])}
+            token_estimate(
+                len(request.text) + len(request.system),
+                0,
+                selection["capabilities"]["context_tokens"],
+                selection["generation"]["output_tokens"],
+            )
+            job = SimpleNamespace(id=uuid.uuid4().hex, node_id="1", phase="test", options=options, selection=selection, cancelled=cancelled)
+            data = agent_api.payload(selection, request) if agent == "api" else None
+            result = dispatch(owner, job, request, data, time.monotonic() + 120)
+            return {"success": True, "usage": result.usage}
+        finally:
+            owner.agents.guard.release()
 
     async def reap():
         while True:
@@ -61,13 +137,15 @@ def register_routes(server: Any, owner: Workbench):
 
     @routes.get("/arisu/workbench/status")
     async def status(request: web.Request) -> web.Response:
-        value = await asyncio.to_thread(owner.agents.status)
+        value = dict(await asyncio.to_thread(owner.agents.status))
+        value["native"] = await asyncio.to_thread(agent_native.catalog)
+        value["profiles"] = await asyncio.to_thread(owner.profiles.public, value["native"])
         skills = await asyncio.to_thread(skill_catalog, owner.directory)
         value["writing_skills"] = list((await asyncio.to_thread(writing_catalog, skills)).values())
         value["skills"] = [
             {"id": key, "name": key.split(":", 1)[1], "source": key.split(":", 1)[0]} for key in skills if key != DIRECTOR_SKILL
         ]
-        return web.json_response(value)
+        return web.json_response(value, headers={"Cache-Control": "no-store"})
 
     @routes.get("/arisu/workbench/logs")
     async def logs(request: web.Request) -> web.Response:
@@ -82,11 +160,35 @@ def register_routes(server: Any, owner: Workbench):
             headers={"Cache-Control": "no-store"},
         )
 
+    @routes.post("/arisu/workbench/profiles")
+    async def profiles(request: web.Request) -> web.Response:
+        try:
+            result = await asyncio.to_thread(owner.profiles.change, await body(request))
+            return web.json_response(result, headers={"Cache-Control": "no-store"})
+        except AgentBusy as error:
+            return web.json_response({"error": str(error)}, status=409)
+        except (UnicodeError, TypeError, KeyError, OSError, RecursionError):
+            return web.json_response({"error": "Invalid profile or unavailable server configuration."}, status=400)
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400)
+
     @routes.post("/arisu/workbench/action")
     async def action(request: web.Request) -> web.Response:
         try:
             value = await body(request)
             agent, operation = value.get("agent"), value.get("action")
+            if agent in ("api", "native"):
+                cancelled = threading.Event()
+                task = asyncio.create_task(asyncio.to_thread(explicit, value, cancelled))
+                tasks.add(task)
+                try:
+                    return web.json_response(await asyncio.shield(task))
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+                finally:
+                    tasks.discard(task)
             owner.agents.image(agent)
             if operation == "configure":
                 await asyncio.to_thread(owner.agents.configure, agent, value.get("model"), value.get("effort"), value.get("context_window"))
@@ -105,12 +207,13 @@ def register_routes(server: Any, owner: Workbench):
             return web.json_response({"error": str(error)}, status=400)
         except web.HTTPException:
             raise
-        except Exception:
-            logger.exception("Workbench settings failed")
+        except Exception:  # noqa: BLE001 - provider exceptions may contain credentials
+            logger.error("Workbench settings failed")
             return web.json_response({"error": "Agent settings failed; see server logs."}, status=500)
 
     @routes.post("/arisu/workbench/generate")
     async def generate(request: web.Request) -> web.Response:
+        locked = False
         job = None
         reservation = None
         started = False
@@ -121,6 +224,23 @@ def register_routes(server: Any, owner: Workbench):
             if not isinstance(node_id, str) or not isinstance(workflow, str) or not 1 <= len(workflow) <= 160:
                 raise ValueError("invalid workflow identity")
             options = value.get("options")
+            direct = isinstance(options, dict) and options.get("agent") in ("native", "api")
+            if direct:
+                token, submission = value.get("owner"), value.get("submission_id")
+                if not all(isinstance(key, str) and re.fullmatch("[A-Za-z0-9_-]{24,160}", key) for key in (token, submission)):
+                    raise ValueError("Missing owner or submission ID.")
+                if set(value) - {"owner", "submission_id", "workflow", "client_id", "options", "director", "prompt", "node_id"}:
+                    raise ValueError("Unexpected generation field.")
+                if "director" in value and set(options) - {"agent", "selection_id", "native_options", "revision"}:
+                    raise ValueError("Unsupported Director option.")
+                await submissions.acquire()
+                locked = True
+                with owner.lock:
+                    for existing in owner.jobs.values():
+                        if existing.owner_token == token and existing.submission_id == submission:
+                            if existing.node_id != node_id or existing.workflow != workflow:
+                                raise AgentBusy("Submission belongs to another workflow.")
+                            return web.json_response({"id": existing.id, "prompt_id": existing.prompt_id}, status=202)
             director = None
             if "director" in value:
                 skills = await asyncio.to_thread(skill_catalog, owner.directory)
@@ -131,16 +251,15 @@ def register_routes(server: Any, owner: Workbench):
                 graph = preparation_graph(value.get("prompt"), node_id, options["motion_enabled"])
             reservation = asyncio.create_task(asyncio.to_thread(owner.create, node_id, workflow, options, graph, director))
             job = await asyncio.shield(reservation)
+            if direct:
+                job.owner_token, job.submission_id = token, submission
             job.cpu_context = True
             job.context_graph = graph
             job.roots = image_roots(folder_paths.get_input_directory(), folder_paths.get_output_directory())
             prompt_id = None
             if not director and "context_latent" in graph[node_id]["inputs"]:
-                motion_root = {
-                    **graph[node_id],
-                    "inputs": {k: v for k, v in graph[node_id]["inputs"].items() if k not in ("resources", "video_settings")},
-                }
-                motion_graph = preparation_graph({**graph, node_id: motion_root}, node_id)
+                motion = workbench_execution.private_graph(node_id, preparation=graph[node_id]["inputs"])
+                motion_graph = preparation_graph({**graph, **motion}, node_id)
                 job.graph = motion_graph
                 prompt_id = str(uuid.uuid4())
                 valid = await execution.validate_prompt(prompt_id, motion_graph, [node_id])
@@ -170,6 +289,7 @@ def register_routes(server: Any, owner: Workbench):
             else:
                 job.prepared.set()
                 job.preparation_done.set()
+            job.prompt_id = prompt_id
             spawn(owner.execute, job)
             started = True
             return web.json_response({"id": job.id, "prompt_id": prompt_id}, status=202)
@@ -202,10 +322,44 @@ def register_routes(server: Any, owner: Workbench):
             logger.exception("Workbench generation request failed")
             return web.json_response({"error": "Unable to prepare prompt generation."}, status=500)
 
+        finally:
+            if locked:
+                submissions.release()
+
+    @routes.get("/arisu/workbench/jobs/{identifier}/preview/{asset}")
+    async def preview(request: web.Request) -> web.Response:
+        try:
+            job = owned(request, request.match_info["identifier"])
+            if not job.direct:
+                raise ValueError
+            image = await asyncio.to_thread(job.direct.thumbnail, request.match_info["asset"])
+            return web.Response(
+                body=image, content_type="image/webp", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+            )
+        except (OSError, ValueError):
+            raise web.HTTPNotFound() from None
+
+    @routes.post("/arisu/workbench/jobs/{identifier}/{decision:approve|retry}")
+    async def decide(request: web.Request) -> web.Response:
+        try:
+            job = owned(request, request.match_info["identifier"])
+            if not job.direct:
+                raise ValueError
+        except ValueError:
+            raise web.HTTPNotFound() from None
+        try:
+            await asyncio.to_thread(job.direct.decide, request.match_info["decision"], await body(request))
+            return web.json_response({"accepted": True})
+        except AgentBusy as error:
+            return web.json_response({"error": str(error)}, status=409)
+        except (TypeError, ValueError, OSError):
+            return web.json_response({"error": "Invalid review or call limit."}, status=400)
+
     @routes.get("/arisu/workbench/jobs/{identifier}")
     async def job_status(request: web.Request) -> web.Response:
         try:
-            return web.json_response(owner.get(request.match_info["identifier"]).public())
+            job = owned(request, request.match_info["identifier"])
+            return web.json_response(await asyncio.to_thread(job.public), headers={"Cache-Control": "no-store"})
         except ValueError:
             raise web.HTTPNotFound() from None
 
@@ -214,9 +368,16 @@ def register_routes(server: Any, owner: Workbench):
         try:
             value = await body(request)
             if "id" in value:
-                owner.get(value["id"]).cancelled.set()
+                owned(request, value["id"]).cancelled.set()
             elif isinstance(value.get("workflow"), str) and 1 <= len(value["workflow"]) <= 160:
-                owner.release(value["workflow"])
+                async with submissions:
+                    token = request.headers.get("X-Arisu-Owner") or value.get("owner")
+                    with owner.lock:
+                        if any(
+                            job.direct and job.workflow == value["workflow"] and token != job.owner_token for job in owner.jobs.values()
+                        ):
+                            raise ValueError("Foreign workflow.")
+                    await asyncio.to_thread(owner.release, value["workflow"])
             else:
                 raise ValueError("workflow or job ID required")
             return web.json_response({"released": True})

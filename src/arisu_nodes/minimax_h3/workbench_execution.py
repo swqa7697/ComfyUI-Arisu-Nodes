@@ -1,4 +1,4 @@
-"""Isolate authorized queued motion preparation from the ordinary executor cache."""
+"""Isolate authorized motion preparation and native writing from ordinary runs."""
 
 from __future__ import annotations
 
@@ -8,10 +8,15 @@ import json
 import logging
 import os
 import threading
+import time
+import uuid
 import weakref
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
+import comfy.model_management
 import execution
 import folder_paths
 import nodes
@@ -27,7 +32,135 @@ _pending: Dict[str, Tuple[Any, Any]] = {}
 _adapter = None
 
 
-class _MotionExecutor:
+class NativeError(ValueError):
+    """A failure with a safe, user-facing message."""
+
+
+@dataclass
+class _NativeCall:
+    """An invocation private to one executor task, never a graph or history value."""
+
+    prompt_id: str
+    graph: Dict[str, Any]
+    job: Any
+    owner: Tuple[str, str]
+    stage: str
+    deadline: float
+    invoke: Callable[[], str]
+    finished: threading.Event = field(default_factory=threading.Event)
+    started: bool = False
+    error: str = ""
+    answer: str = ""
+
+    def check(self):
+        if self.job.cancelled.is_set():
+            raise NativeError("Local generation cancelled.")
+        if time.monotonic() >= self.deadline:
+            raise NativeError("Local generation timed out.")
+        if self.owner != (self.job.id, self.job.node_id):
+            raise NativeError("Local generation authorization expired.")
+
+
+_native_pending: Dict[str, _NativeCall] = {}
+_native_running: Dict[str, _NativeCall] = {}
+_native_active: ContextVar[Optional[str]] = ContextVar("arisu_native_call", default=None)
+
+
+def run_native(node_id: Optional[str]) -> bool:
+    """Consume an executor-local capability. No serialized input can enable this branch."""
+    identifier = _native_active.get()
+    if identifier is None:
+        return False
+    with _lock:
+        call = _native_running.get(identifier)
+        if call is None or call.started or node_id != call.prompt_id:
+            raise NativeError("Local generation authorization expired.")
+        call.started = True
+    try:
+        call.check()
+        call.job.phase = call.stage
+        answer = call.invoke()
+        call.check()
+        call.answer = answer
+        return True
+    except comfy.model_management.InterruptProcessingException:
+        if time.monotonic() < call.deadline:
+            call.job.cancelled.set()
+        raise
+    except NativeError as error:
+        call.error = str(error)
+    except Exception:  # noqa: BLE001 - keep private task data out of ComfyUI history
+        call.error = "ComfyUI could not generate text with this local selection."
+    # Do not expose underlying exceptions, model inputs or output via ComfyUI history.
+    raise NativeError(call.error)
+
+
+def private_graph(node_id: str, *, preparation: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Keep creative text, selections and metadata out of the queued Workbench node."""
+    inputs: Dict[str, Any] = {
+        "agent": "native" if preparation is None else "codex",
+        "skill": "",
+        "context_length": "22",
+        "audio_context_length": 0,
+        "reference_notes": "{}",
+        "trigger_words": "",
+        "requirements": "",
+        "finalized_prompt": "",
+    }
+    if preparation is not None:
+        inputs.update({name: preparation[name] for name in ("context_latent", "vae", "prepare_job")})
+    return {node_id: {"class_type": "ArisuMiniMaxH3PromptWorkbench", "inputs": inputs}}
+
+
+def queue_native(server: Any, job: Any, stage: str, deadline: float, invoke: Callable[[], str]) -> str:
+    """Run a single approved interaction on ComfyUI's queue and drain it before returning."""
+    install()
+    queue = server.prompt_queue
+    snapshot = getattr(queue, "get_current_queue_volatile", None) or queue.get_current_queue
+    prompt_id = str(uuid.uuid4())
+    graph = private_graph(prompt_id)
+    call = _NativeCall(prompt_id, graph, job, (job.id, job.node_id), stage, deadline, invoke)
+    call.check()
+    previous = job.phase
+    job.phase = "queued"
+    with _lock:
+        _native_pending[prompt_id] = call
+    try:
+        number = server.number
+        server.number += 1
+        queue.put((number, prompt_id, graph, {}, [prompt_id], {}))
+        stopping = False
+        while True:
+            running, pending = snapshot()
+            if not any(entry[1] == prompt_id for entry in running + pending):
+                break
+            if not stopping and (job.cancelled.is_set() or time.monotonic() >= deadline):
+                stopping = True
+                # The worker can claim the item between the snapshot and deletion.
+                if not queue.delete_queue_item(lambda entry: entry[1] == prompt_id):
+                    interrupt = getattr(queue, "interrupt_if_running", None)
+                    if callable(interrupt):
+                        interrupt(prompt_id)
+            time.sleep(0.05)
+        call.check()
+        if call.error or not call.answer:
+            raise NativeError(call.error or "Local generation did not complete. Check the ComfyUI queue.")
+        return call.answer
+    except NativeError:
+        raise
+    except Exception:  # noqa: BLE001 - queue exceptions may include another job
+        raise NativeError("ComfyUI could not schedule or monitor the local job.") from None
+    finally:
+        # A queue callback can fail even after the worker has claimed the item.
+        # Revoke unclaimed work, or wait until the executor has dropped all references.
+        with _lock:
+            claimed = _native_pending.pop(prompt_id, None) is None
+        if claimed:
+            call.finished.wait()
+        job.phase = previous
+
+
+class _IsolatedExecutor:
     """Give one execution private caches while the host retains scheduling and result state."""
 
     __slots__ = ("_executor", "caches")
@@ -59,36 +192,74 @@ class _MotionExecutor:
             setattr(self._executor, name, value)
 
 
+def check_executor():
+    """Check compatibility without installing a hook during local discovery."""
+    with _lock:
+        current = getattr(execution.PromptExecutor, "execute_async", None)
+        if _adapter is not None and current is _adapter:
+            return
+        if _adapter is not None or not inspect.iscoroutinefunction(current):
+            raise ValueError("Workbench cache isolation is unavailable with this executor")
+        if not {"self", "prompt", "prompt_id", "extra_data", "execute_outputs"}.issubset(inspect.signature(current).parameters):
+            raise ValueError("Workbench cache isolation requires a compatible ComfyUI executor")
+
+
 def install():
     """Install once, failing closed when the executor interface is incompatible."""
     global _adapter
     with _lock:
+        check_executor()
         current = execution.PromptExecutor.execute_async
         if current is _adapter:
             return
-        if _adapter is not None or not inspect.iscoroutinefunction(current):
-            raise ValueError("Workbench motion cache isolation is unavailable with this executor")
-        if not {"self", "prompt", "prompt_id", "extra_data", "execute_outputs"}.issubset(inspect.signature(current).parameters):
-            raise ValueError("Workbench motion cache isolation requires a compatible ComfyUI executor")
 
         @functools.wraps(current)
         async def isolated(self: Any, prompt: Any, prompt_id: str, extra_data: Any = None, execute_outputs: Any = None) -> Any:
             with _lock:
                 registration = _pending.pop(prompt_id, None)
-            if registration is None:
+                native = _native_pending.pop(prompt_id, None)
+            if registration is None and native is None:
                 return await current(self, prompt, prompt_id, extra_data or {}, execute_outputs or [])
-            job, approved = registration
             try:
+                if native is not None:
+                    native.check()
+                    if prompt is not native.graph or prompt != private_graph(prompt_id) or execute_outputs != [prompt_id] or extra_data:
+                        raise NativeError("Local generation authorization expired.")
+                    # Keep only an opaque ID in any context inherited by host callbacks.
+                    with _lock:
+                        _native_running[prompt_id] = native
+                    token = _native_active.set(prompt_id)
+                    try:
+                        run = await current(_IsolatedExecutor(self), prompt, prompt_id, {}, execute_outputs)
+                        completed = run if run is not None else self
+                        if not completed.success:
+                            native.answer = ""
+                            if time.monotonic() < native.deadline and any(
+                                event == "execution_interrupted" for event, _ in completed.status_messages
+                            ):
+                                native.job.cancelled.set()
+                        return run
+                    finally:
+                        _native_active.reset(token)
+                        with _lock:
+                            _native_running.pop(prompt_id, None)
+                job, approved = registration
                 job.check_preparation_time()
                 if prompt is not approved or execute_outputs != [job.node_id]:
                     raise ValueError("Workbench motion preparation authorization expired")
                 if job.cpu_context and not job.director and "context_latent" in prompt[job.node_id]["inputs"]:
                     prompt = _pin_motion_source(job, prompt)
-                return await current(_MotionExecutor(self), prompt, prompt_id, extra_data or {}, execute_outputs)
-            except Exception:
-                logger.exception("Workbench isolated preparation failed")
-                job.error = "Motion preparation failed; check the server logs."
-                job.prepared.set()
+                return await current(_IsolatedExecutor(self), prompt, prompt_id, extra_data or {}, execute_outputs)
+            except Exception as failure:
+                if native is not None:
+                    native.answer = ""
+                    native.error = str(failure) if isinstance(failure, NativeError) else "ComfyUI could not run this local generation."
+                    node_id, reason = prompt_id, native.error
+                else:
+                    logger.exception("Workbench isolated preparation failed")
+                    job.error = "Motion preparation failed; check the server logs."
+                    job.prepared.set()
+                    node_id, reason = job.node_id, job.error
                 client_id = (extra_data or {}).get("client_id")
                 run = execution.PromptRun(prompt_id, client_id) if hasattr(execution, "PromptRun") else self
                 run.success = False
@@ -96,10 +267,10 @@ def install():
                 run.status_messages = []
                 error = {
                     "prompt_id": prompt_id,
-                    "node_id": job.node_id,
+                    "node_id": node_id,
                     "node_type": "ArisuMiniMaxH3PromptWorkbench",
                     "executed": [],
-                    "exception_message": job.error,
+                    "exception_message": reason,
                     "exception_type": "RuntimeError",
                     "traceback": [],
                     "current_inputs": {},
@@ -111,6 +282,9 @@ def install():
                     return None
                 self.add_message(run, "execution_error", error, broadcast=False)
                 return run
+            finally:
+                if native is not None:
+                    native.finished.set()
 
         _adapter = isolated
         execution.PromptExecutor.execute_async = isolated

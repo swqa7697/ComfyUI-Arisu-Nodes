@@ -6,7 +6,7 @@ import { installSelectionGuards, preservingSelections, registerSelectionOwner } 
 import { moveItem, resourceId } from '../common/shared.js';
 import { registerTakeSource } from '../common/take_sources.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
-import { agentStatus, openAgentSettings } from './agent_settings.js';
+import { agentPicker, agentStatus, saveNativeOptions } from './agent_settings.js';
 import {
   ASPECTS,
   clearLocations,
@@ -57,7 +57,30 @@ const sessions = workbenchSessions(
 );
 const filmWidget = (node) => node.widgets.find((w) => w.name === 'film_json');
 const read = (node) => readDocument(filmWidget(node).value);
-const selectedAgent = (node) => (node.properties?.directorAgent === 'grok' ? 'grok' : 'codex');
+function directorAgent(node, state) {
+  return agentPicker(
+    state.agents,
+    node.properties?.directorAgent ?? 'codex',
+    node.properties?.directorSelectionId ?? '',
+    node.properties?.arisuNative,
+    (kind, id, settings, status = state.agents) => {
+      if (nodes.get(node) !== state) return;
+      node.graph?.beforeChange?.();
+      node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
+      try {
+        node.properties ??= {};
+        node.properties.directorAgent = kind;
+        node.properties.directorSelectionId = id;
+        saveNativeOptions(node, id, settings, status);
+        state.agents = status;
+      } finally {
+        node.graph?.afterChange?.();
+        node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
+      }
+      render(node);
+    },
+  );
+}
 const selected = (doc) => doc.segments.find((segment) => segment.id === doc.selected);
 const label = (textContent) => el('span', { textContent });
 const row = (children) => el('div', { className: 'actions' }, children);
@@ -582,7 +605,8 @@ async function generate(ui, task) {
     state.message = '';
     const target = executionTarget(node);
     if (!target) throw new Error('The Director is absent from this workflow.');
-    const agent = selectedAgent(node);
+    const { options } = directorAgent(node, state);
+    const reselect = !!draft?.reselect && !doc.segments[index]?.skill_locked;
     const predecessor = refine && (await revisionFootage(node, doc, index));
     if (refine) submitted.context = predecessor ? `Requested tail frames from segment ${index}.` : 'Using the film plan.';
     return {
@@ -590,11 +614,11 @@ async function generate(ui, task) {
       prompt: { [target.id]: { class_type: TYPE, inputs: { film_json: JSON.stringify(doc) } } },
       director: {
         task,
-        request: draft?.request ?? '',
-        reselect_skill: !!draft?.reselect && !doc.segments[index]?.skill_locked,
+        request: submitted.request ?? '',
+        reselect_skill: reselect,
         ...(predecessor && { predecessor }),
       },
-      options: { agent },
+      options,
     };
   });
   // Keep failed requests for a retry, and preserve edits made while the submitted revision was running.
@@ -615,7 +639,7 @@ function review(ui) {
         const draft = JSON.parse(run.draft);
         change(run.node, (doc) => applyDraft(doc, draft, run.directorSubmission));
         if (draft.segments) nodes.get(run.node)?.revisions.clear();
-        run.status = 'Draft applied';
+        run.status = ['Draft applied', run.usage].filter(Boolean).join(' · ');
         sessions.updateRun(run);
       } catch (e) {
         ui.error(e.message);
@@ -754,7 +778,7 @@ function openEditor(ui, title, openerKey) {
     }
     const planning = title === FILM;
     if (planning || (segmentEditor && tab === REVISION)) {
-      const provider = state.agents?.agents?.[selectedAgent(node)];
+      const { picker, settings, current: provider } = directorAgent(node, state);
       if (clearSegments) {
         const records = node.properties?.directorRenders;
         const hasWork =
@@ -768,29 +792,10 @@ function openEditor(ui, title, openerKey) {
       }
       foot.replaceChildren(
         row([
-          ui.select(
-            'Agent',
-            selectedAgent(node),
-            [
-              ['codex', 'Codex'],
-              ['grok', 'Grok'],
-            ],
-            (v) => {
-              node.graph?.beforeChange?.();
-              node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
-              try {
-                node.properties ??= {};
-                node.properties.directorAgent = v;
-              } finally {
-                node.graph?.afterChange?.();
-                node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
-              }
-              render(node);
-            },
-          ),
-          ui.button('Agent settings', () => openAgentSettings(selectedAgent(node))),
+          el('label', { className: 'field' }, [label('Agent'), picker]),
+          ui.button('Agent settings', () => settings()),
           ...(!provider?.ready
-            ? [provider?.update_required ? text('p', provider.error, 'update-required') : meta('Agent unavailable')]
+            ? [provider?.update_required ? text('p', provider.error, 'update-required') : meta(provider.error || 'Agent unavailable')]
             : []),
         ]),
         row([
@@ -980,13 +985,13 @@ function render(node) {
   const library = launcher(ui, LIBRARY);
   library.ariaLabel = LIBRARY;
   library.append(text('span', String(doc.assets.length), 'count'));
-  const provider = state.agents?.agents?.[selectedAgent(node)];
+  const { current: provider } = directorAgent(node, state);
   const message = state.message || ((run.running || run.hasOutput) && run.directorSubmission?.context);
   const feedback = el('div', { className: 'status', role: 'status' }, [
     ...(provider?.update_required
       ? [text('p', provider.error, 'update-required')]
       : !run.status && !state.message
-        ? [label((selectedAgent(node) === 'codex' ? 'Codex' : 'Grok') + (provider?.ready ? ' ready' : ' unavailable'))]
+        ? [label(provider.label + (provider?.ready ? ' ready' : ' unavailable'))]
         : []),
     status,
     elapsed,
@@ -1003,7 +1008,11 @@ function render(node) {
     renderControls(ui, doc),
     el('footer', { className: 'bar' }, [
       feedback,
-      row([...(run.running ? [ui.button('Cancel generation', () => sessions.cancelGeneration(run), run.cancelling)] : []), reviewButton]),
+      row([
+        ...(run.running ? [ui.button('Cancel generation', () => sessions.cancelGeneration(run), run.cancelling)] : []),
+        ...sessions.reviewButton(run),
+        reviewButton,
+      ]),
     ]),
   );
   timelinePane.scrollTop = listTop;
@@ -1113,6 +1122,7 @@ app.registerExtension({
       if (linked || !preservingSelections() || !app.configuringGraph) {
         w.value = clearLocations(w.value);
         if (this.properties) delete this.properties.directorRenders;
+        if (this.properties?.directorAgent === 'api') delete this.properties.directorSelectionId;
         if (linked) notify('warn', 'Film location wire removed. Reselect assets.');
       } else {
         try {

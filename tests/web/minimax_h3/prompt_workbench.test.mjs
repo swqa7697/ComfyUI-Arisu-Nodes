@@ -44,6 +44,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       finalized_prompt: 'keep',
       prepare_job: 'stale',
       motion_enabled: true,
+      selection_id: '',
     }).map(([name, value]) => ({ name, value })),
     inputs: ['video_settings', 'resources', 'context_latent', 'vae'].map((name) => ({ name })),
   });
@@ -52,7 +53,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
   try {
     await settle();
     assert.equal(widget(node, 'prepare_job').value, '');
-    assert.equal(descendants(panel(node)).find((item) => item.className === 'generation-fields').disabled, true);
+    assert(!descendants(panel(node)).find((item) => item.className === 'generation-fields').disabled);
+    assert(find(panel(node), 'Generate Prompt').disabled);
     find(panel(node), 'Generation Results').onclick();
     assert(find(body, 'Generation Activity'));
     assert.equal(find(body, 'Output Prompt').value, '');
@@ -455,10 +457,11 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert.equal(captured.prompt['3'].inputs.length, 49);
 
     // Status polling runs independently while activity pages are being read.
+    let currentStatus = { docker: true, agents: { codex: { ready: true } } };
     api.fetchApi = async function (route, init) {
       if (route === '/arisu/workbench/status') {
         api.calls.push({ route, init });
-        return jsonResponse(200, { docker: true, agents: { codex: { ready: true } } });
+        return jsonResponse(200, currentStatus);
       }
       return originalFetch.call(this, route, init);
     };
@@ -706,6 +709,100 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     assert(find(panel(node), ' · Agent time 0:03'));
     assert(!find(panel(node), 'Generate Prompt').disabled);
+    // An API selection does not depend on Docker. Rebuilding a missing profile cannot redirect it.
+    const chooseAgent = (value) => {
+      const input = find(panel(node), 'Agent');
+      input.value = value;
+      input.onchange();
+    };
+    const refresh = async () => {
+      await agentStatus(true);
+      node.arisuRefreshSources();
+      await settle();
+    };
+    const profile = { kind: 'api', label: 'Studio', id: 'demo', revision: 'v1', ready: true };
+    currentStatus = { docker: false, profiles: [profile] };
+    await refresh();
+    chooseAgent('api:demo');
+    assert(!find(panel(node), 'Generate Prompt').disabled);
+    currentStatus = { docker: false, profiles: [] };
+    await refresh();
+    assert(find(panel(node), 'Generate Prompt').disabled);
+    assert.equal(widget(node, 'selection_id').value, 'demo');
+    currentStatus = { ...currentStatus, profiles: [profile] };
+    await refresh();
+    const review = {
+      revision: 'r1',
+      model: 'writer',
+      stage: 'prompt',
+      destination: 'https://studio.example.org/chat',
+      images: [],
+      prepared: 0,
+      max_images: 0,
+      documents: ['custom:story / SKILL.md'],
+      calls: { expected: 1, maximum: 1 },
+      previous_prompt: true,
+    };
+    api.responses.push(
+      new TypeError('Lost reservation response'),
+      jsonResponse(202, { id: 'direct' }),
+      jsonResponse(200, { state: 'awaiting_approval', review }),
+    );
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    const submissions = api.calls
+      .filter((call) => call.route.endsWith('/generate'))
+      .slice(-2)
+      .map((call) => JSON.parse(call.init.body));
+    assert(submissions[0].submission_id && submissions[0].submission_id === submissions[1].submission_id);
+    assert(!JSON.stringify(saved()).includes(submissions[0].owner));
+    assert(find(body, 'Cost unavailable') && find(body, 'custom:story / SKILL.md'));
+    const beforeReview = widget(node, 'finalized_prompt').value;
+    chooseAgent('codex');
+    const approve = find(body, 'Approve and generate');
+    find(body, 'Call limit').reportValidity = () => true;
+    let accept;
+    api.responses.push(
+      () =>
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+    );
+    const pending = approve.onclick();
+    await approve.onclick();
+    assert(approve.disabled);
+    accept(jsonResponse(200, {}));
+    await pending;
+    api.responses.push(
+      jsonResponse(200, {
+        state: 'retry_available',
+        calls_started: 1,
+        calls_completed: 0,
+        uncertain: true,
+        review: { ...review, revision: 'r2', reason: 'Invalid answer', calls: { expected: 2, maximum: 2 } },
+      }),
+    );
+    t.mock.timers.tick(750);
+    await settle();
+    assert(find(body, 'Approve retry') && find(body, 'Invalid answer'));
+    assert.equal(widget(node, 'finalized_prompt').value, beforeReview);
+    assert(!find(panel(node), 'Apply Output'));
+    // A stale approval cannot advance the new review.
+    await approve.onclick();
+    assert(find(body, 'Approve retry'));
+    find(body, 'Call limit').reportValidity = () => true;
+    api.responses.push(
+      jsonResponse(200, {}),
+      jsonResponse(200, { state: 'complete', draft: 'Reviewed API result', calls_started: 2, calls_completed: 1 }),
+    );
+    await find(body, 'Approve retry').onclick();
+    t.mock.timers.tick(750);
+    await settle();
+    assert.equal(widget(node, 'finalized_prompt').value, beforeReview);
+    find(panel(node), 'Apply Output').onclick();
+    assert.equal(widget(node, 'finalized_prompt').value, 'Reviewed API result');
+    currentStatus = { docker: true, agents: { codex: { ready: true } } };
+    await refresh();
     t.mock.timers.reset();
 
     // Same IDs in an imported workflow cannot inherit a previous session.

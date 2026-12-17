@@ -39,6 +39,7 @@ from safetensors import safe_open
 from ..common.core import CROP_POSITIONS, DEFAULT_PAD_COLOR, KEYFRAME_MODES, RESIZE_METHODS, FrameFit, resize_plan
 from ..common.nodes import apply_resize_plan, pad_color_error
 from ..common.paths import image_roots
+from . import workbench_execution
 from .core import (
     ASPECT_RATIO_LABELS,
     AUDIO_CHANNELS,
@@ -1541,7 +1542,7 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
                 io.Custom("ARISU_MINIMAX_H3_RESOURCES").Input("resources", optional=True, lazy=True),
                 io.Latent.Input("context_latent", optional=True, lazy=True),
                 io.Vae.Input("vae", optional=True, lazy=True),
-                io.Combo.Input("agent", options=["codex", "grok"], default="codex", socketless=True),
+                io.Combo.Input("agent", options=["codex", "grok", "api", "native"], default="codex", socketless=True),
                 io.String.Input("skill", default="bundled:with-ref", socketless=True),
                 io.Combo.Input("context_length", options=list(MOTION_WINDOWS), default="22", socketless=True),
                 io.Int.Input("audio_context_length", default=24, min=0, max=240, socketless=True),
@@ -1551,6 +1552,7 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
                 io.String.Input("finalized_prompt", default="", multiline=True, socketless=True),
                 io.String.Input("prepare_job", default="", optional=True, socketless=True),
                 io.Boolean.Input("motion_enabled", default=True, optional=True, socketless=True),
+                io.String.Input("selection_id", default="", optional=True, socketless=True),
             ],
             outputs=[io.String.Output("prompt")],
         )
@@ -1584,8 +1586,11 @@ class ArisuMiniMaxH3PromptWorkbench(io.ComfyNode):
         vae: Optional[comfy.sd.VAE] = None,
         prepare_job: str = "",
         motion_enabled: bool = True,
+        selection_id: str = "",
     ) -> io.NodeOutput:
         """Return finalized text; an authorized queue request may prepare context only."""
+        if agent == "native" and workbench_execution.run_native(getattr(cls.hidden, "unique_id", None)):
+            return io.NodeOutput("")
         if not prepare_job:
             return io.NodeOutput(finalized_prompt)
         owner = workbench_service()

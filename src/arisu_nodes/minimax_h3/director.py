@@ -32,6 +32,7 @@ from .core import (
 DOCUMENT_LIMIT = 1024 * 1024
 RESULT_LIMIT = 256 * 1024
 MAX_SEGMENTS = 128
+ROLES = ("first", "last", "image", "video", "audio")
 FILM_DEFAULTS = {
     "brief": "",
     "aspect_ratio": "16:9 (Widescreen)",
@@ -143,13 +144,15 @@ def asset_resource(asset: Dict[str, Any], binding: Optional[Dict[str, Any]] = No
     return replace(parse_resource(source, keyframe), revision=asset.get("revision", ""))
 
 
-def _segment_fields(segment: Dict[str, Any], *, draft: bool = False):
-    """Validate editable fields and require complete text in a generated draft."""
+def _segment_fields(segment: Dict[str, Any], *, draft: bool = False, outline: bool = False):
+    """Distinguish editable, planned and fully written segments."""
     if "uid" in segment and (not isinstance(segment["uid"], str) or not UUID_PATTERN.fullmatch(segment["uid"])):
         raise ValueError("invalid segment UUID")
-    if set(segment) - SEGMENT_FIELDS:
+    if set(segment) - SEGMENT_FIELDS or (outline and "prompt" in segment):
         raise ValueError("unknown segment field")
     for field in ("intent", "opening", "closing", "skill", "skill_reason", "prompt"):
+        if field == "prompt" and outline:
+            continue
         limit = 65536 if field == "prompt" else 160 if field == "skill" else 4096
         _text(segment.get(field), field, limit, required=draft)
     if type(segment.get("skill_locked")) is not bool or (segment["skill_locked"] and not segment["skill"]):
@@ -161,7 +164,7 @@ def _segment_fields(segment: Dict[str, Any], *, draft: bool = False):
         if not isinstance(binding, dict) or set(binding) - BINDING_FIELDS - {"asset_id", "role"}:
             raise ValueError("invalid binding fields")
         _id(binding.get("asset_id"), "bound asset")
-        if binding.get("role") not in ("first", "last", "image", "video", "audio"):
+        if binding.get("role") not in ROLES:
             raise ValueError("invalid binding role")
 
 
@@ -240,7 +243,7 @@ def parse_document(text: str) -> Dict[str, Any]:
 def segment_bindings(doc: Dict[str, Any], segment: Dict[str, Any]) -> ResourceBundle:
     """Resolve a segment's bindings independently of the duration or prompt being edited."""
     assets = {asset["id"]: asset for asset in doc["assets"]}
-    groups: Dict[str, List[Resource]] = {role: [] for role in ("first", "last", "image", "video", "audio")}
+    groups: Dict[str, List[Resource]] = {role: [] for role in ROLES}
     seen = set()
     for binding in _list(segment.get("bindings"), "bindings", 17):
         if not isinstance(binding, dict) or set(binding) - BINDING_FIELDS - {"asset_id", "role"}:
@@ -296,9 +299,8 @@ def prompt_tags(prompt: str, segment_id: str, bundle: ResourceBundle, mode: str,
     return TAG.sub(substitute, prompt)
 
 
-def segment_snapshot(doc: Dict[str, Any], segment_id: Optional[str] = None) -> Tuple[Dict[str, Any], VideoSettings, ResourceBundle]:
-    """Select and validate a render snapshot before any media I/O."""
-    key = segment_id if segment_id is not None else doc["selected"]
+def _segment_setup(doc: Dict[str, Any], key: str) -> Tuple[Dict[str, Any], VideoSettings, ResourceBundle]:
+    """Validate timing and bindings independently of the final prose."""
     segments = doc["segments"]
     index = next((i for i, s in enumerate(segments) if s["id"] == key), None)
     if index is None:
@@ -319,17 +321,20 @@ def segment_snapshot(doc: Dict[str, Any], segment_id: Optional[str] = None) -> T
         elif seg.get("transition") != "cut" or overlap:
             raise ValueError("a hard cut requires zero overlap")
         validate_masked_overlap(frames, overlap)
-        _text(seg.get("prompt"), "finalized prompt", 65536, True)
         bundle = segment_bindings(doc, seg)
     except (TypeError, ValueError) as error:
         raise ValueError(f"Segment {key}: {error}") from error
-    stable = prompt_tags(seg["prompt"], key, bundle, film["frame_picture_tags"], stable=True)
     width, height = canvas_from_megapixels(film["aspect_ratio"], film["megapixels"])
-    return (
-        {**seg, "prompt": stable},
-        VideoSettings(width, height, frames, film["aspect_ratio"], frame_picture_tags=film["frame_picture_tags"]),
-        bundle,
-    )
+    return seg, VideoSettings(width, height, frames, film["aspect_ratio"], frame_picture_tags=film["frame_picture_tags"]), bundle
+
+
+def segment_snapshot(doc: Dict[str, Any], segment_id: Optional[str] = None) -> Tuple[Dict[str, Any], VideoSettings, ResourceBundle]:
+    """Select and validate a render snapshot before any media I/O."""
+    key = segment_id if segment_id is not None else doc["selected"]
+    seg, settings, bundle = _segment_setup(doc, key)
+    prompt = _text(seg.get("prompt"), f"Segment {key} finalized prompt", 65536, True)
+    stable = prompt_tags(prompt, key, bundle, settings.frame_picture_tags, stable=True)
+    return {**seg, "prompt": stable}, settings, bundle
 
 
 def _draft_asset_resolver(assets: Sequence[Dict[str, Any]], attachments: Mapping[str, str]) -> Callable[[str], str]:
@@ -377,6 +382,24 @@ def validate_draft(
     prepared_assets: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Validate the complete response against the request snapshot without modifying finalized state."""
+    normalized, _ = _validate_proposal(doc, task, result, attachment_sources, prepared_assets, outline=False)
+    return normalized
+
+
+def validate_outline(doc: Dict[str, Any], result: Dict[str, Any], prepared_assets: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:
+    """Validate a plan before writing and return the available JSON byte budget for all prompts."""
+    return _validate_proposal(doc, "plan", result, None, prepared_assets, outline=True)
+
+
+def _validate_proposal(
+    doc: Dict[str, Any],
+    task: str,
+    result: Dict[str, Any],
+    attachment_sources: Optional[Mapping[str, str]],
+    prepared_assets: Optional[List[Dict[str, Any]]],
+    *,
+    outline: bool,
+) -> Tuple[Dict[str, Any], int]:
     # The bound also applies to direct callers, independently of provider output limits.
     result = read_json(json.dumps(result, ensure_ascii=False, separators=(",", ":")), RESULT_LIMIT, "director result")
     plan = task == "plan"
@@ -430,17 +453,21 @@ def validate_draft(
         seg["uid"] = prior.get("uid") or str(uuid.uuid4())
         seg["skill_locked"] = prior.get("skill_locked", False)
         try:
-            _segment_fields(seg, draft=True)
+            _segment_fields(seg, draft=True, outline=outline)
             required = prior["skill"] if seg["skill_locked"] else doc["film"]["writing_skill"]
             if required and required != seg["skill"]:
                 raise ValueError(f"expected writing skill {required}")
             for binding in seg["bindings"]:
                 binding["asset_id"] = resolve_asset(binding["asset_id"])
-            seg["prompt"] = TAG.sub(stable_tag, seg["prompt"])
+            if not outline:
+                seg["prompt"] = TAG.sub(stable_tag, seg["prompt"])
         except ValueError as error:
             raise ValueError(f"Segment {key}: {error}") from error
-        normalized, settings, _ = segment_snapshot(snapshot, key)
-        seg["prompt"] = _text(normalized["prompt"], f"Segment {key} normalized prompt", 65536, True)
+        if outline:
+            _segment_setup(snapshot, key)
+        else:
+            normalized, settings, _ = segment_snapshot(snapshot, key)
+            seg["prompt"] = _text(normalized["prompt"], f"Segment {key} normalized prompt", 65536, True)
         for binding in seg["bindings"]:
             if binding["role"] in ("first", "last") and binding.get("crop") and not binding.get("crop_basis_ratio"):
                 binding["crop_basis_ratio"] = doc["film"]["aspect_ratio"]
@@ -455,7 +482,12 @@ def validate_draft(
     if plan:
         candidate.update({key: result[key] for key in ("outline", "continuity", "coverage")})
         candidate["selected"] = doc["selected"] if doc["selected"] in ids else changed[0]["id"]
+    remaining = RESULT_LIMIT
+    # Allow for the missing JSON field and at least one UTF-8 byte of prose per writer.
+    count = len(changed) if outline else 0
     for value, limit, label in ((result, RESULT_LIMIT, "normalized Director result"), (candidate, DOCUMENT_LIMIT, "applied film")):
-        if len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > limit:
+        size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        remaining = min(remaining, limit - size - count * len(',"prompt":""'))
+        if remaining < count:
             raise ValueError(f"{label} exceeds the {limit // 1024} KiB size limit")
-    return result
+    return result, remaining

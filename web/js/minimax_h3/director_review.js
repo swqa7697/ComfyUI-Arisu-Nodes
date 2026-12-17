@@ -117,7 +117,7 @@ export function openDirectorReview(run, read, apply) {
         }
         const data = JSON.parse(state.draft);
         const segments = data.segments ?? [data.segment];
-        const children = [];
+        const children = run.usage ? [section('Generation usage', run.usage)] : [];
         if (data.segments) {
           const times = timeline({ ...doc, segments });
           const runtime = secondsLabel(times.at(-1)?.end ?? 0);

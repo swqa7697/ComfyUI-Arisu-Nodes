@@ -1,6 +1,6 @@
 # MiniMax H3 Prompt Workbench
 
-Draft a MiniMax H3 prompt with a Docker-isolated agent, review it, and send the
+Draft a MiniMax H3 prompt with a local model, a compatible API, Codex or Grok. Review the draft and send the
 finalized text downstream. **A normal Run only returns Finalized prompt.** It
 does not contact an agent, load motion context, or prepare references.
 
@@ -9,7 +9,7 @@ does not contact an agent, load motion context, or prepare references.
 1. Write Finalized prompt directly, or select an agent and skill on the left.
 2. Connect Video Settings and Resource Studio bundles, or advertise them.
    Reference notes follow active references; keyframes need no notes.
-3. Add trigger words and shot requirements, then click **Generate prompt**.
+3. Add trigger words and shot requirements, then click **Generate prompt**. For API and local models, review the prepared inputs and approve generation.
 4. Open **Generation results → Output prompt** to review or edit the result, then
    **Apply to Workbench**. Or choose **Apply output** on the node. Applying replaces
    Finalized prompt as one undoable edit; closing the dialog leaves it unchanged.
@@ -21,7 +21,7 @@ Generation prepares only the selected dependency graph. It never queues a
 downstream sampler or save node. Generate captures the current contexts once. Editing video
 settings, Resource Studio, Workbench fields, connections, or Finalized prompt does not cancel
 the job or clear its results. Those edits affect the next Generate. Contexts, finalized output,
-and the Docker job are independent; only Generate and Apply transfer information between them.
+and the generation job are independent. Only Generate and Apply transfer information between them.
 Apply replaces the current finalized text even when the contexts have changed; Undo restores
 that text. A result matching Finalized prompt is shown as Applied.
 
@@ -29,7 +29,7 @@ Generation and results survive Undo/Redo and switching between open workflow tab
 deleting the Workbench node, closing/replacing its workflow, or leaving the page releases the
 job. Imported and duplicated workflows start with no generation state.
 One generation runs at a time. Queuing and preparing inputs have a shared ten-minute limit.
-Once preparation finishes, the agent has up to 60 minutes to generate the prompt. Builds have a thirty-minute deadline.
+Generation has a 60-minute limit starting with the first call. Docker builds have a thirty-minute deadline.
 Cancellation affects this job; it does not interrupt unrelated ComfyUI work.
 
 ## Motion Context
@@ -55,10 +55,7 @@ Supported sources include the following nodes.
 If the index depends on an unsupported node, **Generate prompt** stops before queueing.
 Use a fixed index or disable motion context for that request. Normal rendering keeps the original connection for dynamic indices.
 
-Settings and reference preparation run on CPU without entering the video queue. Only
-motion preparation joins that queue, using the GPU for VAE decoding after earlier video
-jobs finish. Workbench uses a separate execution cache for this preparation, preserving
-video cache entries. Memory pressure, model offloading, and changes to the video workflow
+Settings and reference preparation run on CPU. Motion preparation joins the ComfyUI queue for VAE decoding after earlier jobs finish. Local text generation also runs on the queue. Workbench uses separate execution caches to preserve video cache entries. Memory pressure, model offloading, and changes to the video workflow
 can still cause reloads or recomputation.
 
 - Load index **0** returns no previous context: the first clip needs no VAE decode.
@@ -66,7 +63,7 @@ can still cause reloads or recomputation.
   back through its last five seconds. Workbench assumes Motion Context will trim 17 frames from the end
   of every clip, including the first. It samples the previous clip up to that cut and plans dialogue
   and action to finish before the current clip’s cut. Enable Geiru drop on Motion Context to match.
-  Workbench sends the stills from earliest to latest,
+  Workbench prepares the stills from earliest to latest,
   up to ten in total. Shorter clips supply fewer stills. When Save Latent records the predecessor's
   `pin_frames`, Workbench also skips that many frames at its start. Older latents without that
   metadata can include repeated opening frames among the earliest stills.
@@ -88,10 +85,38 @@ can still cause reloads or recomputation.
 
 ## Agent setup
 
-Open **Arisu → Prompt Workbench → Agents** in ComfyUI Settings, or use the
-node's **Setup** shortcut to the same interface. Build an image, complete the
-device-code login shown in Activity, and choose a supported model and effort.
-Only low, medium, and high efforts are exposed.
+Open **Settings → Arisu Nodes → Prompt Workbench → Agents** or the node’s **Setup** shortcut.
+Both Workbenches use these server settings. Use them only on a ComfyUI installation shared with trusted users.
+You can always edit and run finalized text without an agent.
+
+### API Profiles
+
+1. Select **API Profiles → Add profile**. Enter a display name, the public HTTPS base URL including any path prefix, and a relative **Chat path** such as `chat/completions`. The service must support OpenAI-compatible Chat Completions. Redirects and private network addresses are blocked.
+2. Choose **None**, **Bearer token** or **API key header**. For a named header, enter its name. Supply the key in **API key** only. The server stores keys separately from settings, in private, unencrypted files under `user/__arisu_nodes/`. Protect that directory and its backups. A duplicate needs its own key. Changing either destination or authentication detaches the old key.
+3. Enter the exact **Model ID**, context window, output limit and request limit in bytes (up to 64 MiB). For visual tasks, enable **Send images** and specify the image count and supported formats (WebP, PNG or both). Leave it off for text-only models.
+4. Set **Requested tokens**, choose the supported token parameter (`max_tokens` or `max_completion_tokens`) and set the timeout. Choose **Fenced JSON**, **JSON object** or **Strict JSON Schema** for Director. Enable streaming or supply temperature, Top P or seed only when supported.
+5. For cost estimates, enter a currency code and input and output prices per million tokens. The effective date is optional. Choose **Save profile**. If you supplied a relative **Models path**, reopen **Edit** and choose **Fetch models** for suggestions. You can always type the model ID yourself.
+6. **Test** asks for confirmation before sending one synthetic text request, which may incur charges. Saving a profile alone sends nothing to the endpoint. Select the saved profile in either Workbench. If a selection is unavailable or cleared on import, choose it again.
+
+### Local Models
+
+Choose **Local Models → Refresh** to update the installed list, then **Choose model**. Select an installed model and its loader type. Set the available generation options. From a Workbench, choose **Use this model** for a direct selection, or give the settings a name and choose **Save profile** to reuse them.
+
+**Test model** queues a synthetic text request after confirmation. Some installed encoders support only conditioning. A successful text test does not establish image support. If ComfyUI cannot generate the requested text or process the selected images, check the loader type or choose another installed generator. Workbench never downloads weights or switches models on failure.
+
+### Review inputs and recover a job
+
+For an API or local request, **Review inputs** shows where the material will go, the model, selected writing documents, reference notes or previous prompt when present, and the images in delivery order. API generation sends that material to the displayed service. Custom writing guides can include linked `.md` and `.txt` files inside the selected skill folder.
+
+Independent pictures and keyframes, the ends of each video selection and the newest motion still must fit. The review shows any dropped intermediate samples. This affects only the model inputs. If required images cannot fit, choose a model with more slots or edit the references and generate again. For a context or request size error, shorten the brief or guide, reduce references or choose a larger supported limit.
+
+Check **Call limit** and choose **Approve and generate** or **Cancel job**. Prompt generation normally needs one call. The limit counts attempts, including failed calls. Prices are estimates based on your rates and approximate token counts. **Cost unavailable** means no estimate is possible. Actual usage appears when reported. A timeout, cancellation or interrupted stream can still incur a charge.
+
+Closing the review leaves the job waiting for up to five minutes. Reopen the review on the node to continue. After expiry or a change to the selected profile or source files, start a new generation. When **Review retry** is offered, check the failure and revised call count before **Approve retry**. Each retry needs approval, with up to three retries per job. Cancelling a running local job may take time while ComfyUI finishes its current operation. A failed or cancelled job leaves your finalized work unchanged.
+
+### Codex and Grok Build
+
+Build an image, complete the device-code login shown in Activity, and choose a supported model and effort. Only low, medium, and high efforts are exposed.
 
 Under **Grok Build → Context window (tokens)**, **Model default** follows the selected
 model and shows its default token count when available. Choose a larger listed window
@@ -100,7 +125,6 @@ Director Workbench use the saved choice from the next generation. Selecting anot
 model resets the window to its default.
 
 Docker must already be installed and accessible to the ComfyUI server process.
-If unavailable, the left column is disabled and Finalized prompt stays editable.
 Images use `python:3.13-slim-trixie` and official standalone CLI distributions.
 If Workbench reports an outdated image, open **Agents**, select the named provider, and click **Update CLI** to resume generation.
 Images built before this check require one update per installed provider. After that, a change to shared agent code requires both images to be updated. A provider-specific change requires an update for that provider alone. Edits to mounted writing skills take effect on the next generation.
@@ -108,7 +132,7 @@ Updates preserve login. A failed update keeps the previously installed image. Co
 
 Agent accounts are shared by trusted users of this ComfyUI installation.
 The existing ComfyUI access boundary is trusted; this feature adds no login.
-Provider credentials remain in dedicated Docker volumes, never workflows.
+CLI credentials remain in dedicated Docker volumes, never workflows.
 Generation requires network access to the provider and may consume account usage.
 
 Bundled skills are **with-ref** (default for Ref2VA / Hybrid) and **no-ref** (T2VA / I2VA / FL2VA /
@@ -126,7 +150,7 @@ mount of the ComfyUI installation.
 Switch **Codex / Grok Build** tabs in agent settings to leave more space for colored build
 and login logs. Device-login URLs open directly in your browser.
 
-**Generation results** is always available. Its **Activity** tab shows provider-exposed
+**Generation results** is always available. For Codex and Grok, the **Activity** tab shows provider-exposed
 analysis directly, with context metadata, tool arguments, and loaded skill files in collapsed
 details. Expand a tool row to inspect its text. Repeated provider updates refresh the same row,
 preserving expanded details. Scroll up to pause following new output, or choose
@@ -154,7 +178,7 @@ generation continues.
 Selected media and motion stills are cached beneath ComfyUI temp, bounded to 2 GiB and expired
 after 30 idle minutes. Closing/removing the workflow releases its interests.
 
-Generation disables native CLI sandboxes inside Docker and never asks for approval or decisions.
+Docker generation disables native CLI sandboxes inside Docker and never asks for approval or decisions.
 Docker protects the root filesystem and input/skill mounts; writable locations are limited to CLI
 runtime state and authentication. Immutable policies disable web, shell, edits, delegation and
 unrelated reads. Results come from provider streams, never a generated file.
@@ -165,7 +189,7 @@ invalid output, mismatched attachments, and incomplete context/skill reads fail 
 
 Scroll over the panel to zoom the graph; hold the middle mouse button to pan. Overflowing editors keep normal vertical scrolling; Ctrl+wheel zooms the graph there.
 
-Agent activity displays provider-exposed thoughts as readable text. Expand tool and other detail sections to inspect their full output.
+## Media limits
 
 Prepared images preserve transparency, apply selected crops, and use lossless WebP, with a
 32 MiB limit per image, including keyframes, video stills, and motion stills.

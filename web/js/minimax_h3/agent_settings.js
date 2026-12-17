@@ -3,6 +3,7 @@ import { api } from '../../../../scripts/api.js';
 import { app } from '../../../../scripts/app.js';
 import { closeOnBackdropClick, el } from '../common/dom.js';
 import { ACTIVITY_STYLE, createActivity } from './agent_activity.js';
+import { PROFILE_STYLE, profilesPanel } from './agent_profiles.js';
 
 const ROUTE = '/arisu/workbench';
 let pending;
@@ -68,15 +69,15 @@ export async function agentStatus(force = false) {
 }
 
 /** Post a fixed structured action, with consistent error handling. */
-export async function workbenchRequest(path, value) {
+export async function workbenchRequest(path, value, owner) {
   const response = await api.fetchApi(ROUTE + path, {
     method: 'POST',
     keepalive: path === '/release',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(owner && { 'X-Arisu-Owner': owner }) },
     body: JSON.stringify(value),
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error ?? 'Workbench request failed');
+  if (!response.ok) throw Object.assign(new Error(data.error ?? 'Workbench request failed'), { status: response.status });
   checked = 0;
   return data;
 }
@@ -114,7 +115,7 @@ async function confirmRemoval(agent, parent) {
 }
 
 /** Open the same management dialog from Settings or any Workbench node. */
-export function openAgentSettings(selected = 'codex', parent = document.body) {
+export function openAgentSettings(selected = 'codex', parent = document.body, options = {}) {
   if (active) {
     active.focus();
     return;
@@ -124,7 +125,11 @@ export function openAgentSettings(selected = 'codex', parent = document.body) {
   const content = el('div', { className: 'content' });
   const error = el('p', { className: 'error', role: 'status', ariaLive: 'polite' });
   const activity = createActivity();
-  selected = selected === 'grok' ? 'grok' : 'codex';
+  const categories = ['codex', 'grok', 'api', 'native'];
+  if (!categories.includes(selected)) selected = 'api';
+  const direct = () => selected === 'api' || selected === 'native';
+  const infoLine = el('p');
+  const area = el('div');
   let latest;
   let refreshing = false;
   let closed = false;
@@ -133,18 +138,26 @@ export function openAgentSettings(selected = 'codex', parent = document.body) {
   let signature = '';
   const sections = el('div');
   const tabs = el('div', { className: 'tabs', role: 'tablist', ariaLabel: 'Agents' });
-  const tabButtons = ['codex', 'grok'].map((agent, index) => {
+  const tabButtons = categories.map((agent, index) => {
     const button = el('button', {
       id: `arisu-tab-${agent}`,
       role: 'tab',
-      textContent: agent === 'codex' ? 'Codex' : 'Grok Build',
+      textContent: ['Codex', 'Grok Build', 'API Profiles', 'Local Models'][index],
       onclick: () => select(agent),
       onkeydown: (event) => {
         const next =
-          event.key === 'Home' ? 0 : event.key === 'End' ? 1 : ['ArrowLeft', 'ArrowRight'].includes(event.key) ? 1 - index : null;
+          event.key === 'Home'
+            ? 0
+            : event.key === 'End'
+              ? categories.length - 1
+              : event.key === 'ArrowLeft'
+                ? (index + categories.length - 1) % categories.length
+                : event.key === 'ArrowRight'
+                  ? (index + 1) % categories.length
+                  : null;
         if (next === null) return;
         event.preventDefault();
-        select(next ? 'grok' : 'codex');
+        select(categories[next]);
         tabButtons[next].focus();
       },
     });
@@ -153,19 +166,51 @@ export function openAgentSettings(selected = 'codex', parent = document.body) {
   });
   tabs.append(...tabButtons);
   function select(agent) {
+    if (direct() && selected === agent) return;
     selected = agent;
     signature = '';
+    error.textContent = '';
     activity.reset();
     draw();
-    void refresh();
+    if (!direct()) void refresh();
   }
   function draw() {
     tabButtons.forEach((button, index) => {
-      const chosen = selected === (index ? 'grok' : 'codex');
+      const chosen = selected === categories[index];
       button.setAttribute('aria-selected', String(chosen));
       button.tabIndex = chosen ? 0 : -1;
     });
-    if (latest) sections.replaceChildren(card(selected, latest.agents?.[selected], latest.docker, latest.operation));
+    const profiles = direct();
+    area.className = profiles ? 'settings-area profiles' : 'settings-area';
+    infoLine.textContent =
+      'Shared by trusted users of this ComfyUI instance.' +
+      (profiles ? ' Profiles are shared by Prompt and Director.' : ' Login uses a browser device code shown in the logs below.');
+    activity.element.style.display = profiles ? 'none' : '';
+    if (!latest) return;
+    if (!profiles) {
+      sections.replaceChildren(card(selected, latest.agents?.[selected], latest.docker, latest.operation));
+      return;
+    }
+    const category = selected;
+    sections.replaceChildren(
+      profilesPanel(selected, latest, {
+        request: workbenchRequest,
+        refresh: async () => {
+          latest = await agentStatus(true);
+          if (!closed && category === selected) {
+            draw();
+            tabButtons[categories.indexOf(selected)].focus();
+          }
+        },
+        selection: options.selection,
+        choose:
+          options.choose &&
+          ((kind, id, settings) => {
+            dialog.close();
+            options.choose(kind, id, settings, latest);
+          }),
+      }),
+    );
   }
   async function action(agent, operation, extra = {}) {
     if (operation === 'remove' && !(await confirmRemoval(agent === 'codex' ? 'Codex' : 'Grok Build', dialog))) return;
@@ -279,16 +324,18 @@ export function openAgentSettings(selected = 'codex', parent = document.body) {
   }
   async function refresh(force = false) {
     if (refreshing || closed) return;
+    const startTab = selected;
     refreshing = true;
     try {
       const status = await agentStatus(force);
       if (closed) return;
       latest = status;
       const next = JSON.stringify(status);
-      if (next !== signature) {
+      if (next !== signature && (!direct() || !sections.lastChild || startTab === selected)) {
         signature = next;
         draw();
       }
+      if (direct()) return;
       const more = await activity.read({ agent: selected });
       if (more && !closed) setTimeout(() => void refresh(), 0);
       if (status.operation?.error) error.textContent = status.operation.error;
@@ -298,14 +345,11 @@ export function openAgentSettings(selected = 'codex', parent = document.body) {
       refreshing = false;
     }
   }
-  content.append(
-    el('p', { textContent: 'Shared by trusted users of this ComfyUI instance. Login uses a browser device code shown in the logs below.' }),
-    error,
-    el('div', { className: 'settings-area' }, [tabs, sections]),
-    activity.element,
-  );
+  area.append(tabs, sections);
+  content.append(infoLine, error, area, activity.element);
+  dialog.addEventListener('keydown', (event) => event.stopPropagation());
   dialog.append(
-    el('style', { textContent: STYLE + ACTIVITY_STYLE }),
+    el('style', { textContent: STYLE + ACTIVITY_STYLE + PROFILE_STYLE }),
     el('header', {}, [
       el('strong', { textContent: 'Prompt Workbench · Agents' }),
       el('button', { textContent: 'Close', onclick: () => dialog.close() }),
@@ -324,7 +368,9 @@ export function openAgentSettings(selected = 'codex', parent = document.body) {
   dialog.showModal();
   draw();
   void refresh(true);
-  timer = setInterval(() => void refresh(), 2000);
+  timer = setInterval(() => {
+    if (!direct()) void refresh();
+  }, 2000);
 }
 
 app.registerExtension({
@@ -388,3 +434,72 @@ app.registerExtension({
     },
   ],
 });
+
+/** Use one opaque selection in both Workbenches. Labels never participate in routing. */
+export function agentPicker(status, kind, id, nativeChoice, selectAgent) {
+  const choices = ['codex', 'grok'].map((key) => ({
+    ...status?.agents?.[key],
+    id: '',
+    kind: key,
+    label: key === 'codex' ? 'Codex' : 'Grok Build',
+    ready: !!status?.docker && !!status.agents?.[key]?.ready,
+  }));
+  for (const row of status?.profiles ?? []) choices.push({ ...row, label: (row.kind === 'api' ? 'API · ' : 'Local · ') + row.label });
+  for (const model of status?.native?.models ?? [])
+    choices.push({
+      ...model,
+      kind: 'native',
+      label: 'Installed · ' + model.label,
+      direct: true,
+      ready: !status.native.reason,
+      error: status.native.reason,
+    });
+  const current = choices.find((item) => item.kind === kind && item.id === id) ?? {
+    kind,
+    id,
+    label: 'Unavailable · ' + (id || kind),
+    ready: false,
+    error: kind === 'api' && !id ? 'Choose an API profile.' : 'Select an available agent or model.',
+  };
+  if (!choices.includes(current)) choices.push(current);
+  if (current.direct && nativeChoice?.revision && current.revision !== nativeChoice.revision) {
+    current.ready = false;
+    current.error = 'Installed model changed. Choose it again in Local Models.';
+  }
+  const key = (item) => (item.id ? item.kind + ':' + item.id : item.kind);
+  const picker = el('select', { ariaLabel: 'Agent', title: current.label }, [
+    ...choices.map((item) => el('option', { value: key(item), textContent: item.label })),
+    el('option', { value: 'manage-api', textContent: 'API Profiles…' }),
+    el('option', { value: 'manage-native', textContent: 'Local Models…' }),
+  ]);
+  const settings = (selected = kind) =>
+    openAgentSettings(selected, document.body, {
+      selection: current.direct ? { model_id: id, options: nativeChoice?.options } : undefined,
+      choose: selectAgent,
+    });
+  picker.value = key(current);
+  picker.onchange = () => {
+    const next = choices.find((item) => key(item) === picker.value);
+    if (next) selectAgent(next.kind, next.id);
+    else {
+      const selected = picker.value === 'manage-native' ? 'native' : 'api';
+      picker.value = key(current);
+      settings(selected);
+    }
+  };
+  const options = { agent: kind };
+  if (kind === 'api' || kind === 'native') {
+    options.selection_id = id;
+    options.revision = current.revision;
+    if (current.direct) options.native_options = { ...nativeChoice?.options };
+  }
+  return { picker, settings, current, options };
+}
+
+export function saveNativeOptions(node, id, settings, status) {
+  const model = status?.native?.models?.find((item) => item.id === id);
+  if (model) {
+    node.properties ??= {};
+    node.properties.arisuNative = { revision: model.revision, options: settings ?? {} };
+  } else if (node.properties) delete node.properties.arisuNative;
+}

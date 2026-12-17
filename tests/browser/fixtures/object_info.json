@@ -125,7 +125,9 @@
             "multiselect": false,
             "options": [
               "codex",
-              "grok"
+              "grok",
+              "api",
+              "native"
             ]
           }
         ],
@@ -232,6 +234,14 @@
             "default": true,
             "socketless": true
           }
+        ],
+        "selection_id": [
+          "STRING",
+          {
+            "default": "",
+            "socketless": true,
+            "multiline": false
+          }
         ]
       },
       "hidden": {
@@ -263,7 +273,8 @@
         "context_latent",
         "vae",
         "prepare_job",
-        "motion_enabled"
+        "motion_enabled",
+        "selection_id"
       ],
       "hidden": [
         "unique_id",

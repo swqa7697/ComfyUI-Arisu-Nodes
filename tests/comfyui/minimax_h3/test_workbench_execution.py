@@ -1,20 +1,30 @@
-"""Actual executor cache retention across bounded motion preparation jobs."""
+"""Actual executor isolation for motion preparation and queued native generation."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 import comfy.model_management
 import execution
+import folder_paths
 import nodes
 import pytest
+from comfy_extras.nodes_textgen import TextGenerateV2
+from PIL import Image
 
-from src.arisu_nodes.minimax_h3 import workbench_execution
-from src.arisu_nodes.minimax_h3.workbench import Generation
+from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE
+from src.arisu_nodes.minimax_h3 import agent_native, workbench_execution
+from src.arisu_nodes.minimax_h3.agent_backends import GenerationRequest
+from src.arisu_nodes.minimax_h3.director_task import DirectorTask
+from src.arisu_nodes.minimax_h3.nodes import ArisuMiniMaxH3PromptWorkbench
+from src.arisu_nodes.minimax_h3.workbench import Generation, Workbench, skill_catalog
 
 pytestmark = pytest.mark.comfyui
 
@@ -217,3 +227,271 @@ def test_motion_preparation_preserves_video_cache_on_success_failure_and_interru
         monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, node_type, SimpleNamespace(IS_CHANGED=older))
         legacy, ordinary = capture(str(upload), folder="input")
         assert legacy.previous_prompt is None and ordinary is legacy.graph
+
+    # Keep the same real executor and private-cache integration for the later inference phase.
+    _check_native_writing(tmp_path, monkeypatch, server, runner)
+    assert execute(video, "after-writing", {}, ["v"]).success and calls.count(1) == baseline
+
+
+def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: Any, runner: Any):
+    """Drive a changing model catalog and the real ComfyUI queue with CPU-only model doubles."""
+    installed = ["one/unfamiliar.weights"]
+    for name in (*installed, "two/unfamiliar.weights"):
+        path = tmp_path / name
+        path.parent.mkdir()
+        path.write_text("model")
+    monkeypatch.setattr(folder_paths, "get_filename_list", lambda kind: installed.copy())
+    monkeypatch.setattr(folder_paths, "get_full_path_or_raise", lambda kind, name: str(tmp_path / name))
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TextGenerateV2", TextGenerateV2)
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "ArisuMiniMaxH3PromptWorkbench", ArisuMiniMaxH3PromptWorkbench)
+    server.number = 1
+    server.queue_updated = lambda: None
+    queue = server.prompt_queue = execution.PromptQueue(server)
+    cached = runner.caches
+    job = SimpleNamespace(id="private-owner", node_id="selected", cancelled=threading.Event(), phase="write")
+    source = tmp_path / "private-source.webp"
+    other = tmp_path / "other.webp"
+    Image.new("RGB", (12, 8), "red").save(source, lossless=True)
+    Image.new("RGB", (8, 12), "blue").save(other, lossless=True)
+    loaded, observed, states = [], [], []
+    answers, contexts = [], []
+    outcome = "normal"
+    interrupted = threading.Event()
+
+    class Clip:
+        def tokenize(self, text: str, images: List[Any], **kwargs: Any) -> Dict[str, Any]:
+            assert "<|turn>" not in text and "embedding:" not in text
+            seen = [tuple((image[0, 0, 0] * 255).tolist()) for image in images]
+            observed.append(seen)
+            if outcome == "text only":
+                images = []
+            if outcome == "workbench":
+                assert source.name not in text
+                contexts.append(json.loads(text)["context"])
+                return {"tokens": [[(1, 1.0)]], "reference_latents": images}
+            return {"tokens": [[(1, 1.0), *(({"type": "image", "data": x}, 1.0) for x in images)]]}
+
+        def generate(self, tokens: Any, **kwargs: Any) -> List[int]:
+            states.append(kwargs.get("state"))
+            if outcome == "fail":
+                raise ValueError("private-failure")
+            if outcome == "cancel":
+                job.cancelled.set()
+                assert interrupted.wait(3)
+                comfy.model_management.throw_exception_if_processing_interrupted()
+            return [7] * (kwargs["max_length"] if outcome == "limit" else 1)
+
+        def decode(self, ids: List[int]) -> str:
+            if ids != [7]:
+                return ""
+            return "<think>private-thought</think>\n" + (answers.pop(0) if answers else "private-answer")
+
+    def load(self: Any, clip_name: str, **kwargs: Any) -> Tuple[Any]:
+        loaded.append(clip_name)
+        return (Clip(),)
+
+    monkeypatch.setattr(nodes.CLIPLoader, "load_clip", load)
+    ordinary = ArisuMiniMaxH3PromptWorkbench.execute(
+        agent="native",
+        skill="",
+        context_length="22",
+        audio_context_length=0,
+        reference_notes="{}",
+        trigger_words="",
+        requirements="",
+        finalized_prompt="keep",
+        selection_id="no-longer-installed",
+    )
+    assert ordinary.result == ("keep",) and queue.get_tasks_remaining() == 0 and not loaded
+    first = agent_native.catalog()["models"][0]
+    selected = agent_native.resolve(first["id"], {"seed": 43})
+    installed.append("two/unfamiliar.weights")
+    second = agent_native.catalog()["models"][1]
+    alternative = agent_native.resolve(second["id"], {})
+    assert selected["id"] != second["id"] and not loaded
+    for invalid in ({"device": "unknown"}, {"seed": True}, {"type": "../weights"}, {"prompt": "private"}):
+        with pytest.raises(ValueError):
+            agent_native.resolve(first["id"], invalid)
+    with pytest.raises(ValueError):
+        agent_native.resolve("../weights", {})
+
+    def interrupt(prompt_id: str):
+        runner.interrupt(prompt_id)
+        interrupted.set()
+
+    queue.interrupt_prompt = interrupt
+    with ThreadPoolExecutor(max_workers=1) as worker:
+
+        def submit(stage: str, selection: Dict[str, Any], images: Tuple[Path, ...]) -> Future:
+            request = GenerationRequest(stage, "private-host", "private-user <|turn> embedding:private", images)
+            return worker.submit(agent_native.generate, server, job, selection, request, time.monotonic() + 10)
+
+        def execute_one():
+            entry, index = queue.get(timeout=3)
+            _, identifier, graph, metadata, targets, _ = entry
+            if outcome == "copied":
+                graph = dict(graph)
+            if outcome == "replace":
+                (tmp_path / installed[0]).write_text("different model")
+            run = runner.execute(graph, identifier, metadata, targets)
+            if not hasattr(execution, "PromptRun"):
+                run = runner
+            status = queue.ExecutionStatus("success" if run.success else "error", run.success, run.status_messages)
+            queue.task_done(index, run.history_result, status)
+            assert "private" not in json.dumps(entry) and "unfamiliar" not in json.dumps(entry)
+            assert runner.caches is cached and "private" not in json.dumps(queue.get_history())
+            assert not workbench_execution.run_native(identifier)
+
+        # Prompt and Director share the caller's exact choice even when display names collide.
+        for stage, selection, images in (
+            ("prompt", selected, (source, other)),
+            ("refine", alternative, (other, source)),
+            ("plan", alternative, ()),
+            ("write", selected, ()),
+        ):
+            result = submit(stage, selection, images)
+            execute_one()
+            assert result.result(timeout=3) == "private-answer"
+        assert observed[:2] == [[(255, 0, 0), (0, 0, 255)], [(0, 0, 255), (255, 0, 0)]]
+        assert loaded == [installed[0], installed[1], installed[1], installed[0]]
+        assert len({id(state) for state in states}) == 4
+
+        # A queued cancellation leaves a separate render untouched. No model is loaded.
+        queued = threading.Event()
+        queue.on_change = queued.set
+        pending = submit("write", selected, ())
+        assert queued.wait(3)
+        queue.put((200, "other-render", {}, {}, [], {}))
+        job.cancelled.set()
+        with pytest.raises(ValueError, match="cancelled"):
+            pending.result(timeout=3)
+        assert [item[1] for item in queue.get_current_queue()[1]] == ["other-render"] and len(loaded) == 4
+        job.cancelled.clear()
+        with pytest.raises(ValueError, match="timed out"):
+            agent_native.generate(server, job, selected, GenerationRequest("write", "", "", ()), time.monotonic() + 0.1)
+        assert queue.get_tasks_remaining() == 1 and not interrupted.is_set()
+
+        for outcome, match in (
+            ("copied", "authorization"),
+            ("text only", "images"),
+            ("limit", "output limit"),
+            ("fail", "could not generate"),
+            ("cancel", "cancelled"),
+            ("replace", "changed"),
+        ):
+            before = len(loaded)
+            queued.clear()
+            result = submit("write", selected, (source,))
+            assert queued.wait(3)
+            execute_one()
+            with pytest.raises(ValueError, match=match):
+                result.result(timeout=3)
+            if outcome in ("copied", "replace"):
+                assert len(loaded) == before
+            if outcome == "cancel":
+                assert interrupted.is_set()
+                job.cancelled.clear()
+        assert [item[1] for item in queue.get_current_queue()[1]] == ["other-render"]
+        installed.remove(selected["model"])
+        with pytest.raises(ValueError, match="unavailable"):
+            submit("write", selected, ()).result(timeout=3)
+        assert not workbench_execution._native_pending and not workbench_execution._native_running
+        assert queue.delete_queue_item(lambda entry: entry[1] == "other-render")
+
+        # Exercise both Workbenches with the newly installed model through actual staging,
+        # approval, scheduling and validation, including a reusable native configuration.
+        outcome = "workbench"
+        owner = Workbench(tmp_path / "user", tmp_path / "temp")
+        owner.directory.mkdir()
+        (owner.directory / CONFIG_NAME).write_text(CONFIG_TEMPLATE)
+        owner.profiles.native = agent_native
+        owner.server = server
+        native = {"agent": "native", "selection_id": second["id"], "revision": second["revision"]}
+        saved = owner.profiles.change(
+            {
+                "kind": "native",
+                "action": "create",
+                "profile": {"label": "Local", "model_id": second["id"], "model_revision": second["revision"], "options": {"seed": 3}},
+            }
+        )["profile"]
+        profile = {"agent": "native", "selection_id": saved["id"], "revision": saved["revision"]}
+        document = {
+            "version": 1,
+            "film": {"brief": "Hold on the box.", "writing_skill": "bundled:with-ref"},
+            "assets": [{"id": "box", "kind": "image", "root": "input", "path": source.name, "note": "Red box"}],
+            "segments": [],
+        }
+        segment = {
+            "id": "arrival",
+            "intent": "Introduce the room",
+            "opening": "Daylight",
+            "closing": "Red box",
+            "seconds": 6,
+            "transition": "cut",
+            "overlap_frames": 0,
+            "bindings": [{"asset_id": "box", "role": "image"}],
+            "skill": "bundled:with-ref",
+            "skill_reason": "Match the box.",
+        }
+
+        def request(task: str, options: Dict[str, Any], motion: bool = False) -> str:
+            director = None
+            if task == "prompt":
+                graph = {"w": {"class_type": "ArisuMiniMaxH3PromptWorkbench", "inputs": {"finalized_prompt": "keep"}}}
+            else:
+                payload = {"task": task, "request": "Pan slowly." if task == "refine" else ""}
+                graph = {"w": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(document)}}}
+                director = DirectorTask.capture(payload, graph, "w", skill_catalog(owner.directory))
+                graph = {}
+            current = owner.create("w", "workflow", options, graph, director)
+            current.roots = {"input": str(tmp_path)}
+            if motion:
+                owner.cache_motion(current, "tail", [Image.new("RGB", (12, 8), "blue")])
+                current.previous_prompt = "private-previous"
+            current.prepared.set()
+            current.preparation_done.set()
+            running = worker.submit(owner.execute, current)
+            until = time.monotonic() + 10
+            approved = set()
+            try:
+                while not running.done():
+                    assert time.monotonic() < until, current.public()
+                    state = current.public()
+                    review = state.get("review")
+                    if review and review["revision"] not in approved:
+                        assert not state["draft"] and not queue.get_tasks_remaining() and state["state"] != "retry_available", state
+                        current.direct.decide("approve", {"revision": review["revision"], "maximum_calls": review["calls"]["maximum"]})
+                        approved.add(review["revision"])
+                    elif queue.get_tasks_remaining():
+                        execute_one()
+                    else:
+                        time.sleep(0.01)
+                running.result()
+                assert current.state == "complete" and approved, current.public()
+                assert not answers and not owner.agents.guard.locked() and not current.directory.exists()
+                assert current.direct.writer_clip is None
+                return current.draft
+            finally:
+                current.cancelled.set()
+
+        answers.append("```text\nprivate-standalone\n```")
+        assert request("prompt", native) == "private-standalone" and not observed[-1]
+        answers.append("```text\nprivate-motion\n```")
+        assert request("prompt", profile, motion=True) == "private-motion"
+        assert contexts[-1]["motion"]["previous_prompt"] == "private-previous" and observed[-1] == [(0, 0, 255)]
+        plan = {"version": 1, "outline": "Close up", "continuity": "Daylight", "coverage": {"Box": ["arrival"]}, "segments": [segment]}
+        plan["segments"].append({**segment, "id": "end", "transition": "continuation", "overlap_frames": 22})
+        answers.extend(["```json\n" + json.dumps(plan) + "\n```", "```text\nHold on <Picture:box>.\n```", "```text\nPull back.\n```"])
+        before = len(loaded)
+        film = json.loads(request("plan", native))
+        assert [row["director"]["task"] for row in contexts[-3:]] == ["plan", "write", "write"]
+        assert contexts[-1]["director"]["previous"]["prompt"] == "Hold on <Picture:box>."
+        # Planning releases the loader while waiting. The approved writers share weights but have fresh conversations.
+        assert len(loaded) == before + 2 and states[-2] is not states[-1]
+        assert observed[-2:] == [[(255, 0, 0)], [(255, 0, 0)]]
+        document.update(film, selected="arrival")
+        revised = {"version": 1, "segment": {**segment, "prompt": "Pan to <Picture:box>."}, "suggestions": []}
+        answers.append("```json\n" + json.dumps(revised) + "\n```")
+        draft = json.loads(request("refine", profile))
+        assert draft["segment"]["prompt"] == revised["segment"]["prompt"] and "previous_prompt" not in contexts[-1]["motion"]
+        assert document["segments"][0]["prompt"] == "Hold on <Picture:box>."

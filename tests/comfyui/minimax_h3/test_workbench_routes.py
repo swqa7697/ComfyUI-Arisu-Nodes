@@ -6,11 +6,13 @@ import asyncio
 import json
 import shutil
 import threading
+import uuid
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -502,6 +504,10 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 assert result["state"] == "failed" and "asset box" in result["error"] and not result["draft"]
                 assert document == submitted
                 assert calls == ["plan"] * 4 + ["refine"] * 12 and not queued
+            with monkeypatch.context() as local:
+                local.setattr(owner, "execute", real_execute)
+                local.setattr(workbench_routes, "image_roots", lambda *args: {"input": str(root), "output": str(output)})
+                await _direct_profiles(client, owner, local, root)
             # Real operations still refuse concurrent generation immediately.
             owner.agents.guard.acquire()
             try:
@@ -582,3 +588,348 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
         assert any(job.workflow == "cancelled-tab" and job.cancelled.is_set() for job in owner.jobs.values())
 
     asyncio.run(scenario())
+
+
+async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.MonkeyPatch, root: Path):
+    """Exercise two saved connections through the HTTP boundary without a real provider."""
+    patch.setattr(owner.agents, "status", lambda: {"docker": False, "agents": {}})
+    patch.setattr(owner.agents, "require_current_image", lambda *args: pytest.fail("Docker admission on direct job"))
+    base = "/arisu/workbench"
+    token = uuid.uuid4().hex
+    headers = {"X-Arisu-Owner": token}
+    key = "synthetic-private-value"
+    credentials = (key + "-first", key + "-second")
+    received = []
+    cases = []
+    stream_open = asyncio.Event()
+    release_stream = asyncio.Event()
+    segment = {
+        "id": "s1",
+        "intent": "Arrival",
+        "opening": "Red box",
+        "closing": "Lid opens",
+        "transition": "cut",
+        "overlap_frames": 0,
+        "seconds": 10,
+        "bindings": [{"asset_id": "box", "role": "image"}],
+        "skill": "bundled:with-ref",
+        "skill_reason": "Show box.",
+    }
+    document = {
+        "version": 1,
+        "film": {"brief": "Open the box", "min_seconds": 10, "max_seconds": 10, "target_runtime": "1 min"},
+        "assets": [{"id": "box", "kind": "image", "root": "input", "path": "prop.png", "note": "Red prop"}],
+        "segments": [],
+    }
+
+    async def endpoint(request: web.Request) -> web.StreamResponse:
+        streaming = request.path.startswith("/other/")
+        if streaming:
+            assert request.headers["X-Key"] == credentials[1] and "Authorization" not in request.headers
+        else:
+            assert request.headers["Authorization"] == "Bearer " + credentials[0] and "X-Key" not in request.headers
+        if request.method == "GET":
+            assert request.path == "/other/suggest"
+            return web.json_response({"data": [{"id": "fictional-choice"}]})
+        raw = await request.text()
+        assert key not in raw and "prop.png" not in raw and "/inputs/" not in raw
+        data = json.loads(raw)
+        assert request.path == ("/other/chat" if streaming else "/team/v3/respond")
+        assert data["stream"] is streaming and data["model"] == ("second" if streaming else "manual-id")
+        assert ("max_completion_tokens" in data) is streaming and ("max_tokens" in data) is not streaming
+        assert "tools" not in data and "temperature" not in data
+        content = data["messages"][1]["content"]
+        text = "A short test."
+        if len(content) > 1:
+            assert content[1]["image_url"]["url"].startswith("data:image/png;" if streaming else "data:image/webp;")
+            packet = json.loads(content[0]["text"])
+            context = packet["context"]
+            assert context["assets"][0]["attachment_index"] == 1 and context["assets"][0]["note"] == "Red prop"
+            assert all("file" not in row and "name" not in row and "path" not in row for row in context["assets"])
+            assert "get_context" not in content[0]["text"] and "read_skill" not in content[0]["text"]
+            task = context.get("director", {})
+            stage = task.get("task", "prompt")
+            label = task["selected"] if stage == "write" else stage
+            received.append(label)
+            if stage == "plan":
+                rows = [segment] + [{**segment, "id": f"s{i}", "transition": "continuation", "overlap_frames": 22} for i in range(2, 8)]
+                coverage = [{"requirement": "Open", "segment_ids": ["s1"]}] if streaming else {"Open": ["s1"]}
+                text = json.dumps({"version": 1, "outline": "Arrival", "continuity": "Same box", "coverage": coverage, "segments": rows})
+            elif stage == "refine":
+                text = json.dumps({"version": 1, "segment": {**segment, "prompt": "Close <Picture:box>."}, "suggestions": []})
+            else:
+                assert "response_format" not in data
+                text = "```markdown\nHold on the box. 雨\n```"
+                if label == "s4" and received.count("s4") == 1:
+                    text = "```text\nAn invented <Picture:missing>.\n```"
+            if stage in ("plan", "refine"):
+                assert data["response_format"]["type"] == ("json_schema" if streaming else "json_object")
+        mode = cases.pop(0) if cases else ""
+        if mode == "redirect":
+            raise web.HTTPFound("https://forbidden.example.org")
+        if mode.isdigit():
+            return web.Response(status=int(mode), text=key)
+        if mode == "bad-utf8":
+            return web.Response(body=b'{"choices":"\xff"}')
+        if mode == "too-large":
+            return web.Response(body=b" " * (2 * 1024 * 1024 + 1))
+        if mode == "invalid":
+            return web.Response(body=b'{"choices":[],"choices":[]}')
+        usage = {"prompt_tokens": 100, "completion_tokens": 10}
+
+        def answer(finish: str, body: Dict[str, Any]) -> Dict[str, Any]:
+            return {"choices": [{"index": 0, "finish_reason": finish, "delta" if streaming else "message": body}], "usage": usage}
+
+        packet = answer(
+            "length" if mode == "truncated" else "stop", {"role": "assistant", "content": text, "reasoning_content": "private-reasoning"}
+        )
+        if mode == "tool":
+            packet["choices"][0]["message"]["tool_calls"] = [{"id": "bad"}]
+        if not streaming:
+            return web.json_response(packet)
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        data = ("data: " + json.dumps(packet, ensure_ascii=False) + "\r\n\r\n").encode()
+        await response.write(data[:23])
+        await response.write(data[23:])
+        if mode == "hold":
+            stream_open.set()
+            await release_stream.wait()
+        elif mode != "interrupted":
+            await response.write(b"data: [DONE]\n\n")
+        return response
+
+    service = web.Application()
+    service.router.add_route("*", "/{path:.*}", endpoint)
+    async with TestServer(service) as fixture:
+        original = aiohttp.ClientSession.request
+
+        def route(session: Any, method: str, url: Any, **kwargs: Any) -> Any:
+            # Replace only the final network hop. Both real protocol parsers consume socket responses.
+            if isinstance(url, str) and url.startswith("https://"):
+                assert kwargs["allow_redirects"] is False
+                path = url.split(".example.org", 1)[1]
+                assert url == ("https://two.example.org" if path.startswith("/other/") else "https://one.example.org") + path
+                url = fixture.make_url(path)
+            return original(session, method, url, **kwargs)
+
+        patch.setattr(aiohttp.ClientSession, "request", route)
+
+        async def post(path: str, value: Dict[str, Any], status: int = 200) -> Dict[str, Any]:
+            response = await client.post(base + path, json=value, headers=headers)
+            assert response.status == status, (path, await response.text())
+            assert key not in await response.text()
+            return await response.json()
+
+        async def poll(path: str, expected: str) -> Dict[str, Any]:
+            for _ in range(500):
+                response = await client.get(base + path, headers=headers)
+                state = await response.json()
+                assert key not in str(state) and "private-reasoning" not in str(state)
+                if state["state"] == expected:
+                    if expected in ("complete", "cancelled", "failed") and owner.agents.guard.locked():
+                        await asyncio.sleep(0.01)
+                        continue
+                    return state
+                assert state["state"] in ("preparing", "generating", "cancelling"), state
+                await asyncio.sleep(0.01)
+            raise AssertionError(state)
+
+        async def approve(path: str, state: Dict[str, Any], action: str = "approve"):
+            review = state["review"]
+            assert not state["draft"] and review["documents"] and review["images"]
+            value = {"revision": review["revision"], "maximum_calls": review["calls"]["maximum"]}
+            response = await client.post(base + path + "/" + action, json=value)
+            assert response.status == 404
+            responses = await asyncio.gather(*(client.post(base + path + "/" + action, json=value, headers=headers) for _ in range(2)))
+            assert sorted(r.status for r in responses) == [200, 409]
+
+        async def start(profile: Dict[str, Any], kind: str = "prompt") -> str:
+            opts = {"agent": "api", "selection_id": profile["id"], "revision": profile["revision"]}
+            value = {"workflow": "direct", "node_id": "w", "options": opts, "submission_id": uuid.uuid4().hex, "owner": token}
+            if kind == "prompt":
+                resources = {
+                    "version": 1,
+                    "keyframes": {"first": None, "last": None},
+                    "references": [{"kind": "image", "id": "box", "root": "input", "path": "prop.png", "muted": False}],
+                }
+                value["prompt"] = {
+                    "w": {"class_type": "ArisuMiniMaxH3PromptWorkbench", "inputs": {"resources": ["r", 0], "finalized_prompt": "keep"}},
+                    "r": {
+                        "class_type": "ArisuMiniMaxH3ResourceStudio",
+                        "inputs": {"aspect_ratio": "16:9 (Widescreen)", "resources_json": json.dumps(resources)},
+                    },
+                }
+                opts.update(source_id="studio", reference_notes={"studio:box:input:prop.png": "Red prop"})
+            else:
+                value["director"] = {"task": kind, "request": "" if kind == "plan" else "Close it."}
+                value["prompt"] = {"w": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(document)}}}
+            await post("/generate", {**value, "options": {**opts, "base_url": "https://forbidden.example.org"}}, 400)
+            pending = await post("/generate", value, 202)
+            assert await post("/generate", value, 202) == pending
+            path = "/jobs/" + pending["id"]
+            assert (await client.get(base + path)).status == 404
+            return path
+
+        assert not (await (await client.get(base + "/status")).json())["profiles"]
+        ambiguous = await client.post(
+            base + "/profiles", data=b'{"secret":"first","secret":"second"}', headers={"Content-Type": "application/json"}
+        )
+        assert ambiguous.status == 400 and "secret" not in await ambiguous.text()
+        created = []
+        for stream in (False, True):
+            profile = {
+                "label": "Studio",
+                "model": "second" if stream else "manual-id",
+                "base_url": "https://two.example.org/other/" if stream else "https://one.example.org/team/v3",
+                "chat_path": "chat" if stream else "respond",
+                "models_path": "suggest" if stream else None,
+                "auth": {"mode": "header", "header": "X-Key"} if stream else {"mode": "bearer"},
+                "capabilities": {
+                    "vision": True,
+                    "max_images": 2 if stream else 10,
+                    "image_types": ["image/png" if stream else "image/webp"],
+                    "max_request_bytes": 1048576,
+                    "context_tokens": 64000,
+                    "max_output_tokens": 8192,
+                },
+                "generation": {
+                    "max_tokens_field": "max_completion_tokens" if stream else "max_tokens",
+                    "output_tokens": 4096,
+                    "stream": stream,
+                    "structured_output": "json_schema" if stream else "json_object",
+                    "timeout_seconds": 10,
+                },
+            }
+            if stream:
+                profile["pricing"] = {"currency": "USD", "input_per_million": "1.00", "output_per_million": "3.00"}
+            for bad in (
+                {"chat_path": "../escape"},
+                {"base_url": "https://127.0.0.1"},
+                {"base_url": "https://name@one.example.org"},
+                {"auth": {"mode": "header", "header": "Host"}},
+                {"auth": {"mode": "bearer", "credential_ref": "fake"}},
+            ):
+                await post("/profiles", {"action": "create", "kind": "api", "profile": {**profile, **bad}}, 400)
+            saved = (await post("/profiles", {"action": "create", "kind": "api", "profile": profile, "secret": credentials[int(stream)]}))[
+                "profile"
+            ]
+            created.append(saved)
+            assert saved["auth"]["configured"] and "credential_ref" not in str(saved)
+            assert key not in (owner.directory / CONFIG_NAME).read_text()
+            ref = {"id": saved["id"], "revision": saved["revision"]}
+            action = {"agent": "api", **ref}
+            if stream:
+                assert (await post("/action", {**action, "action": "models"}))["models"] == ["fictional-choice"]
+            else:
+                await post("/action", {**action, "action": "models"}, 400)
+            await post("/action", {**action, "action": "test"}, 400)
+            assert (await post("/action", {**action, "action": "test", "confirm": True}))["success"]
+            assert not received
+            path = await start(saved)
+            state = await poll(path, "awaiting_approval")
+            review = state["review"]
+            assert state["calls_started"] == 0
+            await post(path + "/approve", {"revision": review["revision"], "maximum_calls": 2}, 400)
+            assert saved["destination"] == review["destination"] and bool(review["estimate"]) == stream
+            preview = base + path + "/preview/" + review["images"][0]["id"]
+            assert (await client.get(preview)).status == 404
+            assert (await client.get(preview, headers={**headers, "Origin": "https://unrelated.example.org"})).status == 403
+            image = await client.get(preview, headers=headers)
+            assert image.status == 200 and image.headers["Cache-Control"] == "no-store"
+            await post(path + "/approve", {"revision": "stale", "maximum_calls": 1}, 409)
+            assert not received
+            await approve(path, state)
+            result = await poll(path, "complete")
+            assert result["draft"] == "Hold on the box. 雨" and received == ["prompt"]
+            assert (await client.get(preview, headers=headers)).status == 404
+            assert result["usage"]["prompt_tokens"] == 100 and ("cost" in result["usage"]) == stream
+
+            path = await start(saved, "plan")
+            planning = await poll(path, "awaiting_approval")
+            assert planning["review"]["calls"]["expected"] == 8
+            await approve(path, planning)
+            writers = await poll(path, "awaiting_revised_approval")
+            assert writers["review"]["calls"]["maximum"] == 8 and writers["calls_started"] == 1
+            await approve(path, writers)
+            retry = await poll(path, "retry_available")
+            assert (retry["segment_index"], retry["calls_started"], retry["calls_completed"]) == (4, 5, 4)
+            assert retry["review"]["calls"]["maximum"] == 9
+            await approve(path, retry, "retry")
+            result = await poll(path, "complete")
+            assert result["calls_started"] == 9 and result["calls_completed"] == 8
+            assert received == ["prompt", "plan", "s1", "s2", "s3", "s4", "s4", "s5", "s6", "s7"]
+            draft = json.loads(result["draft"])
+            assert len(draft["segments"]) == 7 and draft["coverage"] == {"Open": ["s1"]}
+            document.update(segments=draft["segments"], selected="s1")
+            path = await start(saved, "refine")
+            await approve(path, await poll(path, "awaiting_approval"))
+            result = await poll(path, "complete")
+            assert json.loads(result["draft"])["segment"]["prompt"] == "Close <Picture:box>."
+            assert received[-1] == "refine"
+            document.update(segments=[], selected="")
+            received.clear()
+
+            for mode in (
+                ("interrupted", "hold")
+                if stream
+                else ("truncated", "invalid", "bad-utf8", "too-large", "redirect", "401", "403", "413", "429", "503", "tool")
+            ):
+                cases.append(mode)
+                path = await start(saved)
+                await approve(path, await poll(path, "awaiting_approval"))
+                if mode == "hold":
+                    await asyncio.wait_for(stream_open.wait(), 5)
+                else:
+                    retry = await poll(path, "retry_available")
+                    assert retry["uncertain"] and not retry["draft"] and retry["calls_started"] == 1
+                    if mode.isdigit():
+                        assert mode in retry["review"]["reason"]
+                    if mode in ("truncated", "interrupted"):
+                        assert retry["usage"]["completion_tokens"] == 10
+                await post("/release", {"id": path.rsplit("/", 1)[1]})
+                assert not (await poll(path, "cancelled"))["draft"]
+                release_stream.set()
+            received.clear()
+
+        # Review expiry and a replaced file both block an unused approval and thumbnail.
+        path = await start(saved)
+        state = await poll(path, "awaiting_approval")
+        review = owner.get(state["id"]).direct
+        with review.lock:
+            review.expires = 0
+            review.lock.notify_all()
+        # The worker observes expiry asynchronously, just like the real five-minute timeout.
+        assert await asyncio.to_thread(owner.agents.guard.acquire, timeout=5)
+        owner.agents.guard.release()
+        expired = await poll(path, "failed")
+        assert not expired["draft"] and expired["calls_started"] == 0
+        path = await start(saved)
+        state = await poll(path, "awaiting_approval")
+        Image.new("RGB", (21, 17), "orange").save(root / "prop.png")
+        preview = base + path + "/preview/" + state["review"]["images"][0]["id"]
+        assert (await client.get(preview, headers=headers)).status == 404
+        await post(path + "/approve", {"revision": state["review"]["revision"], "maximum_calls": 1}, 409)
+        await post("/release", {"id": state["id"]})
+        await poll(path, "cancelled")
+        assert not received
+
+        # Rebinding cannot move an existing key or consume a stale approval.
+        change = {"kind": "api", **ref}
+        duplicate = (await post("/profiles", {**change, "action": "duplicate"}))["profile"]
+        assert duplicate["id"] != saved["id"] and not duplicate["auth"]["configured"]
+        path = await start(saved)
+        state = await poll(path, "awaiting_approval")
+        rebound = (
+            await post("/profiles", {**change, "action": "edit", "profile": {**profile, "base_url": "https://elsewhere.example.org"}})
+        )["profile"]
+        assert not rebound["ready"] and not rebound["auth"]["configured"]
+        await post(path + "/approve", {"revision": state["review"]["revision"], "maximum_calls": 1}, 409)
+        await post("/release", {"id": state["id"]})
+        await poll(path, "cancelled")
+        await post("/profiles", {**change, "action": "delete", "confirm": True}, 409)
+        assert not received
+        for row in (created[0], duplicate, rebound):
+            await post("/profiles", {"kind": "api", "action": "delete", "id": row["id"], "revision": row["revision"], "confirm": True})
+        assert not list(owner.directory.glob(".workbench-key-*"))
+        assert "grok" in read_configuration(owner.directory)["workbench"] and not owner.profiles.public({"models": []})

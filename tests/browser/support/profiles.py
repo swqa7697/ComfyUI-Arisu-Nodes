@@ -1,0 +1,274 @@
+"""Drive shared profile setup and direct generation with an isolated settings store."""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any, Dict
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Page, Route, expect
+
+from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE
+from src.arisu_nodes.minimax_h3.agent_backends import Profiles
+from tests.browser.support.director import edit_segment
+from tests.browser.support.harness import ARTIFACTS, DRAFT, WORKBENCH, FixtureServer, add_node, contained, screenshot
+
+
+def inspect_profiles(page: Page, server: FixtureServer, name: str):
+    """Create two independent profiles and exercise approval, revision and local cancellation without Docker."""
+    with tempfile.TemporaryDirectory(dir=ARTIFACTS) as scratch:
+        directory = Path(scratch)
+        (directory / CONFIG_NAME).write_text(CONFIG_TEMPLATE)
+        profiles = Profiles(directory)
+        native: Dict[str, Any] = {
+            "models": [{"label": "local/writer", "id": "a" * 64, "revision": "a1"}],
+            "controls": {
+                "type": {"options": ["first", "second"], "default": "first"},
+                "output_tokens": {"min": 1, "max": 8192, "default": 1024, "step": 1},
+            },
+        }
+        review: Dict[str, Any] = {}
+        approved = 0
+        cancelled = False
+
+        def handle(route: Route):
+            nonlocal approved, cancelled
+            request = route.request
+            action = urlsplit(request.url).path.partition("/arisu/workbench/")[2]
+            data = request.post_data_json if request.method == "POST" else {}
+            if action == "status":
+                status = {**server.status(), "docker": False, "agents": {}, "profiles": profiles.public(native), "native": native}
+                route.fulfill(json=status)
+            elif action == "profiles":
+                route.fulfill(json=profiles.change(data))
+            elif action == "action":
+                if data["action"] == "test":
+                    assert data["confirm"]
+                    route.fulfill(json={"success": True, "usage": {"prompt_tokens": 10, "completion_tokens": 18}})
+                elif data["action"] == "refresh":
+                    native["models"].append({"label": "new/shared", "id": "b" * 64, "revision": "b1"})
+                    route.fulfill(json={"native": native})
+                else:
+                    route.fulfill(json={"models": ["suggested-model"]})
+            elif action == "generate":
+                server.generation_requests.append(data)
+                options = data["options"]
+                if options["agent"] == "api":
+                    selected = profiles.resolve(options)
+                    destination = selected["base_url"] + "/" + selected["chat_path"]
+                    model = selected["model"]
+                else:
+                    destination = "Local ComfyUI"
+                    model = next(m["label"] for m in native["models"] if m["id"] == options["selection_id"])
+                stage = data.get("director", {}).get("task", "prompt")
+                count = 3 if stage == "plan" else 1
+                review.update(
+                    revision="first",
+                    expires_in=300,
+                    stage=stage,
+                    destination=destination,
+                    model=model,
+                    input_tokens=2300,
+                    output_tokens=3000,
+                    context_tokens=64000,
+                    documents=["bundled:with-ref / SKILL.md"],
+                    notes=True,
+                    previous_prompt=False,
+                    prepared=3,
+                    images=[{"id": "first", "role": "motion", "timestamp": 0}, {"id": "last", "role": "motion", "timestamp": 1.5}],
+                    max_images=2,
+                    calls={"expected": count, "maximum": count},
+                    estimate=None,
+                )
+                approved = 0
+                cancelled = False
+                route.fulfill(json={"id": "synthetic"})
+            elif action.startswith("jobs/synthetic"):
+                assert request.headers["x-arisu-owner"] == server.generation_requests[-1]["owner"]
+                if action.endswith("/approve"):
+                    assert data["revision"] == ("writers" if approved else "first")
+                    approved += 1
+                    route.fulfill(json={"accepted": True})
+                elif "/preview/" in action:
+                    route.fulfill(body=server.png, content_type="image/png")
+                elif cancelled:
+                    route.fulfill(json={"state": "cancelled"})
+                elif approved == 1 and review["stage"] == "plan":
+                    writers = [
+                        {"id": "launch", "skill": "bundled:with-ref", "prepared": 3, "selected": 2, "images": ["last", "first"]},
+                        {"id": "follow", "skill": "bundled:no-ref", "prepared": 0, "selected": 0, "images": []},
+                    ]
+                    revised = {**review, "revision": "writers", "stage": "write", "segments": writers}
+                    route.fulfill(
+                        json={
+                            "state": "awaiting_revised_approval",
+                            "review": revised,
+                            "phase": "write",
+                            "calls_started": 1,
+                            "calls_completed": 1,
+                        }
+                    )
+                elif not approved:
+                    route.fulfill(json={"state": "awaiting_approval", "review": review, "phase": review["stage"]})
+                else:
+                    calls = review["calls"]["maximum"]
+                    route.fulfill(
+                        json={
+                            "state": "complete",
+                            "draft": server.draft(),
+                            "calls_started": calls,
+                            "calls_completed": calls,
+                            "usage": {"prompt_tokens": 215, "completion_tokens": 85},
+                        }
+                    )
+            elif action == "release":
+                cancelled = True
+                route.fulfill(json={"released": True})
+            elif action == "logs":
+                route.fulfill(json={"session": "direct", "cursor": 0, "lines": []})
+            else:
+                route.fallback()
+
+        pattern = "**/arisu/workbench/**"
+        page.route(pattern, handle)
+        try:
+            page.reload()
+            page.wait_for_function("!!window.LiteGraph?.registered_node_types.ArisuMiniMaxH3PromptWorkbench")
+            node_id = add_node(page, WORKBENCH)
+            panel = page.locator(".arisu-workbench")
+            generate = panel.get_by_role("button", name="Generate Prompt")
+            expect(generate).to_be_disabled()
+            panel.get_by_label("Finalized Prompt", exact=True).fill("Original")
+            agent = panel.get_by_label("Agent", exact=True)
+            agent.select_option("manage-api")
+            settings = page.locator("dialog.arisu-agents.management")
+            first = settings.get_by_role("article").filter(has_text="Studio 1")
+            second = settings.get_by_role("article").filter(has_text="Studio 2")
+            for index in (1, 2):
+                settings.get_by_role("button", name="Add profile").click()
+                field = settings.get_by_label
+                expect(field("Display name")).to_be_focused()
+                expect(field("Base URL")).to_have_value("")
+                expect(field("Model ID")).to_have_value("")
+                for key, value in {
+                    "Display name": f"Studio {index}",
+                    "Base URL": f"https://api{index}.example.org/studio/v{index}",
+                    "Model ID": f"manual-{index}",
+                    "Context window (tokens)": "64000",
+                    "Output limit (tokens)": "6000",
+                    "Requested tokens": "3000",
+                    "Request limit (bytes)": "16777216",
+                }.items():
+                    field(key, exact=True).fill(value)
+                field("Send images").check()
+                field("Image limit").fill("2")
+                field("WebP").check()
+                if index == 2:
+                    field("Chat path").fill("run")
+                    field("Models path").fill("list")
+                    field("Authentication").select_option("header")
+                    field("Header name").fill("X-API-Key")
+                    field("Currency").fill("USD")
+                    field("Input per million").fill("1")
+                    field("Output per million").fill("2")
+                    field("Stream responses").check()
+                    contained(page, ".arisu-agents .profiles")
+                    settings.locator(".profiles").evaluate("el=>el.scrollTop=0")
+                    screenshot(page, name, "api-editor")
+                settings.get_by_role("button", name="Save profile").click()
+                expect(first if index == 1 else second).to_be_visible()
+            expect(first).to_contain_text("Cost unavailable")
+            expect(second).to_contain_text("Key required")
+            second.get_by_role("button", name="Duplicate").click()
+            duplicate = settings.get_by_role("article").filter(has_text="Studio 2 (copy)")
+            expect(duplicate).to_contain_text("Key required")
+            duplicate.get_by_role("button", name="Delete").click()
+            settings.get_by_role("button", name="Delete profile").click()
+            expect(duplicate).to_have_count(0)
+            first.get_by_role("button", name="Test").click()
+            expect(settings).to_contain_text("https://api1.example.org/studio/v1/chat/completions")
+            settings.get_by_role("button", name="Run test").click()
+            expect(settings).to_contain_text("Test complete")
+            second.get_by_role("button", name="Edit").click()
+            expect(settings.get_by_label("API key", exact=True)).to_have_value("")
+            settings.get_by_label("Authentication").select_option("none")
+            settings.get_by_role("button", name="Back").click()
+            second.get_by_role("button", name="Edit").click()
+            settings.get_by_label("Authentication").select_option("none")
+            settings.get_by_role("button", name="Save profile").click()
+            second.get_by_role("button", name="Edit").click()
+            settings.get_by_role("button", name="Fetch models").click()
+            expect(settings.get_by_label("Model suggestions")).to_be_visible()
+            expect(settings.get_by_label("Model ID")).to_have_value("manual-2")
+            settings.get_by_label("Model suggestions").select_option("suggested-model")
+            settings.get_by_label("Models path").fill("")
+            for key in ("Currency", "Input per million", "Output per million"):
+                settings.get_by_label(key).fill("")
+            settings.get_by_role("button", name="Save profile").click()
+            expect(second).to_contain_text("suggested-model")
+            expect(second).to_contain_text("Cost unavailable")
+            screenshot(page, name, "api-profiles")
+            first.get_by_role("button", name="Use profile").click()
+            expect(generate).to_be_enabled()
+            generate.click()
+            delivery = page.locator("dialog.delivery")
+            expect(delivery).to_contain_text("https://api1.example.org/studio/v1/chat/completions")
+            expect(delivery).to_contain_text("Cost unavailable")
+            expect(delivery.locator("img")).to_have_count(2)
+            delivery.locator("summary").click()
+            contained(page, "dialog.delivery")
+            screenshot(page, name, "approval")
+            page.keyboard.press("Escape")
+            expect(panel.get_by_role("button", name="Review inputs")).to_be_focused()
+            panel.get_by_role("button", name="Review inputs").press("Enter")
+            delivery.get_by_role("button", name="Approve and generate").click()
+            expect(panel.locator(".status")).to_contain_text("215 input")
+            expect(panel.get_by_label("Finalized Prompt")).to_have_value("Original")
+            panel.get_by_role("button", name="Apply Output").click()
+            expect(panel.get_by_label("Finalized Prompt")).to_have_value(DRAFT)
+            serialized = page.evaluate("id=>JSON.stringify(window.comfyAPI.app.app.graph.getNodeById(id).serialize())", node_id)
+            assert server.generation_requests[-1]["owner"] not in serialized and "example.org" not in serialized
+            agent.select_option("manage-native")
+            settings.get_by_role("button", name="Refresh").click()
+            expect(settings).to_contain_text("2 installed models")
+            settings.get_by_role("button", name="Choose model").click()
+            settings.get_by_label("Installed model").select_option(label="new/shared")
+            settings.get_by_label("Type", exact=True).select_option("second")
+            screenshot(page, name, "native-options")
+            settings.get_by_role("button", name="Use this model").click()
+            generate.click()
+            expect(delivery).to_contain_text("new/shared")
+            assert server.generation_requests[-1]["options"]["native_options"]["type"] == "second"
+            delivery.get_by_role("button", name="Cancel job").click()
+            expect(panel.locator(".status")).to_contain_text("Generation cancelled")
+            add_node(page, "ArisuMiniMaxH3DirectorWorkbench")
+            director = page.locator(".arisu-director")
+            director.get_by_role("button", name="Film Setup").click()
+            picker = page.get_by_label("Agent", exact=True)
+            picker.select_option(label="API · Studio 2")
+            page.get_by_label("Film Requirements", exact=True).fill("Follow the floating paper boat.")
+            page.get_by_role("button", name="Plan the film").click()
+            expect(delivery).to_contain_text("https://api2.example.org/studio/v2/run")
+            expect(delivery).to_contain_text("3 expected calls")
+            delivery.get_by_role("button", name="Approve and generate").click()
+            expect(delivery).to_contain_text("Order 2, 1")
+            screenshot(page, name, "revised-approval")
+            delivery.get_by_role("button", name="Approve and generate").click()
+            expect(director.locator(".status")).to_contain_text("Output ready")
+            director.get_by_role("button", name="Review Draft").click()
+            page.get_by_role("button", name="Apply to Workbench").click()
+            page.keyboard.press("Escape")
+            edit_segment(page, "Revise Prompt")
+            picker.select_option(label="Installed · new/shared")
+            page.get_by_label("What should change in segment 1?").fill("Move slowly")
+            page.get_by_role("button", name="Refine current segment").click()
+            expect(delivery).to_contain_text("new/shared")
+            delivery.get_by_role("button", name="Approve and generate").click()
+            expect(director.locator(".status")).to_contain_text("Output ready")
+            # Finish the owner's release before tearing down the isolated request handlers.
+            with page.expect_response("**/arisu/workbench/release") as released:
+                page.evaluate("window.comfyAPI.app.app.graph.clear()")
+            assert released.value.request.post_data_json["owner"] == server.generation_requests[-1]["owner"]
+        finally:
+            page.unroute(pattern, handle)

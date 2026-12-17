@@ -21,7 +21,10 @@ from PIL import Image
 
 from ..common.media import MediaRef
 from ..worker import worker_command, worker_environment
-from .agent_docker import ASSETS, AgentBusy, DockerAgents
+from .agent_activity import AgentBusy
+from .agent_backends import Profiles
+from .agent_docker import ASSETS, DockerAgents
+from .agent_generation import DirectJob
 from .core import (
     CLIP_FRAME_STEP,
     FPS,
@@ -37,7 +40,7 @@ from .core import (
 )
 from .director import segment_frames
 from .director_media import verify_director_video
-from .director_task import DIRECTOR_SKILL, DirectorTask
+from .director_task import DIRECTOR_SKILL, DirectorTask, copy_documents
 from .media import validate_workbench_source
 from .workbench_context import context_inputs
 from .workbench_images import IMAGE_LIMIT, PROCESSING, encode_image
@@ -105,6 +108,13 @@ class Generation:
     generation_started: Optional[float] = None
     finished_at: Optional[float] = None
 
+    direct: Optional[DirectJob] = None
+    phase: str = "prepare"
+    owner_token: str = ""
+    submission_id: str = ""
+    prompt_id: Optional[str] = None
+    director_tail_frames: Optional[bool] = None
+
     def check_preparation_time(self):
         """Stop cancelled or expired work before handing off to the agent."""
         if self.cancelled.is_set():
@@ -130,7 +140,13 @@ class Generation:
             end = self.finished_at if self.finished_at is not None else time.monotonic()
             elapsed = max(0, int((end - self.generation_started) * 1000))
         result = {"id": self.id, "state": state, "error": self.error, "draft": self.draft, "generation_elapsed_ms": elapsed}
-        if state == "complete" and self.director and self.director.task == "refine":
+        if self.direct:
+            result.update(self.direct.public())
+            if result["state"] != "complete":
+                result["draft"] = ""
+        if self.director_tail_frames is not None:
+            result["director_tail_frames"] = self.director_tail_frames
+        elif (state == "complete" or self.direct) and self.director and self.director.task == "refine":
             result["director_tail_frames"] = bool(self.motion)
         return result
 
@@ -241,12 +257,16 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
 
 
 class Workbench:
-    """Own one generation until its CPU preparation and Docker container exit."""
+    """Own one generation until every worker, queue entry and transport exits."""
+
+    generation_timeout = GENERATION_TIMEOUT
 
     def __init__(self, directory: Path, temp: Path):
         self.directory = directory
         self.temp = temp
         self.agents = DockerAgents(directory)
+        self.profiles = Profiles(directory)
+        self.server: Any = None
         self.jobs: Dict[str, Generation] = {}
         self.cache: Dict[str, Dict[str, Any]] = {}
         self.released: Dict[str, float] = {}
@@ -258,24 +278,32 @@ class Workbench:
         """Reserve the shared agent guard and issue a fresh preparation capability."""
         if director and isinstance(options, dict):
             # All creative inputs, including timing and writing skills, come from the film snapshot.
-            options = {"agent": options.get("agent", "codex"), "skill": DIRECTOR_SKILL}
+            options = {
+                **{k: v for k, v in options.items() if k in ("agent", "selection_id", "revision", "native_options")},
+                "skill": DIRECTOR_SKILL,
+            }
         options = workbench_options(options)
         if options["skill"] not in skill_catalog(self.directory) or (options["skill"] == DIRECTOR_SKILL and not director):
             raise ValueError("selected skill is unavailable")
-        # Let discovery finish, then reserve without another poll taking the guard.
+        direct = options["agent"] in ("native", "api")
+        if direct:
+            selection = self.profiles.resolve(options)
         with self.agents.discovery:
-            status = self.agents.status()
-            provider = status.get("agents", {}).get(options["agent"], {})
-            if not status["docker"] or not provider.get("ready"):
-                if provider.get("update_required"):
-                    raise ValueError(provider["error"])
-                raise ValueError("complete agent setup before generating")
+            if not direct:
+                status = self.agents.status()
+                provider = status.get("agents", {}).get(options["agent"], {})
+                if not status.get("docker") or not provider.get("ready"):
+                    if provider.get("update_required"):
+                        raise ValueError(provider["error"])
+                    raise ValueError("complete agent setup before generating")
+                selection = provider["selection"].copy()
             if not self.agents.guard.acquire(blocking=False):
                 raise AgentBusy("Workbench is busy")
         destination: Optional[Path] = None
         try:
             # A cached Ready response can outlive the image or its local build inputs.
-            self.agents.require_current_image(options["agent"])
+            if not direct:
+                self.agents.require_current_image(options["agent"])
             self.temp.mkdir(parents=True, exist_ok=True)
             if self.temp.is_symlink():
                 raise ValueError("invalid cache destination")
@@ -291,11 +319,13 @@ class Workbench:
                 node_id,
                 workflow,
                 options,
-                provider["selection"].copy(),
+                selection,
                 destination,
                 graph,
                 director=director,
             )
+            if direct:
+                job.direct = DirectJob(self, job)
             if not director:
                 graph[node_id]["inputs"]["prepare_job"] = identifier
             with self.lock:
@@ -513,7 +543,8 @@ class Workbench:
                         sent = True
                         job.check_preparation_time()
                 if process.returncode:
-                    logger.warning("Workbench media worker: %s", stderr[-4000:])
+                    if not job.direct:
+                        logger.warning("Workbench media worker: %s", stderr[-4000:])
                     raise ValueError("selected media could not be prepared")
                 staged = json.loads(stdout)
                 if predecessor:
@@ -532,7 +563,10 @@ class Workbench:
                     raise ValueError("selected skill is unavailable")
                 if sum(p.stat().st_size for p in skill.rglob("*") if p.is_file()) + self.used_bytes() > CACHE_LIMIT:
                     raise ValueError("Workbench media cache capacity exceeded")
-                shutil.copytree(skill, staged_skill)
+                if job.direct:
+                    copy_documents(skill, staged_skill, CACHE_LIMIT - self.used_bytes())
+                else:
+                    shutil.copytree(skill, staged_skill)
             if predecessor and job.motion:
                 try:
                     verify_director_video(job.roots, predecessor)
@@ -550,37 +584,8 @@ class Workbench:
             self.enforce_budget()
             for item in resources.sources():
                 validate_workbench_source(job.roots, item)
-            # Docker's fixed unprivileged UID can differ from the host owner's UID.
-            # These are exclusively staged files, never hard links to source originals.
-            job.directory.chmod(0o755)
-            for path in job.directory.rglob("*"):
-                path.chmod(0o755 if path.is_dir() else path.stat().st_mode | 0o444)
             job.check_preparation_time()
-            job.generation_started = time.monotonic()
-            job.state = "generating"
-            try:
-                final = self.agents.generate(
-                    job.options["agent"],
-                    job.directory,
-                    staged_skill,
-                    job.selection,
-                    job.cancelled,
-                    job.generation_started + GENERATION_TIMEOUT,
-                )
-            except TimeoutError as error:
-                raise ValueError(f"Agent generation timed out after {GENERATION_TIMEOUT // 60} minutes.") from error
-            if job.director:
-                # Only this job's staged library media can identify a binding. Motion stills belong to the predecessor.
-                source_ids = {item.id for item in resources.sources()}
-                attachment_sources = {
-                    asset["id"]: asset["resource_id"]
-                    for asset in assets
-                    if asset["role"] in ("reference", "first_keyframe", "last_keyframe", "reference_video_frame")
-                    and asset["resource_id"] in source_ids
-                }
-                draft = job.director.result(final, job.roots, attachment_sources=attachment_sources)
-            else:
-                draft = finalized_markdown(final)
+            draft = job.direct.generate(manifest) if job.direct else self._cli(job, resources, assets)
             if job.cancelled.is_set():
                 raise ValueError("generation cancelled")
             job.draft = draft
@@ -591,11 +596,12 @@ class Workbench:
                 job.error = "generation cancelled"
                 terminal_state = "cancelled"
             else:
-                logger.exception("Workbench generation failed")
+                if not job.direct:
+                    logger.exception("Workbench generation failed")
                 job.error = str(error) if isinstance(error, ValueError) else "Prompt generation failed; see server logs."
         finally:
-            job.finished_at = time.monotonic()
-            job.state = terminal_state
+            if job.direct:
+                job.direct.finish()
             job.cancelled.set()
             if process and process.poll() is None:
                 process.kill()
@@ -607,8 +613,52 @@ class Workbench:
             if job.taken:
                 job.preparation_done.wait()
             shutil.rmtree(job.directory, ignore_errors=True)
+            if job.direct:
+                # Keep only owner-scoped progress and the validated draft for browser recovery.
+                if job.director and job.director.task == "refine":
+                    job.director_tail_frames = bool(job.motion)
+                job.director = job.resources = job.settings = job.motion_source = job.previous_prompt = job.queue_finished = None
+                job.motion = []
+                job.graph, job.context_graph, job.roots, job.selection, job.options = {}, {}, {}, {}, {}
+            job.finished_at = time.monotonic()
+            job.state = terminal_state
             self.agents.finish_logs(job.state)
             self.agents.guard.release()
+
+    def _cli(self, job: Generation, resources: ResourceBundle, assets: List[Dict[str, Any]]) -> str:
+        """Use the audited CLI runner with its existing read-only container mounts."""
+        # Docker's fixed unprivileged UID can differ from the host owner's UID.
+        # These are exclusively staged files, never hard links to source originals.
+        job.directory.chmod(0o755)
+        for path in job.directory.rglob("*"):
+            path.chmod(0o755 if path.is_dir() else path.stat().st_mode | 0o444)
+        job.check_preparation_time()
+        job.generation_started = time.monotonic()
+        job.state = "generating"
+        try:
+            final = self.agents.generate(
+                job.options["agent"],
+                job.directory,
+                job.directory / "skill",
+                job.selection,
+                job.cancelled,
+                job.generation_started + GENERATION_TIMEOUT,
+            )
+        except TimeoutError as error:
+            raise ValueError(f"Agent generation timed out after {GENERATION_TIMEOUT // 60} minutes.") from error
+        if job.director:
+            # Only this job's staged library media can identify a binding. Motion stills belong to the predecessor.
+            source_ids = {item.id for item in resources.sources()}
+            attachment_sources = {
+                asset["id"]: asset["resource_id"]
+                for asset in assets
+                if asset["role"] in ("reference", "first_keyframe", "last_keyframe", "reference_video_frame")
+                and asset["resource_id"] in source_ids
+            }
+            draft = job.director.result(final, job.roots, attachment_sources=attachment_sources)
+        else:
+            draft = finalized_markdown(final)
+        return draft
 
     def close(self):
         """Request cancellation; the owning workers retain their guards until exit."""

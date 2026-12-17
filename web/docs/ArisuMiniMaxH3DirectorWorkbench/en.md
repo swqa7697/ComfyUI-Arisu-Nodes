@@ -8,7 +8,7 @@ To use a single setting elsewhere, also connect `video_settings` to **MiniMax H3
 
 1. Open **Film Setup** (or **Set up the film** on an empty sequence) to write the **Film Requirements**. Use your own format, including Markdown, for the story, required events, exact words, or continuity instructions. Set the canvas size in megapixels and use the two sliders to choose a generation range within 5–15 seconds per segment. Enter an optional runtime target in minutes, including fractional minutes. The plan can run shorter or longer to give the action and dialogue the time they need.
 2. Open **Asset Library** to add images, videos, or audio and give each asset a note. Mute an asset to keep it in the library and exclude it from planning. Drag an asset by its handle to reorder the library, or focus the handle and press the up or down arrow key. Each asset keeps its notes and segment bindings when moved. Select its thumbnail to edit the default crop or clip. For video, choose whether to include its soundtrack.
-3. Choose **Plan the film**. The selected Workbench agent prepares the outline, continuity decisions, requirement coverage, and all segment prompts in one task. Agent setup is shared with Prompt Workbench. For both planning and segment refinement, the agent has up to 60 minutes after input preparation finishes.
+3. Choose **Plan the film**. The selected agent prepares the outline, continuity decisions, requirement coverage and segment prompts. For API or local generation, review the inputs and approve each proposed stage. Planning and refinement each have up to 60 minutes from the first call.
 4. Compare the submitted requirements with the coverage the Director identified, the segments that cover each item, and the estimated runtime. Apply the plan in one edit. To change the whole sequence, edit **Film Requirements** and choose **Replan the film**. Undo restores the previous plan. If a plan exceeds the agent budget, reduce the brief or the requested scope and try again.
 5. A film-wide writing skill applies to all segments except those with a locked choice. Automatic selection records the skill and its reason for each segment.
 
@@ -17,6 +17,16 @@ To start over, open **Film Setup**, choose **Clear all segments**, then confirm 
 A shot change can happen within a segment. For example, if a character has no visual reference, Director can keep a cutaway and the character’s return in one generation. It can then place the boundary where the character is recognizable in the final frames that Motion Context carries into the next segment. A matching visual reference bound to the next segment can also establish the character’s appearance after a hard cut.
 
 A film can contain up to 128 segments and 256 library assets. The saved film document is limited to 1 MiB. Each structured agent result is limited to 256 KiB of UTF-8 text, including all prompts and planning fields. The bundled writing skills' 7000-character prompt limit applies separately to each segment, before JSON escaping. The with-ref 350–500-word target applies to each prompt's detailed description. The provider’s context and output limits can be lower.
+
+## Choose an agent and review calls
+
+Open **Agent settings** to configure a Chat Completions profile, choose an installed local generator or set up Codex or Grok. Both Workbenches share [agent setup and recovery instructions](../ArisuMiniMaxH3PromptWorkbench/en.md#agent-setup). A normal Run uses the selected finalized segment without contacting an agent.
+
+For API and local generation, check **Review inputs** before approving. An API receives the film context and the listed writing documents and media. A local model runs on this ComfyUI server and waits its turn on the queue. Inspect any reduced frame sampling. Render settings and source media stay unchanged.
+
+Planning starts with one outline call. Once Director validates the outline, **Review changes** shows the writers, skills and images for the proposed sequence. Allow one further call per segment. For example, seven segments need eight calls in total on the first attempt. The **Call limit** covers the whole job. Costs are approximate and depend on the configured rates. A segment revision normally takes one call.
+
+A review expires after five minutes. **Cancel job** discards work in progress. If a writer fails, **Review retry** lets you authorize an additional attempt at that segment and resume in order. Earlier successful steps stay with the active job. An interrupted remote request may still incur a charge. If the job expires, the selected profile changes or an input file is replaced, generate again. Only a complete, validated draft can be applied. Your current film remains editable throughout.
 
 If Director reports an outdated agent image, open **Agent settings**, select the named provider, and click **Update CLI** before planning or refining a segment.
 

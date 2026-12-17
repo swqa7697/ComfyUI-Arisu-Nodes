@@ -1,11 +1,14 @@
 import { api } from '../../../../scripts/api.js';
 import { app } from '../../../../scripts/app.js';
+import { el } from '../common/dom.js';
 import { observeWorkflowLoads } from '../common/selection_context.js';
+import { directProgress, reviewDelivery, usageSummary } from './agent_review.js';
 import { workbenchRequest } from './agent_settings.js';
 import { executionTarget } from './settings_broadcast.js';
 
 function identity() {
-  return globalThis.crypto?.randomUUID?.() ?? `${String(Date.now())}-${Math.random().toString(36).slice(2)}`;
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(24));
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
 }
 export function generationTime(run) {
   if (run.elapsedMs == null) return '';
@@ -72,12 +75,13 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
   async function cancelGeneration(run) {
     if (run.cancelling) return;
     run.cancelling = true;
-    run.status = 'Cancelling…';
+    run.preview?.close();
+    run.status = run.backend === 'api' ? 'Cancelling… A sent request may incur charges.' : 'Cancelling…';
     updateRun(run);
     if (!run.job) return;
     const epoch = run.epoch;
     try {
-      await workbenchRequest('/release', { id: run.job });
+      await workbenchRequest('/release', { id: run.job }, run.authorization);
     } catch (error) {
       if (run.disposed || run.epoch !== epoch || !run.running) return;
       run.cancelling = false;
@@ -102,7 +106,8 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.disposed = true;
     run.running = false;
     run.activity?.close();
-    if (run.started) void workbenchRequest('/release', { workflow: run.workflow }).catch(() => {});
+    run.preview?.close();
+    if (run.started) void workbenchRequest('/release', { workflow: run.workflow, owner: run.authorization }).catch(() => {});
     sessions.get(run.owner)?.delete(run.key);
   }
 
@@ -131,7 +136,11 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     before(_current, target) {
       loading = true;
       loadOwner = target;
-      for (const owned of sessions.values()) for (const run of owned.values()) run.activity?.close();
+      for (const owned of sessions.values())
+        for (const run of owned.values()) {
+          run.activity?.close();
+          run.preview?.close();
+        }
     },
     after(active, succeeded) {
       loading = false;
@@ -155,6 +164,43 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  function reviewButton(run) {
+    if (!run.review || run.cancelling || run.accepted === run.review.review.revision) {
+      run.reviewButton = null;
+      return [];
+    }
+    const button = el('button', {
+      textContent: run.review.state === 'retry_available' ? 'Review retry' : 'Review inputs',
+      className: 'review',
+      onclick: () => reviewDelivery(run, cancelGeneration),
+    });
+    run.reviewButton = button;
+    return [button];
+  }
+
+  function showReview(run, job) {
+    const waiting =
+      ['awaiting_approval', 'awaiting_revised_approval', 'retry_available'].includes(job.state) &&
+      job.review &&
+      job.review.revision !== run.accepted;
+    const previous = run.review?.review.revision;
+    run.review = waiting ? job : null;
+    if (previous === run.review?.review.revision) {
+      if (waiting) run.preview?.update(job.review.expires_in);
+      return;
+    }
+    run.preview?.close();
+    updateRun(run);
+    if (waiting && !loading && run.node && run.owner === workflowOwner() && !document.querySelector?.('dialog[open]'))
+      reviewDelivery(run, cancelGeneration);
+  }
+
+  async function reserve(submission) {
+    const result = await workbenchRequest('/generate', submission);
+    if (!result.id) throw new Error('The server did not return a job ID.');
+    return result;
+  }
+
   async function generate(node, capture) {
     bindSession(node);
     const run = nodes.get(node)?.run;
@@ -163,6 +209,10 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.draft = '';
     run.hasOutput = false;
     run.activityJob = null;
+    run.review = null;
+    run.accepted = null;
+    run.backend = null;
+    run.usage = '';
     run.activity?.close();
     run.running = true;
     run.cancelling = false;
@@ -182,9 +232,21 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         return;
       }
       run.started = true;
-      const response = await workbenchRequest('/generate', { ...payload, workflow: run.workflow, client_id: api.clientId });
+      const direct = ['api', 'native'].includes(payload.options.agent);
+      run.backend = payload.options.agent;
+      const submission = { ...payload, workflow: run.workflow, client_id: api.clientId };
+      if (direct) {
+        run.authorization ??= identity();
+        submission.owner = run.authorization;
+        submission.submission_id = identity();
+      }
+      // Recover the reservation by submission ID. Never repeat an approval or a model request.
+      const response = await reserve(submission).catch((error) => {
+        if (!direct || error.status || !current() || run.cancelling) throw error;
+        return reserve(submission);
+      });
       if (!current()) {
-        void workbenchRequest('/release', { id: response.id }).catch(() => {});
+        void workbenchRequest('/release', { id: response.id }, run.authorization).catch(() => {});
         return;
       }
       run.job = response.id;
@@ -194,22 +256,46 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         await cancelGeneration(run);
       }
       while (current()) {
-        const response = await api.fetchApi(`/arisu/workbench/jobs/${run.job}`);
-        if (!response.ok) throw new Error('Generation job is unavailable.');
+        const response = await api
+          .fetchApi(
+            `/arisu/workbench/jobs/${run.job}`,
+            direct ? { headers: { 'X-Arisu-Owner': run.authorization }, cache: 'no-store' } : undefined,
+          )
+          .catch(() => null);
+        if (!current()) return;
+        if (direct && (!response || response.status >= 500)) {
+          run.timingUnavailable = true;
+          run.status = 'Reconnecting to generation…';
+          refreshProgress(run);
+          await wait(1500);
+          continue;
+        }
+        if (!response?.ok) throw new Error('Generation job is unavailable.');
         const job = await response.json();
         if (!current()) return;
+        run.timingUnavailable = false;
         if (Number.isFinite(job.generation_elapsed_ms) && job.generation_elapsed_ms >= 0) run.elapsedMs = job.generation_elapsed_ms;
         terminal = ['complete', 'failed', 'cancelled'].includes(job.state);
         run.status =
           run.cancelling && !terminal
-            ? 'Cancelling…'
+            ? run.backend === 'api'
+              ? 'Cancelling… A sent request may incur charges.'
+              : 'Cancelling…'
             : ({
                 preparing: 'Loading motion context…',
                 preparing_media: 'Preparing selected references…',
                 generating: messages.generating,
+                awaiting_approval: 'Review inputs before generation',
+                awaiting_revised_approval: 'Review changes before continuing',
+                retry_available: 'A retry needs your approval',
                 complete: 'Output ready to apply',
                 cancelled: 'Generation cancelled',
               }[job.state] ?? job.state);
+        if (direct) {
+          run.usage = usageSummary(job);
+          if (!run.cancelling || terminal) run.status = directProgress(job, job.error || run.status);
+          showReview(run, job);
+        }
         if (job.state === 'complete') {
           run.draft = job.draft;
           run.hasOutput = true;
@@ -218,7 +304,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
           break;
         }
         if (job.state === 'cancelled') break;
-        if (job.state === 'failed') throw new Error(job.error || run.status);
+        if (job.state === 'failed') throw new Error(direct ? run.status : job.error || run.status);
         refreshProgress(run);
         await wait(750);
       }
@@ -231,6 +317,8 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     } finally {
       if (current()) {
         run.running = false;
+        run.preview?.close();
+        run.review = null;
         run.job = null;
         updateRun(run);
       }
@@ -254,5 +342,5 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.node = null;
     bindSession(node);
   }
-  return { bindSession, views, updateRun, generate, cancelGeneration, resetSession, remove };
+  return { bindSession, views, updateRun, generate, cancelGeneration, resetSession, reviewButton, remove };
 }

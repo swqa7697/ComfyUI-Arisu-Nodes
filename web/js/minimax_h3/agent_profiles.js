@@ -1,0 +1,481 @@
+// Shared connection editor. Only settings actions can send a credential or a destination.
+import { el } from '../common/dom.js';
+
+export const PROFILE_STYLE = `
+.arisu-agents .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));}
+.arisu-agents .tabs button{min-width:0;overflow-wrap:anywhere;}
+.arisu-agents .settings-area.profiles{max-height:none;min-height:0;flex:1;overscroll-behavior:contain}
+.arisu-agents .profiles :is(p,strong,span){overflow-wrap:anywhere}
+.arisu-agents .profiles *{min-width:0;box-sizing:border-box}
+.arisu-agents .profiles .catalog{display:grid;gap:10px}
+.arisu-agents .profiles article,.arisu-agents .profiles .editor-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.arisu-agents .profiles article{border-top:1px solid var(--border-color,#444);padding-top:10px}
+.arisu-agents .profiles article>div:first-child{flex:1 1 300px}
+.arisu-agents .profiles .actions{margin:0}
+.arisu-agents .profiles .profile-grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr));align-items:end}
+.arisu-agents .profiles .profile-grid label{display:grid;gap:4px;line-height:1.4;color:var(--fg-color,#ddd)}
+.arisu-agents .profiles .profile-grid label.check{display:flex;min-height:34px;align-items:center;gap:8px}
+.arisu-agents .profiles input:not([type=checkbox]){font:inherit;color:inherit;background:var(--comfy-input-bg,#222);min-height:34px;padding:5px 9px;border:1px solid var(--border-color,#555);border-radius:4px}
+.arisu-agents .profiles :is(input:not([type=checkbox]),select){width:100%}
+.arisu-agents .profiles :is(h3,p){margin:0}
+.arisu-agents .profiles h3{font-size:14px;font-weight:600;margin-top:4px}
+.arisu-agents .profiles .catalog>label:not(.check){display:grid;gap:4px}
+.arisu-agents .profiles .catalog>label>span{white-space:normal}
+.arisu-agents .profiles :is(input,select,button){scroll-margin-block:54px}
+.arisu-agents .profiles .catalog>.editor-actions{gap:8px}
+.arisu-agents .profiles .tabs{position:sticky;top:0;z-index:1;background:var(--comfy-menu-bg,#303030);padding:2px 0 8px;margin:0}
+.arisu-agents .profiles .editor-actions{position:sticky;bottom:-2px;background:var(--comfy-menu-bg,#303030);padding:12px 2px 2px;border-top:1px solid var(--border-color,#444)}
+.arisu-agents .profiles input[type=checkbox]{width:16px;height:16px;accent-color:var(--arisu-accent)}
+.arisu-agents .profiles [hidden]{display:none!important}
+.arisu-agents .profiles .address{color:var(--arisu-blue)}
+@media(max-width:520px){.arisu-agents .tabs{grid-template-columns:1fr 1fr}.arisu-agents .profiles .editor-actions{position:static}}
+@media(pointer:coarse){.arisu-agents .profiles input:not([type=checkbox]){min-height:44px}}
+`;
+
+const note = (textContent, className = '') => el('p', { textContent, className });
+const title = (textContent) => el('h3', { textContent });
+const actions = (...children) => el('div', { className: 'actions' }, children);
+const fields = (...children) => el('div', { className: 'profile-grid' }, children);
+const button = (textContent, onclick, className = '') => el('button', { type: 'button', textContent, onclick, className });
+const label = (name, control) => el('label', {}, [el('span', { textContent: name }), control]);
+const input = (name, value = '', attrs = {}) => el('input', { ariaLabel: name, value, autoComplete: 'off', spellcheck: false, ...attrs });
+const numeric = (name, value, min, max, step = 1) => input(name, value, { type: 'number', min, max, step });
+function check(name, checked) {
+  const control = input(name, '', { type: 'checkbox', checked: !!checked });
+  return { control, field: el('label', { className: 'check' }, [control, el('span', { textContent: name })]) };
+}
+function select(name, options, value) {
+  const picker = el(
+    'select',
+    { ariaLabel: name },
+    options.map((item) => el('option', { value: item.id ?? item, textContent: item.label ?? item })),
+  );
+  picker.value = value;
+  return picker;
+}
+function field(control) {
+  return label(control.ariaLabel, control);
+}
+function readNumber(control) {
+  return control.value === '' ? undefined : Number(control.value);
+}
+function priceText(pricing) {
+  return pricing
+    ? `${pricing.currency} per million tokens · input ${pricing.input_per_million} · output ${pricing.output_per_million}${pricing.effective_date ? ' · ' + pricing.effective_date : ''}`
+    : 'Cost unavailable';
+}
+
+function connectionForm(saved, fetchModels) {
+  const { auth = {}, capabilities: limits = {}, generation = {}, pricing } = saved;
+  const model = input('Model ID', saved.model, { maxLength: 256, required: true });
+  const base = input('Base URL', saved.base_url, { type: 'url', placeholder: 'https://…', required: true });
+  const chat = input('Chat path', saved.chat_path ?? 'chat/completions', { required: true });
+  const models = input('Models path', saved.models_path ?? '', { placeholder: 'Optional' });
+  const mode = select(
+    'Authentication',
+    [
+      { id: 'none', label: 'None' },
+      { id: 'bearer', label: 'Bearer token' },
+      { id: 'header', label: 'API key header' },
+    ],
+    auth.mode ?? 'none',
+  );
+  const header = input('Header name', auth.header ?? '', { placeholder: 'X-API-Key' });
+  const credential = input('API key', '', { type: 'password', autoComplete: 'new-password' });
+  const headerField = field(header);
+  const keyField = field(credential);
+  const destination = note('', 'address');
+  const keyHint = note('');
+  const discovery = el('div', { className: 'catalog' });
+  if (saved.models_path && saved.ready) {
+    const choices = el('div');
+    const fetch = button('Fetch models', async () => {
+      fetch.disabled = true;
+      try {
+        const models = await fetchModels();
+        if (!models) return;
+        const picker = select('Model suggestions', [{ id: '', label: 'Choose a model to use' }, ...models], '');
+        picker.onchange = () => {
+          if (picker.value) model.value = picker.value;
+        };
+        choices.replaceChildren(...(models.length ? [fields(field(picker))] : [note('No suggestions. Enter a model ID directly.')]));
+      } finally {
+        fetch.disabled = false;
+      }
+    });
+    discovery.append(actions(fetch, note('Saved URL · ' + joinPath(saved.base_url, saved.models_path))), choices);
+  }
+  function update() {
+    destination.textContent = base.value ? 'Chat destination · ' + joinPath(base.value, chat.value) : 'Enter an HTTPS base URL.';
+    const changed =
+      base.value !== saved.base_url ||
+      chat.value !== saved.chat_path ||
+      (models.value || null) !== (saved.models_path || null) ||
+      mode.value !== auth.mode ||
+      (mode.value === 'header' && header.value !== auth.header);
+    headerField.hidden = mode.value !== 'header';
+    header.disabled = headerField.hidden;
+    keyField.hidden = mode.value === 'none';
+    credential.disabled = keyField.hidden;
+    credential.placeholder = auth.configured && !changed ? 'Leave blank to keep the saved key' : 'Enter a new key';
+    keyHint.textContent =
+      auth.configured && changed
+        ? 'Saving this change detaches the previous key. Enter a new key for this connection.'
+        : mode.value === 'none'
+          ? 'No credentials will be sent.'
+          : 'Keys stay on the server. Changing a destination or authentication detaches the saved key.';
+    discovery.hidden = changed;
+  }
+  for (const control of [base, chat, models, mode, header])
+    control.oninput = () => {
+      credential.value = '';
+      update();
+    };
+  update();
+  const context = numeric('Context window (tokens)', limits.context_tokens, 1, 4000000);
+  const ceiling = numeric('Output limit (tokens)', limits.max_output_tokens, 1, 262144);
+  const bytes = numeric('Request limit (bytes)', limits.max_request_bytes, 1, 67108864);
+  const vision = check('Send images', limits.vision);
+  const count = numeric('Image limit', limits.max_images || '', 1, 2048);
+  const webp = check('WebP', limits.image_types?.includes('image/webp'));
+  const png = check('PNG', limits.image_types?.includes('image/png'));
+  const images = fields(field(count), webp.field, png.field);
+  const updateVision = () => {
+    images.hidden = !vision.control.checked;
+    count.disabled = images.hidden;
+  };
+  vision.control.onchange = updateVision;
+  updateVision();
+  const output = numeric('Requested tokens', generation.output_tokens, 1, 262144);
+  const tokenField = select('Token parameter', ['max_tokens', 'max_completion_tokens'], generation.max_tokens_field ?? 'max_tokens');
+  const structured = select(
+    'Structured output',
+    [
+      { id: 'fenced_json', label: 'Fenced JSON' },
+      { id: 'json_object', label: 'JSON object' },
+      { id: 'json_schema', label: 'Strict JSON Schema' },
+    ],
+    generation.structured_output ?? 'fenced_json',
+  );
+  const stream = check('Stream responses', generation.stream);
+  const timeout = numeric('Timeout (seconds)', generation.timeout_seconds ?? 120, 1, 3600);
+  const temperature = numeric('Temperature', generation.temperature ?? '', 0, 2, 'any');
+  const topP = numeric('Top P', generation.top_p ?? '', 0, 1, 'any');
+  const seed = numeric('Seed', generation.seed ?? '', 0, Number.MAX_SAFE_INTEGER);
+  const currency = input('Currency', pricing?.currency, { placeholder: '3-letter code', maxLength: 3 });
+  const inputPrice = input('Input per million', pricing?.input_per_million, { inputMode: 'decimal' });
+  const outputPrice = input('Output per million', pricing?.output_per_million, { inputMode: 'decimal' });
+  const date = input('Effective date', pricing?.effective_date ?? '', { type: 'date' });
+  for (const control of [context, ceiling, bytes, output, timeout, count]) control.required = true;
+  for (const control of [temperature, topP, seed]) control.placeholder = 'Optional';
+  return {
+    content: [
+      fields(field(base), field(chat), field(models)),
+      destination,
+      fields(field(mode), headerField, keyField),
+      keyHint,
+      discovery,
+      title('Model limits'),
+      fields(field(model), field(context), field(ceiling), field(bytes)),
+      vision.field,
+      images,
+      title('Generation'),
+      fields(
+        field(output),
+        field(tokenField),
+        field(structured),
+        field(timeout),
+        field(temperature),
+        field(topP),
+        field(seed),
+        stream.field,
+      ),
+      title('Pricing · optional'),
+      note('Estimates use these rates. Leave them blank when cost is unavailable.'),
+      fields(field(currency), field(inputPrice), field(outputPrice), field(date)),
+    ],
+    read() {
+      const visionOn = vision.control.checked;
+      const profile = {
+        base_url: base.value.trim(),
+        chat_path: chat.value.trim(),
+        models_path: models.value.trim() || null,
+        model: model.value.trim(),
+        auth: { mode: mode.value, ...(mode.value === 'header' && { header: header.value }) },
+        capabilities: {
+          context_tokens: readNumber(context),
+          max_output_tokens: readNumber(ceiling),
+          max_request_bytes: readNumber(bytes),
+          vision: visionOn,
+          max_images: visionOn ? readNumber(count) : 0,
+          image_types: visionOn ? [...(webp.control.checked ? ['image/webp'] : []), ...(png.control.checked ? ['image/png'] : [])] : [],
+        },
+        generation: {
+          output_tokens: readNumber(output),
+          max_tokens_field: tokenField.value,
+          structured_output: structured.value,
+          stream: stream.control.checked,
+          timeout_seconds: readNumber(timeout),
+          temperature: readNumber(temperature),
+          top_p: readNumber(topP),
+          seed: readNumber(seed),
+        },
+      };
+      if ([currency, inputPrice, outputPrice, date].some((control) => control.value))
+        profile.pricing = {
+          currency: currency.value.toUpperCase(),
+          input_per_million: inputPrice.value,
+          output_per_million: outputPrice.value,
+          ...(date.value && { effective_date: date.value }),
+        };
+      const secret = mode.value === 'none' ? '' : credential.value;
+      credential.value = '';
+      return { profile, ...(secret && { secret }) };
+    },
+  };
+}
+
+function joinPath(base, path) {
+  return base.replace(/\/$/, '') + '/' + path;
+}
+
+function nativeForm(saved, native) {
+  const models = native?.models ?? [];
+  const picker = select('Installed model', [{ id: '', label: 'Select an installed model' }, ...models], saved.model_id ?? '');
+  const controls = [];
+  const settings = [];
+  for (const [key, spec] of Object.entries(native?.controls ?? {})) {
+    const name = key[0].toUpperCase() + key.slice(1).replaceAll('_', ' ');
+    const value = saved.options?.[key] ?? spec.default;
+    if (typeof spec.default === 'boolean') {
+      const item = check(name, value);
+      controls.push(item.field);
+      settings.push([key, () => item.control.checked]);
+    } else {
+      const control = spec.options ? select(name, spec.options, value) : numeric(name, value, spec.min, spec.max, 'any');
+      controls.push(field(control));
+      settings.push([key, () => (spec.options ? control.value : readNumber(control))]);
+    }
+  }
+  return {
+    content: [
+      field(picker),
+      note(native?.reason || 'ComfyUI loads the selected model locally. Some encoders cannot generate text or process images.'),
+      fields(...controls),
+    ],
+    read() {
+      const model = models.find((item) => item.id === picker.value);
+      if (!model) throw new Error('Choose an installed model.');
+      return {
+        profile: {
+          model_id: model.id,
+          model_revision: model.revision,
+          options: Object.fromEntries(settings.map(([key, value]) => [key, value()])),
+        },
+      };
+    },
+  };
+}
+
+export function profilesPanel(kind, status, { request, refresh, choose, selection }) {
+  const panel = el('section', { id: 'arisu-agent-' + kind, role: 'tabpanel', className: 'catalog' });
+  panel.setAttribute('aria-labelledby', 'arisu-tab-' + kind);
+  const api = kind === 'api';
+  const rows = (status.profiles ?? []).filter((item) => item.kind === kind);
+  const message = note('');
+  message.setAttribute('role', 'status');
+  let busy = false;
+  function show(...children) {
+    message.textContent = '';
+    panel.replaceChildren(...children, message);
+    panel.parentElement?.parentElement?.scrollTo(0, 0);
+  }
+  async function execute(fn) {
+    if (busy) return;
+    busy = true;
+    message.className = '';
+    message.textContent = 'Working…';
+    try {
+      await fn();
+    } catch (error) {
+      message.className = 'error';
+      message.textContent = error.message;
+      message.scrollIntoView?.({ block: 'nearest' });
+    } finally {
+      busy = false;
+    }
+  }
+  function mutate(action, saved, extra = {}) {
+    return execute(async () => {
+      await request('/profiles', { kind, action, id: saved.id, revision: saved.revision, ...extra });
+      await refresh();
+    });
+  }
+  function confirm(saved, remove) {
+    const id = saved.id;
+    show(
+      title((remove ? 'Delete ' : 'Test ') + saved.label + '?'),
+      note(
+        remove
+          ? 'Workflows that use this profile will require a new selection. ' +
+              (api ? 'Deleting the profile removes its stored key.' : 'Deleting the profile keeps the installed model.')
+          : api
+            ? 'Send one synthetic text request to ' +
+              saved.destination +
+              ' using ' +
+              saved.model +
+              '? This call may incur charges. ' +
+              priceText(saved.pricing)
+            : 'Queue a synthetic text request on this ComfyUI server using ' + saved.model + '?',
+      ),
+      actions(
+        button('Cancel', list),
+        button(
+          remove ? 'Delete profile' : 'Run test',
+          () => {
+            if (remove) return mutate('delete', saved, { confirm: true });
+            return execute(async () => {
+              const result = await request('/action', {
+                agent: kind,
+                action: 'test',
+                id,
+                revision: saved.revision,
+                confirm: true,
+                ...(saved.direct && { options: saved.options }),
+              });
+              list();
+              const usage = result.usage;
+              message.textContent =
+                'Test complete.' +
+                (usage?.prompt_tokens != null ? ` Input ${usage.prompt_tokens} · Output ${usage.completion_tokens} tokens` : '');
+            });
+          },
+          remove ? 'danger' : 'primary',
+        ),
+      ),
+    );
+    panel.querySelector?.('button')?.focus();
+  }
+  function edit(saved = {}) {
+    const name = input('Display name', saved.label, {
+      maxLength: 128,
+      placeholder: api ? 'Name this connection' : 'Required only for saved profiles',
+    });
+    const form = api
+      ? connectionForm(saved, async () => {
+          let models;
+          await execute(async () => {
+            const result = await request('/action', { agent: kind, action: 'models', id: saved.id, revision: saved.revision });
+            message.textContent = '';
+            models = result.models;
+          });
+          return models;
+        })
+      : nativeForm(saved, status.native);
+    const editor = el('form', { className: 'catalog', autoComplete: 'off', onsubmit: (event) => event.preventDefault() });
+    const save = button(
+      'Save profile',
+      () => {
+        name.required = true;
+        try {
+          if (!editor.reportValidity()) return;
+          const { profile, secret } = form.read();
+          return mutate(saved.id ? 'edit' : 'create', saved, { profile: { ...profile, label: name.value.trim() }, secret });
+        } catch (error) {
+          message.textContent = error.message;
+        } finally {
+          name.required = false;
+        }
+      },
+      'primary',
+    );
+    const direct = button(
+      'Use this model',
+      () => {
+        try {
+          if (!editor.reportValidity()) return;
+          const { profile } = form.read();
+          choose(kind, profile.model_id, profile.options);
+        } catch (error) {
+          message.textContent = error.message;
+        }
+      },
+      'review',
+    );
+    const test = button('Test model', () => {
+      try {
+        const { profile } = form.read();
+        const model = status.native.models.find((item) => item.id === profile.model_id);
+        confirm({ ...model, model: model.label, direct: true, options: profile.options });
+      } catch (error) {
+        message.textContent = error.message;
+      }
+    });
+    editor.append(
+      title(saved.id ? 'Edit profile' : api ? 'Add API profile' : 'Local generation'),
+      field(name),
+      ...form.content,
+      el('div', { className: 'editor-actions' }, [
+        button('Back', list),
+        actions(...(api ? [] : [test]), save, ...(!api && choose ? [direct] : [])),
+      ]),
+    );
+    show(editor);
+    name.focus();
+  }
+  function list() {
+    const add = button(api ? 'Add profile' : 'Choose model', () => edit(api ? {} : selection), 'primary');
+    const refreshModels = button('Refresh', () =>
+      execute(async () => {
+        await request('/action', { agent: kind, action: 'refresh' });
+        await refresh();
+      }),
+    );
+    const cards = rows.map((saved) => {
+      const controls = [
+        button('Edit', () => edit(saved)),
+        button('Duplicate', () => mutate('duplicate', saved)),
+        button('Delete', () => confirm(saved, true)),
+      ];
+      if (saved.ready) {
+        controls.push(button('Test', () => confirm(saved, false)));
+        if (choose) controls.push(button('Use profile', () => choose(kind, saved.id), 'review'));
+      }
+      const limits = saved.capabilities;
+      if (!saved.revision || (api && (!limits || !saved.auth)))
+        return el('article', {}, [note(saved.error || 'Profile unavailable.', 'error')]);
+      return el('article', {}, [
+        el('div', {}, [
+          el('strong', { textContent: saved.label + ' · ' + saved.model }),
+          ...(api
+            ? [
+                note(saved.destination, 'address'),
+                note(
+                  `${limits.context_tokens} context · ${limits.max_output_tokens} output · ${limits.max_request_bytes} bytes · ${limits.vision ? limits.max_images + ' images' : 'Text only'}`,
+                ),
+                note(
+                  priceText(saved.pricing) +
+                    ' · ' +
+                    (saved.auth.mode === 'none' ? 'No authentication' : saved.auth.configured ? 'Key configured' : 'Key required'),
+                ),
+              ]
+            : []),
+          note(saved.error || 'Ready', saved.ready ? '' : 'error'),
+        ]),
+        actions(...controls),
+      ]);
+    });
+    show(
+      actions(add, ...(!api ? [refreshModels] : [])),
+      note(
+        api
+          ? 'Configure an OpenAI-compatible Chat Completions endpoint. Nothing is sent until you fetch models, approve a test or approve generation.'
+          : status.native?.reason ||
+              `${status.native?.models?.length ?? 0} installed models. Use a model directly in a Workbench or save your settings here.`,
+      ),
+      ...cards,
+    );
+  }
+  list();
+  return panel;
+}

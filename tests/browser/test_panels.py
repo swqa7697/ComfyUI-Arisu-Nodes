@@ -13,6 +13,7 @@ from tests.browser.support.director import edit_segment, inspect_draft_assets, i
 from tests.browser.support.harness import ASSEMBLY, DRAFT, STUDIO, WORKBENCH, FixtureServer, add_node, browser_page, contained, screenshot
 from tests.browser.support.image_previews import inspect_image_preview_resize, inspect_load_image_resize
 from tests.browser.support.node_layers import inspect_node_layers
+from tests.browser.support.profiles import inspect_profiles
 
 pytestmark = pytest.mark.browser
 
@@ -1438,6 +1439,7 @@ def test_prompt_workbench():
                     toggle.click()
                     page.keyboard.press("Escape")
                     expect(shortcut).to_have_count(0)
+                    inspect_profiles(page, server, name)
 
         finally:
             browser.close()

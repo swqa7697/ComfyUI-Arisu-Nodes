@@ -77,17 +77,17 @@ In **Settings → Arisu Nodes → Workflow**, enable **Save Node Layer Order** t
 
 ### Write a MiniMax H3 prompt
 
-Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft with Codex or Grok.
+Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft. Prompt and Director Workbench share the same agent settings.
 
-1. For agent generation, set up Docker with Linux container support on the ComfyUI host. Open **Settings → Arisu Nodes → Prompt Workbench → Agents**, build the agent image, sign in, and select a model.
-2. In **Prompt Workbench**, choose a writing skill and enter your **Requirements**. Connect **Video Settings** and **Resource Studio** to supply clip settings and references. For a continuation, the agent uses the previous clip’s final frames and its saved prompt when available. Describe what happens next in **Requirements**.
-3. Click **Generate prompt**. Review the **Output Prompt** in **Generation results**, then select **Apply to Workbench** to use it.
+1. Open **Settings → Arisu Nodes → Prompt Workbench → Agents**. Under **API Profiles**, add a compatible Chat Completions endpoint and model. For generation on the ComfyUI host, choose an installed text generator under **Local Models**. For Codex or Grok, set up Docker with Linux container support on the host, build the agent image, sign in, and select a model.
+2. In **Prompt Workbench**, choose your agent and writing skill. Enter your **Requirements**. Connect **Video Settings** and **Resource Studio** to supply clip settings and references. For a continuation, the agent uses the previous clip’s final frames and its saved prompt when available. Describe what happens next in **Requirements**.
+3. Click **Generate prompt**. For API and local models, review the destination, images and call limit, then approve generation. Review the **Output Prompt** in **Generation results**, then select **Apply to Workbench** to use it.
 
 ### Direct a multi-segment film
 
 Connect **Director Workbench** to the `prompt`, `video_settings`, and `resources` inputs on **MiniMax H3 Hybrid to Video**. In **Film Setup**, enter the film requirements and choose a duration range for individual segments.
 
-Add reference material to the asset library and click **Plan the film**. Review and apply the plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
+Add reference material to the asset library and click **Plan the film**. For API and local models, approve the outline request, then review the proposed calls for individual segments. Review and apply the completed plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
 
 ### Save and assemble takes
 
@@ -118,7 +118,7 @@ Click a node name for its full reference, also available through the node's righ
 | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
 | [MiniMax H3 Model Loader](web/docs/ArisuMiniMaxH3ModelLoader/en.md)                         | Load an H3 checkpoint or combine two compatible checkpoints in hybrid mode.    |
 | [MiniMax H3 Director Workbench](web/docs/ArisuMiniMaxH3DirectorWorkbench/en.md)             | Plan and render a film as a sequence of individually editable H3 generations. |
-| [MiniMax H3 Prompt Workbench](web/docs/ArisuMiniMaxH3PromptWorkbench/en.md)                 | Write prompts or generate and review drafts with Codex or Grok.               |
+| [MiniMax H3 Prompt Workbench](web/docs/ArisuMiniMaxH3PromptWorkbench/en.md)                 | Write prompts or review drafts from a local model, an API, Codex or Grok.     |
 | [MiniMax H3 Resource Studio](web/docs/ArisuMiniMaxH3ResourceStudio/en.md)                   | Arrange, crop, and trim keyframes and image, video, or audio references.      |
 | [MiniMax H3 Hybrid to Video](web/docs/ArisuMiniMaxH3HybridToVideo/en.md)                    | Prepare an H3 video from a prompt, keyframes, and reference media. |
 | [MiniMax H3 Hybrid to Video (Advanced)](web/docs/ArisuMiniMaxH3HybridToVideoAdvanced/en.md) | Set up H3 video generation with a second pass at a higher resolution. |

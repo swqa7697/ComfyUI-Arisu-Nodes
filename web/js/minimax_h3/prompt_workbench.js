@@ -2,10 +2,10 @@
 import { app } from '../../../../scripts/app.js';
 import { forwardToCanvas, keepScrollWheel } from '../common/canvas_gestures.js';
 import { el } from '../common/dom.js';
-import { installSelectionGuards } from '../common/selection_context.js';
+import { installSelectionGuards, preservingSelections } from '../common/selection_context.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
 import { ACTIVITY_STYLE, openAgentActivity } from './agent_activity.js';
-import { agentStatus, openAgentSettings } from './agent_settings.js';
+import { agentPicker, agentStatus, saveNativeOptions } from './agent_settings.js';
 import { captureWorkbenchPrompt, effectiveBundles, inputSource } from './settings_broadcast.js';
 
 import { generationTime, workbenchSessions } from './workbench_sessions.js';
@@ -23,6 +23,7 @@ const FIELDS = [
   'finalized_prompt',
   'prepare_job',
   'motion_enabled',
+  'selection_id',
 ];
 
 const STYLE = `
@@ -157,6 +158,7 @@ const {
   updateRun,
   generate: startGeneration,
   cancelGeneration,
+  reviewButton,
   remove,
 } = workbenchSessions(nodes, render, notify, {
   generating: 'Generating prompt…',
@@ -195,7 +197,7 @@ function applyOutput(node) {
   const run = nodes.get(node)?.run;
   if (!run?.draft?.trim()) return;
   edit(node, 'finalized_prompt', run.draft);
-  run.status = 'Output applied';
+  run.status = ['Output applied', run.usage].filter(Boolean).join(' · ');
   updateRun(run);
 }
 
@@ -206,6 +208,7 @@ function generate(node) {
     const options = Object.fromEntries(
       ['agent', 'skill', 'context_length', 'trigger_words', 'requirements', 'motion_enabled'].map((name) => [name, value(node, name)]),
     );
+    Object.assign(options, nodes.get(node).agentOptions);
     options.reference_notes = notes(node);
     options.source_id = snapshot.sourceId;
     options.frame_picture_tags = prompt.framePictureTags;
@@ -223,8 +226,30 @@ function render(node) {
   const run = state.run ?? { running: false, draft: '', status: '' };
   const applied = run.hasOutput && run.draft === value(node, 'finalized_prompt');
   const source = sourceSnapshot(node);
-  const provider = state.agents?.agents?.[value(node, 'agent')];
-  const ready = state.agents?.docker && provider?.ready;
+  const choice = agentPicker(
+    state.agents,
+    value(node, 'agent') ?? 'codex',
+    value(node, 'selection_id') ?? '',
+    node.properties?.arisuNative,
+    (kind, id, settings, status = state.agents) => {
+      if (nodes.get(node) !== state) return;
+      node.graph?.beforeChange?.();
+      try {
+        setWidget(node, widget(node, 'agent'), kind);
+        const selection = widget(node, 'selection_id');
+        if (selection) setWidget(node, selection, id);
+        saveNativeOptions(node, id, settings, status);
+        state.agents = status;
+      } finally {
+        node.graph?.afterChange?.();
+      }
+      render(node);
+      state.body.querySelector?.('[aria-label="Agent"]')?.focus();
+    },
+  );
+  state.agentOptions = choice.options;
+  const provider = choice.current;
+  const ready = provider.ready;
   function textField(name, label, multiline = false, placeholder = '') {
     const input = el(multiline ? 'textarea' : 'input', {
       value: value(node, name) ?? '',
@@ -338,12 +363,12 @@ function render(node) {
     },
   });
   state.activityButton = activityButton;
-  const actions = [activityButton, generateButton];
-  if (!ready && state.agents?.docker)
+  const actions = [...reviewButton(run), activityButton, generateButton];
+  if (!ready || provider.kind === 'api' || provider.kind === 'native')
     actions.unshift(
       el('button', {
-        textContent: provider?.update_required ? 'Agent settings' : 'Setup',
-        onclick: () => openAgentSettings(value(node, 'agent')),
+        textContent: provider?.update_required || ready ? 'Agent settings' : 'Setup',
+        onclick: () => choice.settings(),
       }),
     );
   if (run.running)
@@ -371,7 +396,7 @@ function render(node) {
     className: `status${run.running ? ' running' : ''}`,
     role: 'status',
     ariaLive: 'polite',
-    textContent: run.status || (ready ? 'Ready' : provider?.update_required ? '' : 'Complete agent setup to generate.'),
+    textContent: run.status || (ready ? 'Ready' : provider?.update_required ? '' : provider.error || 'Complete agent setup to generate.'),
   });
   state.statusElement = statusElement;
   const time = generationTime(run);
@@ -400,19 +425,9 @@ function render(node) {
   );
   const left = el('div', { className: 'generation' }, [
     el('div', { className: 'section-title', textContent: 'Prompt Direction' }),
-    el('fieldset', { className: 'generation-fields', disabled: !state.agents?.docker, onwheel: keepScrollWheel }, [
+    el('fieldset', { className: 'generation-fields', onwheel: keepScrollWheel }, [
       el('div', { className: 'selectors' }, [
-        el('label', { className: 'field' }, [
-          el('span', { className: 'label', textContent: 'Agent' }),
-          combo(
-            'agent',
-            [
-              { value: 'codex', label: 'Codex' },
-              { value: 'grok', label: 'Grok Build' },
-            ],
-            'Agent',
-          ),
-        ]),
+        el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Agent' }), choice.picker]),
         el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Skill' }), combo('skill', skills, 'Skill')]),
       ]),
       textField('requirements', 'Requirements', true, 'Describe the shot, motion, pacing…'),
@@ -424,12 +439,7 @@ function render(node) {
   ]);
   const final = textField('finalized_prompt', 'Finalized Prompt', true, 'Write a prompt here, or generate a draft to review…');
   final.className = 'final';
-  const unavailable = state.agents?.docker
-    ? ''
-    : state.agents
-      ? 'Docker unavailable · finalized prompt remains editable'
-      : 'Checking agent availability…';
-  if (unavailable) final.append(el('div', { className: 'status', textContent: unavailable }));
+  if (!state.agents) final.append(el('div', { className: 'status', textContent: 'Checking agent availability…' }));
   state.body.replaceChildren(el('style', { textContent: STYLE + ACTIVITY_STYLE }), el('div', { className: 'columns' }, [left, final]));
 }
 
@@ -511,6 +521,13 @@ app.registerExtension({
       }
       const state = nodes.get(this);
       if (!state) return;
+      const selection = widget(this, 'selection_id');
+      if (
+        selection &&
+        ((Array.isArray(values) && typeof values[9] === 'string') ||
+          (value(this, 'agent') === 'api' && (!preservingSelections() || !app.configuringGraph)))
+      )
+        selection.value = '';
       bindSession(this);
       for (const name of FIELDS) {
         const control = widget(this, name);

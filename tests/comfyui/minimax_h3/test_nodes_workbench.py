@@ -8,7 +8,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 import pytest
 import torch
@@ -17,8 +17,10 @@ from PIL import Image
 from safetensors.torch import save_file
 
 from src.arisu_nodes.common.media import MediaRef, revision_for
-from src.arisu_nodes.minimax_h3 import media, nodes, workbench, workbench_execution
+from src.arisu_nodes.minimax_h3 import director_generation, media, nodes, workbench, workbench_execution
+from src.arisu_nodes.minimax_h3.agent_context import compile_request
 from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, preparation_graph, workbench_options
+from src.arisu_nodes.minimax_h3.director_task import DirectorTask
 from src.arisu_nodes.minimax_h3.workbench import Generation, Workbench, job_context, skill_catalog
 from src.arisu_nodes.minimax_h3.workbench_context import context_inputs
 from src.arisu_nodes.minimax_h3.workbench_media import stage
@@ -69,7 +71,9 @@ def test_workbench_plain_string_first_clip_and_phase_aligned_tail(tmp_path: Path
     # Ordinary execution never asks for dependencies or decodes even supplied tensors.
     assert node.check_lazy_status() == []
     assert node.execute(**inputs(context_latent=latent, vae=vae)).result == ("original prompt",)
-    assert vae.calls == 0
+    for backend in ("api", "native"):
+        assert node.execute(**inputs(agent=backend, selection_id="removed", context_latent=latent, vae=vae)).result == ("original prompt",)
+    assert vae.calls == 0 and not owner.jobs
 
     # Generate must select the same predecessor as a normal render, including no file at clip one.
     index_node = nodes.ArisuMiniMaxH3MotionContextClipIndex
@@ -612,8 +616,191 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     assert grouped["motion"]["present"] and len(grouped["motion"]["stills"]) == 4
     assert grouped["duration_seconds"] == 145 / 24
     assert grouped["motion"]["delivered_duration_seconds"] == (145 - 22 - 17) / 24
+    # A direct delivery remaps the two video timelines without changing the CLI manifest.
+    limits = {"max_images": 10, "context_tokens": 64000, "image_types": ["image/webp"], "max_request_bytes": 1048576}
+    grouped_job.selection = {"capabilities": limits, "generation": {"output_tokens": 2048}}
+    guide = mixed / "skill"
+    guide.mkdir()
+    (guide / "SKILL.md").write_text("Read [rules](nested/rules.md).", encoding="utf-8")
+    (guide / "nested").mkdir()
+    (guide / "nested" / "rules.md").write_text("Use short sentences.", encoding="utf-8")
+    (guide / "private.md").write_text("Do not disclose this.", encoding="utf-8")
+    grouped_job.options["skill"] = "custom:chosen"
+    delivery = compile_request(grouped_job, "prompt", grouped, None)
+    assert len(delivery.documents) == 2 and "private.md" not in delivery.request.text
+    assert delivery.previous and delivery.notes and len(grouped["assets"]) == 22
+    submitted = json.loads(delivery.request.text)["context"]
+    assert submitted["hybrid_tags"]["<Picture 1>"] == "ref" and submitted["hybrid_tags"]["<Picture 2>"] == "first"
+    assert submitted["hybrid_tags"]["<Video 2>"] == "second-video" and "<Video 3>" not in submitted["hybrid_tags"]
+    assert [a["attachment_index"] for a in submitted["assets"]] == list(range(1, 11))
+    assert [a["id"] for a in submitted["assets"]] == [path.stem for path in delivery.request.images]
+    for reference in submitted["references"][1:3]:
+        frames = reference["inspect"]["frames"]
+        sent = [row for row in submitted["assets"] if row["resource_id"] == reference["id"]]
+        assert [frame["asset_id"] for frame in frames] == [row["id"] for row in sent]
+        assert all(row["note"] == reference["note"] for row in sent)
+        prepared = [row for row in grouped["assets"] if row["resource_id"] == reference["id"]]
+        assert sent[0]["id"] == prepared[0]["id"] and sent[-1]["id"] == prepared[-1]["id"]
+    assert submitted["motion"]["stills"][-1] == grouped["motion"]["stills"][-1]
+    # Both locks and all independent images survive the 15 to 10 reduction.
+    grouped_job.motion = []
+    owner.cache_motion(grouped_job, "full-motion", [Image.new("RGB", (16, 16), (n, 0, 0)) for n in range(10)])
+    bundle = ResourceBundle(
+        first=first_image, last=replace(image, id="last"), images=(image, replace(image, id="b"), replace(image, id="c"))
+    )
+    locks = stage(
+        {
+            **payload,
+            "directory": str(mixed),
+            "max_bytes": 1000000,
+            "resources": [
+                {"role": role, "item": item.__dict__}
+                for role, item in zip(
+                    ("first_keyframe", "last_keyframe", "reference", "reference", "reference"), bundle.sources(), strict=True
+                )
+            ],
+        }
+    )
+    full = job_context(grouped_job, locks + grouped_job.motion, bundle)
+    proposal = compile_request(grouped_job, "prompt", full, None)
+    assert [item["id"] for item in proposal.images[:5]] == [a["id"] for a in locks]
+    assert len(proposal.images) == 10 and proposal.images[-1]["id"] == grouped_job.motion[-1]["id"]
+    limits["max_images"] = 5
+    with pytest.raises(ValueError, match="6 images"):
+        compile_request(grouped_job, "prompt", full, None)
+    limits.update(max_images=10, context_tokens=2050)
+    with pytest.raises(ValueError, match="window"):
+        compile_request(grouped_job, "prompt", full, None)
+    (guide / "nested" / "rules.md").unlink()
+    with pytest.raises(ValueError, match="document"):
+        compile_request(grouped_job, "prompt", full, None)
     owner.release("active")
     assert not owner.cache
     with pytest.raises(ValueError, match="closed"):
         owner.create("w", "active", {}, {"w": {"inputs": {}}})
     assert not owner.agents.guard.locked()
+
+    # A staged film reuses these media, with a different order and role for the still.
+    _direct_film(tmp_path, user, payload)
+
+
+def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
+    skills = skill_catalog(user)
+    first = {
+        "id": "arrival",
+        "seconds": 10,
+        "transition": "cut",
+        "overlap_frames": 0,
+        "opening": "The door opens",
+        "closing": "By the clock",
+        "intent": "Enter the station",
+        "skill": "bundled:with-ref",
+        "skill_reason": "Several references",
+        "bindings": [{"asset_id": "pan", "role": "video"}, {"asset_id": "coat", "role": "first"}, {"asset_id": "bell", "role": "audio"}],
+    }
+    last = {
+        **first,
+        "id": "wave",
+        "transition": "continuation",
+        "overlap_frames": 22,
+        "opening": "Look up",
+        "closing": "An empty platform",
+        "intent": "Wave goodbye",
+        "skill": "bundled:no-ref",
+        "skill_reason": "Locked",
+        "bindings": [],
+    }
+    original = {
+        "version": 1,
+        "film": {"brief": "Say goodbye", "min_seconds": 0.5},
+        "selected": "arrival",
+        "assets": [
+            {"id": "coat", "root": "input", "kind": "image", "path": "reference.png", "note": "Red"},
+            {"id": "pan", "root": "input", "kind": "video", "path": "clip.mkv", "clip": {"start": 0.5, "end": 1.5}, "include_audio": False},
+            {"id": "bell", "root": "input", "kind": "audio", "path": "sound.wav", "clip": {"start": 0.2, "end": 0.7}},
+        ],
+        "segments": [{**first, "prompt": "Go inside.", "skill_locked": False}, {**last, "prompt": "Turn.", "skill_locked": True}],
+    }
+
+    def prepare(task: str, mode: str) -> Generation:
+        graph = {"d": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(original)}}}
+        action = {"task": task, "request": "Slower" if task == "refine" else ""}
+        director = DirectorTask.capture(action, graph, "d", skills)
+        directory = tmp_path / task
+        directory.mkdir()
+        job = Generation(
+            task, "d", "tab", workbench_options({}), {"generation": {"structured_output": mode}}, directory, {}, director=director
+        )
+        job.roots = payload["roots"]
+        job.resources = director.prepare_resources(job.roots)
+        return job
+
+    job = prepare("plan", "json_schema")
+    assets = stage(
+        {
+            **payload,
+            "directory": str(job.directory),
+            "max_bytes": 1000000,
+            "resources": [{"role": "reference", "item": item.__dict__} for item in job.resources.sources()],
+        }
+    )
+    context = job_context(job, assets, job.resources)
+    context["director"] = job.director.stage(job.directory / "skill", skills, 1024 * 1024)
+    coverage = [{"requirement": "Goodbye", "segment_ids": ["wave"]}]
+    outline = {"version": 1, "outline": "A farewell", "continuity": "Noon", "coverage": coverage, "segments": [first, last]}
+    previews = []
+
+    def invoke(phase: str, data: Dict[str, Any], accept: Callable[[str], Any], **progress: Any) -> Any:
+        if phase == "plan":
+            for change in (
+                {"coverage": coverage * 2},
+                {"coverage": [{"requirement": "Goodbye", "segment_ids": ["unknown"]}]},
+                {"segments": [first, first, last]},
+                {"segments": [first]},
+                {"segments": [{**first, "prompt": "Premature"}, last]},
+                {"segments": [{**first, "skill": "bundled:no-ref"}, last]},
+                {"segments": [first, {**last, "skill": "bundled:with-ref"}]},
+                {"segments": [first, {**last, "overlap_frames": 56, "seconds": 5}]},
+                {"segments": [{**first, "bindings": [{"role": "image", "asset_id": assets[0]["id"]}]}, last]},
+            ):
+                with pytest.raises(ValueError):
+                    accept(json.dumps({**outline, **change}))
+            return accept(json.dumps(outline))
+        direction = data["director"]
+        assert len(previews) == 2 and previews[1]["director"]["previous"]["prompt"] is None
+        assert [row["id"] for row in direction["writing_skills"]] == [direction["segments"][0]["skill"]]
+        if progress["segment_index"] == 1:
+            assert data["frame_count"] == 243 and direction["next_opening"] == last["opening"]
+            assert [a["resource_id"] for a in data["assets"]] == ["pan"] * 8 + ["coat"]
+            assert data["assets"][-1]["note"] == "Red" and data["assets"][-1]["role"] == "first_keyframe"
+            assert data["keyframes"]["first"]["asset_id"] == data["assets"][-1]["id"]
+            for invalid in ("<Audio:pan>", "<Picture:secret>", "<think>secret</think>", "<tool_call/>", "x" * 7001):
+                with pytest.raises(ValueError) as error:
+                    accept("```markdown\n" + invalid + "\n```")
+                assert "secret" not in str(error.value)
+            return accept("```markdown\n<Picture 1> hears <Audio 1>.\n```")
+        assert data["motion"]["audio_context_length"] == 39 and data["motion"]["delivered_duration_seconds"] == 204 / 24
+        assert direction["previous"]["prompt"] == "<Picture:coat> hears <Audio:bell>."
+        assert not data["assets"] and not data["references"] and not direction["library"]
+        return accept("```text\nWave slowly.\n```")
+
+    draft = json.loads(director_generation.generate(job, context, invoke, prepare_writers=previews.extend))
+    assert draft["coverage"] == {"Goodbye": ["wave"]} and draft["segments"][1]["skill_locked"]
+    assert draft["segments"][1]["prompt"] == "Wave slowly." and job.director.document["segments"][1]["prompt"] == "Turn."
+
+    # A replacement must still supply enough frames to its unchanged successor.
+    job = prepare("refine", "json_object")
+    context = job_context(job, [], job.resources)
+    context["director"] = job.director.stage(job.directory / "skill", skills, 1024 * 1024)
+
+    def revise(phase: str, data: Dict[str, Any], accept: Callable[[str], str], **progress: Any) -> str:
+        result = {"version": 1, "suggestions": ["Extend the wave."]}
+        segment = {**first, "prompt": "Walk through the doorway."}
+        for invalid in ({"seconds": 0.8}, {"id": "wave"}, {"uid": "forged"}, {"prompt": "<Picture 2>"}):
+            with pytest.raises(ValueError):
+                accept(json.dumps({**result, "segment": {**segment, **invalid}}))
+        return accept(json.dumps({**result, "segment": segment}))
+
+    revision = json.loads(director_generation.generate(job, context, revise))
+    assert revision["segment"]["id"] == "arrival" and revision["suggestions"] == ["Extend the wave."]
+    assert job.director.document["segments"] == original["segments"]

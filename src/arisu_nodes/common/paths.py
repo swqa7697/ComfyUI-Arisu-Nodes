@@ -102,6 +102,9 @@ def parse_configuration(text: str) -> Dict[str, Any]:
     return payload
 
 
+_DELETE = object()
+
+
 def _set_value(text: str, keys: Tuple[str, ...], value: Any) -> str:
     """Patch one JSONC value, preserving surrounding comments and unknown fields."""
     clean = _without_comments(text)
@@ -123,6 +126,7 @@ def _set_value(text: str, keys: Tuple[str, ...], value: Any) -> str:
                 text = text[:last_end] + "," + text[last_end:]
                 index += 1
             return text[:index] + addition + "\n" + text[index:]
+        key_start = index
         key, index = decoder.raw_decode(clean, index)
         while clean[index].isspace() or clean[index] == ":":
             index += 1
@@ -133,6 +137,22 @@ def _set_value(text: str, keys: Tuple[str, ...], value: Any) -> str:
                 if not isinstance(current, dict):
                     raise ValueError("configuration section must be an object")
                 replacement = _set_value(text[start:end], keys[1:], value)
+            elif value is _DELETE:
+                if populated:
+                    comma = clean.index(",", last_end, key_start)
+                    return text[:comma] + text[comma + 1 : key_start] + text[end:]
+                comma = clean.find(",", end)
+                if comma >= 0:
+                    return text[:key_start] + text[end:comma] + text[comma + 1 :]
+                return text[:key_start] + text[end:]
+            elif isinstance(current, dict) and isinstance(value, dict) and value:
+                # Editing one model or option preserves comments on the rest of the profile.
+                replacement = text[start:end]
+                for field in current.keys() - value.keys():
+                    replacement = _set_value(replacement, (field,), _DELETE)
+                for field, setting in value.items():
+                    if current.get(field, _DELETE) != setting or type(current.get(field)) is not type(setting):
+                        replacement = _set_value(replacement, (field,), setting)
             else:
                 replacement = json.dumps(value, ensure_ascii=False)
             return text[:start] + replacement + text[end:]
@@ -151,16 +171,24 @@ def read_configuration(directory: Path) -> Dict[str, Any]:
         return parse_configuration(_read_configuration(directory, create=False))
 
 
-def save_workbench_preferences(directory: Path, updates: Dict[str, Any]):
+def save_workbench_preferences(directory: Path, updates: Dict[str, Any], *, expected_profiles: Optional[Dict[str, Any]] = None):
     """Atomically patch only Workbench preferences, without reloading root grants."""
     with _config_lock:
         original = _read_configuration(directory, create=False)
-        parse_configuration(original)
+        current = parse_configuration(original)
         updated = original
         for agent, preferences in updates.items():
             if preferences:
                 for key, value in preferences.items():
-                    updated = _set_value(updated, ("workbench", agent, key), value)
+                    if key == "profiles" and agent in ("api", "native"):
+                        if expected_profiles is None or current.get("workbench", {}).get(agent, {}).get(key, {}) != expected_profiles:
+                            raise ValueError("Profiles changed while saving. Refresh Settings.")
+                        for identifier, profile in value.items():
+                            updated = _set_value(
+                                updated, ("workbench", agent, key, identifier), profile if profile is not None else _DELETE
+                            )
+                    else:
+                        updated = _set_value(updated, ("workbench", agent, key), value)
             else:
                 updated = _set_value(updated, ("workbench", agent), {})
         parse_configuration(updated)
