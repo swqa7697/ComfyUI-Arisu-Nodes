@@ -106,7 +106,9 @@ Choose **Local Models → Refresh** to update the installed list, then **Choose 
 
 ### Review inputs and recover a job
 
-For an API or local request, **Review inputs** shows where the material will go, the model, selected writing documents, reference notes or previous prompt when present, and the images in delivery order. API generation sends that material to the displayed service. Custom writing guides can include linked `.md` and `.txt` files inside the selected skill folder.
+For an API or local request, **Review inputs** shows where the material will go, the model, selected writing documents, reference notes or previous prompt when present, and the images in delivery order. API generation sends that material to the displayed service.
+
+Both Workbenches follow local `.md` and `.txt` links in custom writing guides. They look beside the referring document first, then in the selected skill's root folder. A short name in the text such as `cast.md` can also refer to `references/cast.md`. Director paths such as `writing/2/SKILL.md` in example text do not select additional documents. Check the document list before approval.
 
 Independent pictures and keyframes, the ends of each video selection and the newest motion still must fit. The review shows any dropped intermediate samples. This affects only the model inputs. If required images cannot fit, choose a model with more slots or edit the references and generate again. For a context or request size error, shorten the brief or guide, reduce references or choose a larger supported limit.
 

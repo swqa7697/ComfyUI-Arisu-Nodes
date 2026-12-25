@@ -621,13 +621,33 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     grouped_job.selection = {"capabilities": limits, "generation": {"output_tokens": 2048}}
     guide = mixed / "skill"
     guide.mkdir()
-    (guide / "SKILL.md").write_text("Read [rules](nested/rules.md).", encoding="utf-8")
+    # A shared writer illustrates Director mount paths and uses short names for local references.
+    definition = guide / "SKILL.md"
+    definition.write_text(
+        "For example, from `writing/12/SKILL.md` read `writing/12/references/example.txt`.\n"
+        "Read [rules.md](nested/rules.md). See `cast.md`.\n"
+        "Source [voice.txt](https://example.org/voice.txt).",
+        encoding="utf-8",
+    )
     (guide / "nested").mkdir()
-    (guide / "nested" / "rules.md").write_text("Use short sentences.", encoding="utf-8")
+    (guide / "nested" / "rules.md").write_text("Use short sentences. See [dialogue](references/voice.txt#style).", encoding="utf-8")
+    references = guide / "references"
+    references.mkdir()
+    (references / "cast.md").write_text("Read `voice.txt` for dialogue.", encoding="utf-8")
+    (references / "voice.txt").write_text("Speak softly.", encoding="utf-8")
+    (references / "example.txt").write_text("Unrelated example.", encoding="utf-8")
+    (guide / "rules.md").write_text("Unrelated label.", encoding="utf-8")
+    (guide / "voice.txt").write_text("Shadowed by the sibling.", encoding="utf-8")
     (guide / "private.md").write_text("Do not disclose this.", encoding="utf-8")
     grouped_job.options["skill"] = "custom:chosen"
     delivery = compile_request(grouped_job, "prompt", grouped, None)
-    assert len(delivery.documents) == 2 and "private.md" not in delivery.request.text
+    assert set(delivery.documents) == {
+        "custom:chosen / SKILL.md",
+        "custom:chosen / nested/rules.md",
+        "custom:chosen / references/cast.md",
+        "custom:chosen / references/voice.txt",
+    }
+    assert "Speak softly." in delivery.request.text and "private.md" not in delivery.request.text
     assert delivery.previous and delivery.notes and len(grouped["assets"]) == 22
     submitted = json.loads(delivery.request.text)["context"]
     assert submitted["hybrid_tags"]["<Picture 1>"] == "ref" and submitted["hybrid_tags"]["<Picture 2>"] == "first"
@@ -671,7 +691,16 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     limits.update(max_images=10, context_tokens=2050)
     with pytest.raises(ValueError, match="window"):
         compile_request(grouped_job, "prompt", full, None)
+    limits["context_tokens"] = 64000
     (guide / "nested" / "rules.md").unlink()
+    with pytest.raises(ValueError, match=r"nested/rules\.md"):
+        compile_request(grouped_job, "prompt", full, None)
+    for unsafe in ("../private.md", "writing/1/../private.md", "/private.md"):
+        definition.write_text(f"Read `{unsafe}`.", encoding="utf-8")
+        with pytest.raises(ValueError, match="inside the selected guide"):
+            compile_request(grouped_job, "prompt", full, None)
+    (references / "alias.md").symlink_to(guide / "private.md")
+    definition.write_text("See `alias.md`.", encoding="utf-8")
     with pytest.raises(ValueError, match="document"):
         compile_request(grouped_job, "prompt", full, None)
     owner.release("active")

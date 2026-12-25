@@ -7,8 +7,9 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from ..common.core import relative_path
 from .agent_backends import GenerationRequest
 from .agent_budget import retained, token_estimate
 from .core import order_picture_items
@@ -33,7 +34,12 @@ _STAGES = {
     "write": "Write only the selected segment's full H3 prompt, using its fixed bindings, previous ending and next opening. Never change the approved design.",
 }
 _TOOL = re.compile(r"\b(?:get_context|read_skill|MCP|shell|browse the web)\b", re.IGNORECASE)
-_REFERENCE = re.compile(r"""(?:^|[\s`("'\[])([\w./-]+\.(?:md|txt))(?=$|[\s`)"'.,\]])""", re.IGNORECASE)
+_DOCUMENT_PATH = r"[\w./-]+\.(?:md|txt)"
+_REFERENCE = re.compile(
+    r"""\[[^\[\]\r\n]*\]\((?P<link>[^()\r\n]*)\)"""
+    rf"""|(?:^|[\s`("'\[])(?P<mention>{_DOCUMENT_PATH})(?=$|[\s`)"'.,\]])""",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,40 @@ def _bundled(name: str, text: str) -> str:
     )
 
 
+def _custom_references(root: Path, parent: Path, text: str) -> Iterator[str]:
+    """Resolve links and shorthand within one writer's staged documents."""
+    for match in _REFERENCE.finditer(text):
+        relative = match["mention"]
+        if match["link"] is not None:
+            # Consume the label even for external links. Only a local document target selects a file.
+            target = re.match(rf"({_DOCUMENT_PATH})(?=[#\s]|$)", match["link"], re.IGNORECASE)
+            if not target:
+                continue
+            relative = target[1]
+        try:
+            candidate = Path(relative_path(relative))
+        except ValueError:
+            raise ValueError("Custom document references must stay inside the selected guide.") from None
+
+        # Director assigns these mount paths per task. Examples in prose do not select another writer.
+        parts = candidate.parts
+        if match["mention"] and len(parts) >= 3 and parts[0] == "writing" and parts[1].isdecimal():
+            continue
+
+        folders = [parent, root]
+        if match["mention"] and "/" not in relative:
+            folders.append(root / "references")
+        for folder in dict.fromkeys(folders):
+            path = folder / candidate
+            if path.is_symlink():
+                raise ValueError("A writing document cannot be a symbolic link.")
+            if path.exists():
+                yield path.relative_to(root).as_posix()
+                break
+        else:
+            raise ValueError(f"Missing writing document '{relative}' in the selected guide.")
+
+
 def _documents(root: Path, key: str, stage: str, motion: bool) -> Dict[str, str]:
     """Select bundled guides or follow explicit text references inside a staged custom guide."""
     bundled = key.startswith("bundled:")
@@ -108,12 +148,7 @@ def _documents(root: Path, key: str, stage: str, motion: bool) -> Dict[str, str]
             raise ValueError("A required writing document is empty or invalid.")
         result[name] = _bundled(name, text) if bundled else text
         if not bundled:
-            for relative in _REFERENCE.findall(text):
-                candidate = Path(relative)
-                if ".." in candidate.parts or candidate.is_absolute():
-                    raise ValueError("Custom document references must stay inside the selected guide.")
-                sibling = path.parent / candidate
-                pending.append(sibling.relative_to(root).as_posix() if sibling.is_file() else candidate.as_posix())
+            pending.extend(_custom_references(root, path.parent, text))
     return result
 
 
