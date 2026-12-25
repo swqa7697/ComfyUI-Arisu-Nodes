@@ -799,6 +799,20 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     t.mock.timers.tick(750);
     await settle();
     assert.equal(widget(node, 'finalized_prompt').value, beforeReview);
+    // Activity still belongs to the captured API job after the selector changed to Codex.
+    api.responses.push((route, init) => {
+      if (init?.headers?.['X-Arisu-Owner'] !== submissions[0].owner || !route.includes('job=direct')) return jsonResponse(404, {});
+      return jsonResponse(200, {
+        session: 'direct',
+        cursor: 1,
+        lines: [framed({ id: 'call-1', kind: 'analysis', text: 'Checking continuity', details: '' })],
+      });
+    });
+    find(panel(node), 'Generation Results').onclick();
+    await settle();
+    assert(find(body, '[analysis] Checking continuity'));
+    assert.equal(find(body, 'Output Prompt').value, 'Reviewed API result');
+    find(body, 'Close').onclick();
     find(panel(node), 'Apply Output').onclick();
     assert.equal(widget(node, 'finalized_prompt').value, 'Reviewed API result');
     currentStatus = { docker: true, agents: { codex: { ready: true } } };

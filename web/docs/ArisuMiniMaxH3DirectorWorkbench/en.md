@@ -26,6 +26,8 @@ For API and local generation, check **Review inputs** before approving. An API r
 
 Planning starts with one outline call. Once Director validates the outline, **Review changes** shows the writers, skills and images for the proposed sequence. Allow one further call per segment. For example, seven segments need eight calls in total on the first attempt. The **Call limit** covers the whole job. Costs are approximate and depend on the configured rates. A segment revision normally takes one call.
 
+Open **Review Draft → Activity** to follow each API call and retry. Activity shows any reasoning the provider shares. Expand **Agent response** to read the reply. Only validated replies contribute to the film draft.
+
 A review expires after five minutes. **Cancel job** discards work in progress. If a writer fails, **Review retry** lets you authorize an additional attempt at that segment and resume in order. Earlier successful steps stay with the active job. An interrupted remote request may still incur a charge. If the job expires, the selected profile changes or an input file is replaced, generate again. Only a complete, validated draft can be applied. Your current film remains editable throughout.
 
 If Director reports an outdated agent image, open **Agent settings**, select the named provider, and click **Update CLI** before planning or refining a segment.

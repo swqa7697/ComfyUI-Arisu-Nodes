@@ -677,25 +677,36 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             return web.Response(body=b'{"choices":[],"choices":[]}')
         usage = {"prompt_tokens": 100, "completion_tokens": 10}
 
-        def answer(finish: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        def answer(finish: Optional[str], body: Dict[str, Any]) -> Dict[str, Any]:
             return {"choices": [{"index": 0, "finish_reason": finish, "delta" if streaming else "message": body}], "usage": usage}
 
-        packet = answer(
-            "length" if mode == "truncated" else "stop", {"role": "assistant", "content": text, "reasoning_content": "private-reasoning"}
-        )
-        if mode == "tool":
-            packet["choices"][0]["message"]["tool_calls"] = [{"id": "bad"}]
+        image_echo = " data:image/png;base64,ZmFrZQ=="
         if not streaming:
+            thought = "private-reasoning 雪 " + credentials[0] + image_echo
+            packet = answer(
+                "length" if mode == "truncated" else "stop", {"role": "assistant", "content": text, "reasoning_content": thought}
+            )
+            if mode == "tool":
+                packet["choices"][0]["message"]["tool_calls"] = [{"id": "bad"}]
             return web.json_response(packet)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
-        data = ("data: " + json.dumps(packet, ensure_ascii=False) + "\r\n\r\n").encode()
-        await response.write(data[:23])
-        await response.write(data[23:])
-        if mode == "hold":
-            stream_open.set()
-            await release_stream.wait()
-        elif mode != "interrupted":
+        chunks = (
+            answer(None, {"role": "assistant", "reasoning_content": "private-", "content": None}),
+            answer(None, {"reasoning_content": "reasoning 雪 " + key, "content": text[:6]}),
+            answer(None, {"reasoning_content": credentials[1][len(key) :] + image_echo}),
+            answer(None, {"content": text[6:]}),
+            answer("stop", {}),
+        )
+        for index, chunk in enumerate(chunks):
+            data = ("data: " + json.dumps(chunk, ensure_ascii=False) + "\r\n\r\n").encode()
+            await response.write(data[:23])
+            await response.write(data[23:])
+            if mode == "hold" and index == 1:
+                stream_open.set()
+                await release_stream.wait()
+                return response
+        if mode != "interrupted":
             await response.write(b"data: [DONE]\n\n")
         return response
 
@@ -734,6 +745,24 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 assert state["state"] in ("preparing", "generating", "cancelling"), state
                 await asyncio.sleep(0.01)
             raise AssertionError(state)
+
+        async def activity(path: str) -> Dict[str, Dict[str, str]]:
+            response = await client.get(base + "/logs", params={"job": path.split("/")[-1]}, headers=headers)
+            assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+            page = await response.json()
+            assert key not in str(page) and "ZmFrZQ" not in str(page)
+            records: Dict[str, Dict[str, str]] = {"analysis": {}, "agent": {}}
+            for line in page["lines"]:
+                if line.startswith("ARISU_ACTIVITY "):
+                    for entry in json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"]:
+                        items = records[entry["kind"]]
+                        identifier = entry["id"]
+                        assert identifier
+                        if entry.get("append"):
+                            items[identifier] += entry["text"]
+                        else:
+                            items[identifier] = entry["text"]
+            return records
 
         async def approve(path: str, state: Dict[str, Any], action: str = "approve"):
             review = state["review"]
@@ -842,6 +871,16 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             await approve(path, state)
             result = await poll(path, "complete")
             assert result["draft"] == "Hold on the box. 雨" and received == ["prompt"]
+            records = await activity(path)
+            assert len(records["analysis"]) == 1 and "private-reasoning 雪" in next(iter(records["analysis"].values()))
+            assert list(records["agent"].values()) == ["```markdown\nHold on the box. 雨\n```"]
+            # Polling shared settings or knowing the job ID must not expose an API transcript.
+            assert not (await (await client.get(base + "/logs")).json())["lines"]
+            for unauthorized in ({}, {"X-Arisu-Owner": uuid.uuid4().hex}):
+                assert (await client.get(base + "/logs", params={"job": result["id"]}, headers=unauthorized)).status == 404
+            assert (
+                await client.get(base + "/logs", params={"job": result["id"]}, headers={**headers, "Origin": "https://foreign.invalid"})
+            ).status == 403
             assert (await client.get(preview, headers=headers)).status == 404
             assert result["usage"]["prompt_tokens"] == 100 and ("cost" in result["usage"]) == stream
 
@@ -858,6 +897,8 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             await approve(path, retry, "retry")
             result = await poll(path, "complete")
             assert result["calls_started"] == 9 and result["calls_completed"] == 8
+            records = await activity(path)
+            assert len(records["analysis"]) == len(records["agent"]) == 9
             assert received == ["prompt", "plan", "s1", "s2", "s3", "s4", "s4", "s5", "s6", "s7"]
             draft = json.loads(result["draft"])
             assert len(draft["segments"]) == 7 and draft["coverage"] == {"Open": ["s1"]}
@@ -878,18 +919,29 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 cases.append(mode)
                 path = await start(saved)
                 await approve(path, await poll(path, "awaiting_approval"))
-                if mode == "hold":
-                    await asyncio.wait_for(stream_open.wait(), 5)
-                else:
-                    retry = await poll(path, "retry_available")
-                    assert retry["uncertain"] and not retry["draft"] and retry["calls_started"] == 1
-                    if mode.isdigit():
-                        assert mode in retry["review"]["reason"]
-                    if mode in ("truncated", "interrupted"):
-                        assert retry["usage"]["completion_tokens"] == 10
-                await post("/release", {"id": path.rsplit("/", 1)[1]})
+                try:
+                    if mode == "hold":
+                        await asyncio.wait_for(stream_open.wait(), 5)
+                        for _ in range(100):
+                            records = await activity(path)
+                            if records["agent"]:
+                                break
+                            await asyncio.sleep(0.02)
+                        assert list(records["analysis"].values()) == ["private-reasoning 雪 "]
+                        assert list(records["agent"].values()) == ["```mar"]
+                        assert not (await (await client.get(base + path, headers=headers)).json())["draft"]
+                    else:
+                        retry = await poll(path, "retry_available")
+                        assert retry["uncertain"] and not retry["draft"] and retry["calls_started"] == 1
+                        if mode.isdigit():
+                            assert mode in retry["review"]["reason"]
+                        if mode in ("truncated", "interrupted"):
+                            assert retry["usage"]["completion_tokens"] == 10
+                finally:
+                    await post("/release", {"id": path.rsplit("/", 1)[1]})
+                    if mode == "hold":
+                        release_stream.set()
                 assert not (await poll(path, "cancelled"))["draft"]
-                release_stream.set()
             received.clear()
 
         # Review expiry and a replaced file both block an unused approval and thumbnail.

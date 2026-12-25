@@ -239,11 +239,14 @@ export function createActivity(label = 'Agent Logs') {
     element,
     reset,
     showStatus,
-    async read({ job = '', agent = '', running = null, message = '' } = {}) {
+    async read({ job = '', authorization, agent = '', running = null, message = '' } = {}) {
       const current = epoch;
       const query = new URLSearchParams({ session, cursor: String(cursor), ...(job ? { job } : {}) });
       try {
-        const response = await api.fetchApi(`/arisu/workbench/logs?${query}`);
+        const response = await api.fetchApi(
+          `/arisu/workbench/logs?${query}`,
+          authorization ? { headers: { 'X-Arisu-Owner': authorization }, cache: 'no-store' } : undefined,
+        );
         if (!response.ok) throw new Error('Unable to read activity. Retrying…');
         const data = await response.json();
         if (epoch !== current) return false;

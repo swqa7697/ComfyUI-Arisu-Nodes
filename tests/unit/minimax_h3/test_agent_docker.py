@@ -23,6 +23,7 @@ from PIL import Image
 
 from src.arisu_nodes.common.paths import CONFIG_TEMPLATE, parse_configuration
 from src.arisu_nodes.minimax_h3 import agent_docker
+from src.arisu_nodes.minimax_h3.agent_activity import MAX_OPERATION_LOG, ApiActivity
 from src.arisu_nodes.minimax_h3.agent_docker import POLICY_REVISION, AgentExitError, DockerAgents
 from src.arisu_nodes.minimax_h3.core import (
     finalized_markdown,
@@ -665,6 +666,21 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
     with pytest.raises(ValueError, match="without truncating"):
         agents.log(framed({**replacement, "text": "Revised thought continued"}))
     assert agents.logs == retained and agents.log_items[("analysis", "thought")] == replacement
+    # Check each published page before the next delta, including a split key and terminal controls.
+    agents.begin_logs("api", "generate", "stream")
+    preview = ApiActivity(agents, "example-credential", 1)
+    preview.add("analysis", "First 雪 example-")
+    preview.flush()
+    assert "example-" not in str(agents.logs)
+    preview.add("analysis", "\x1b[0mcredential\nNext")
+    preview.flush()
+    assert "credential" not in str(agents.logs) and "Next" in str(agents.logs)
+    # Long Director jobs can exhaust preview space without losing the next call's progress.
+    agents.log_bytes = MAX_OPERATION_LOG - 1024
+    preview.add("agent", "x" * 2048)
+    preview.flush(final=True)
+    agents.log("[progress] next call")
+    assert agents.logs[-1] == "[progress] next call" and "x" * 2048 not in str(agents.logs)
     agents.begin_logs("codex", "generate", "fresh")
     agents.log(framed(replacement))
     assert "append" not in json.loads(agents.logs[0].removeprefix("ARISU_ACTIVITY "))["entries"][0]

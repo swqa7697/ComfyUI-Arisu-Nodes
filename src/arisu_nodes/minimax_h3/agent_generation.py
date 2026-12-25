@@ -15,7 +15,7 @@ from PIL import Image
 
 from ..common.media import source_file
 from . import agent_api, director_generation
-from .agent_activity import AgentBusy
+from .agent_activity import AgentBusy, ApiActivity
 from .agent_backends import GenerationRequest, GenerationResult
 from .agent_budget import amount
 from .agent_context import Delivery, compile_request
@@ -49,7 +49,8 @@ def dispatch(owner: Any, job: Any, request: GenerationRequest, body: Optional[by
     if job.options["agent"] == "native":
         return GenerationResult(owner.profiles.native.generate(owner.server, job, job.selection, request, deadline))
     key = owner.profiles.credential(job.selection)
-    return asyncio.run(agent_api.exchange(job.selection, key, body, deadline, job.cancelled))
+    activity = None if request.stage == "test" else ApiActivity(owner.agents, key, job.direct.started)
+    return asyncio.run(agent_api.exchange(job.selection, key, body, deadline, job.cancelled, activity))
 
 
 class DirectJob:

@@ -5,11 +5,12 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 from typing import Any, Dict
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page, Route, expect
 
 from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE
+from src.arisu_nodes.minimax_h3.agent_activity import ApiActivity, Operations
 from src.arisu_nodes.minimax_h3.agent_backends import Profiles
 from tests.browser.support.director import edit_segment
 from tests.browser.support.harness import ARTIFACTS, DRAFT, WORKBENCH, FixtureServer, add_node, contained, screenshot
@@ -29,6 +30,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             },
         }
         review: Dict[str, Any] = {}
+        operations = Operations()
         approved = 0
         cancelled = False
 
@@ -54,6 +56,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             elif action == "generate":
                 server.generation_requests.append(data)
                 options = data["options"]
+                operations.begin_logs(options["agent"], "generate", "synthetic")
                 if options["agent"] == "api":
                     selected = profiles.resolve(options)
                     destination = selected["base_url"] + "/" + selected["chat_path"]
@@ -113,6 +116,11 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     route.fulfill(json={"state": "awaiting_approval", "review": review, "phase": review["stage"]})
                 else:
                     calls = review["calls"]["maximum"]
+                    if server.generation_requests[-1]["options"]["agent"] == "api" and not operations.logs:
+                        activity = ApiActivity(operations, "", calls)
+                        activity.add("analysis", "Check the boat's direction.")
+                        activity.add("agent", server.draft())
+                        activity.flush(final=True)
                     route.fulfill(
                         json={
                             "state": "complete",
@@ -126,7 +134,11 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 cancelled = True
                 route.fulfill(json={"released": True})
             elif action == "logs":
-                route.fulfill(json={"session": "direct", "cursor": 0, "lines": []})
+                query = parse_qs(urlsplit(request.url).query)
+                if "job" in query and request.headers.get("x-arisu-owner") == server.generation_requests[-1]["owner"]:
+                    route.fulfill(json=operations.read_logs(query.get("session", [""])[0], int(query["cursor"][0]), query["job"][0]))
+                else:
+                    route.fulfill(json={"session": "", "cursor": 0, "lines": []})
             else:
                 route.fallback()
 
@@ -225,6 +237,11 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             delivery.get_by_role("button", name="Approve and generate").click()
             expect(panel.locator(".status")).to_contain_text("215 input")
             expect(panel.get_by_label("Finalized Prompt")).to_have_value("Original")
+            panel.get_by_role("button", name="Generation Results").click()
+            results = page.get_by_role("dialog", name="Generation Results")
+            results.get_by_role("tab", name="Activity").click()
+            expect(results.locator(".log-analysis")).to_contain_text("Check the boat's direction.")
+            page.keyboard.press("Escape")
             panel.get_by_role("button", name="Apply Output").click()
             expect(panel.get_by_label("Finalized Prompt")).to_have_value(DRAFT)
             serialized = page.evaluate("id=>JSON.stringify(window.comfyAPI.app.app.graph.getNodeById(id).serialize())", node_id)
@@ -257,6 +274,11 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             delivery.get_by_role("button", name="Approve and generate").click()
             expect(director.locator(".status")).to_contain_text("Output ready")
             director.get_by_role("button", name="Review Draft").click()
+            results.get_by_role("tab", name="Activity").click()
+            expect(results.locator(".log-analysis")).to_contain_text("Check the boat's direction.")
+            results.get_by_text("Agent response", exact=True).click()
+            expect(results.locator(".log-content")).to_contain_text("segments")
+            results.get_by_role("tab", name="Review Draft").click()
             page.get_by_role("button", name="Apply to Workbench").click()
             page.keyboard.press("Escape")
             edit_segment(page, "Revise Prompt")

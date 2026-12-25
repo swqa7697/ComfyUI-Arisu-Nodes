@@ -155,10 +155,19 @@ def register_routes(server: Any, owner: Workbench):
                 raise ValueError("negative cursor")
         except ValueError:
             raise web.HTTPBadRequest(text="Invalid log cursor") from None
-        return web.json_response(
-            owner.agents.read_logs(request.query.get("session", ""), cursor, request.query.get("job", "")),
-            headers={"Cache-Control": "no-store"},
-        )
+        identifier = request.query.get("job", "")
+        page = owner.agents.read_logs(request.query.get("session", ""), cursor, identifier)
+        # Check the returned session so an operation change cannot expose another
+        # workflow's API transcript to shared settings polls or a stale job.
+        if page.get("agent") == "api":
+            if not identifier:
+                page = {"session": "", "lines": [], "cursor": 0, "more": False}
+            else:
+                try:
+                    owned(request, identifier)
+                except ValueError:
+                    raise web.HTTPNotFound() from None
+        return web.json_response(page, headers={"Cache-Control": "no-store"})
 
     @routes.post("/arisu/workbench/profiles")
     async def profiles(request: web.Request) -> web.Response:

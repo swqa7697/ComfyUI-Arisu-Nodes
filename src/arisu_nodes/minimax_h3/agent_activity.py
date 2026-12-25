@@ -6,10 +6,30 @@ import json
 import re
 import threading
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 MAX_LOG_LINE = 1024 * 1024
 MAX_OPERATION_LOG = 16 * 1024 * 1024
+
+
+def _redact(text: str, secret: str = "", final: bool = True) -> str:
+    """Match secrets after stripping terminal escapes and non-printing controls."""
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]", "", text)
+    text = re.sub(r"""(?i)data:image/[^\s"'<>)]*""", "[image omitted]", text)
+    if secret:
+        text = text.replace(secret, "[redacted]")
+        if not final:
+            # A later delta could complete a credential. Do not publish its prefix yet.
+            start = text.find(secret[0], max(0, len(text) - len(secret) + 1))
+            while start >= 0:
+                if secret.startswith(text[start:]):
+                    text = text[:start]
+                    break
+                start = text.find(secret[0], start + 1)
+    text = re.sub(r"(?i)(bearer\s+|(?:access_token|refresh_token|api_key)[\"' :=]+)\S+", r"\1[redacted]", text)
+    return re.sub(r"\b(?:sk-|xai-)[A-Za-z0-9_-]{16,}", "[redacted]", text)
 
 
 class AgentBusy(ValueError):
@@ -59,6 +79,7 @@ class Operations:
         self.logs: List[str] = []
         self.log_lock = threading.Lock()
         self.log_bytes = 0
+        self.api_log_full = False
         self.log_items: Dict[Tuple[str, str], Dict[str, str]] = {}
         self.log_session: Dict[str, Any] = {}
         self.operation: Optional[Dict[str, Any]] = None
@@ -71,6 +92,7 @@ class Operations:
             self.log_bytes = 0
             self.log_items.clear()
             self.log_session = {"session": uuid.uuid4().hex, "agent": agent, "action": action, "job": job, "state": "running"}
+            self.api_log_full = False
 
     def finish_logs(self, state: str):
         """Retain the current session for its open viewers until the next operation."""
@@ -93,29 +115,19 @@ class Operations:
 
     def log(self, text: str) -> int:
         """Retain redacted updates; return their byte charge for the operation budget."""
-
-        def redact(value: Any) -> Any:
-            if isinstance(value, dict):
-                return {key: redact(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [redact(item) for item in value]
-            if not isinstance(value, str):
-                return value
-            value = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", value)
-            value = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
-            value = re.sub(r"(?i)(bearer\s+|(?:access_token|refresh_token|api_key)[\"' :=]+)\S+", r"\1[redacted]", value)
-            value = re.sub(r"\b(?:sk-|xai-)[A-Za-z0-9_-]{16,}", "[redacted]", value)
-            return "".join(c for c in value if c in "\n\t" or ord(c) >= 32)
-
         raw_size = len(text.encode("utf-8")) + 1
         entries = None
         if text.startswith("ARISU_ACTIVITY "):
             try:
-                entries = redact(_activity_entries(text))
+                entries = [{k: _redact(v) for k, v in row.items()} for row in _activity_entries(text)]
             except (ValueError, RecursionError):
                 text = "[details] Invalid activity record"
         else:
-            text = redact(str(text))
+            text = _redact(text)
+        return self._store(entries, text=text, raw_size=raw_size)
+
+    def _store(self, entries: Optional[List[Dict[str, str]]], *, text: str = "", raw_size: int = 0, preview: bool = False) -> int:
+        """Compact redacted snapshots and account for the stored wire size."""
         with self.log_lock:
             updates: Dict[Tuple[str, str], Dict[str, str]] = {}
             if entries is not None:
@@ -141,6 +153,15 @@ class Operations:
                     return 0
                 text = "ARISU_ACTIVITY " + json.dumps({"version": 1, "entries": compact}, ensure_ascii=False)
             size = len(text.encode("utf-8")) + 1
+            # Reserve space for progress across all Director calls. A full activity
+            # view must never turn a paid completion into a failed request or retry.
+            if preview and self.log_bytes + size > MAX_OPERATION_LOG - 64 * 1024:
+                if self.api_log_full:
+                    return 0
+                self.api_log_full = True
+                text = "[progress] Activity limit reached. Generation continues without further response previews."
+                size = len(text.encode("utf-8")) + 1
+                updates.clear()
             if self.log_bytes + size > MAX_OPERATION_LOG:
                 raise ValueError("operation log exceeds 16 MiB; stopped without truncating output")
             self.logs.append(text)
@@ -149,3 +170,33 @@ class Operations:
             # Malformed frames and plain diagnostics cannot evade the transport
             # limit by collapsing to a short redacted message.
             return size if entries is not None else max(size, raw_size)
+
+
+class ApiActivity:
+    """Batch one call's display-only text into the same snapshots as the CLI agents."""
+
+    def __init__(self, operations: Operations, secret: str, call: int):
+        self.operations = operations
+        self.secret = secret
+        self.call = call
+        self.parts: Dict[str, List[str]] = {"analysis": [], "agent": []}
+        self.pending: Set[str] = set()
+
+    def add(self, kind: str, text: Any):
+        if isinstance(text, str) and text and not self.operations.api_log_full:
+            self.parts[kind].append(text)
+            self.pending.add(kind)
+
+    def flush(self, *, final: bool = False):
+        """Publish redacted snapshots at the cancellation poll rate, not per token."""
+        if self.operations.api_log_full or not (self.pending or final):
+            return
+        entries = []
+        for kind, parts in self.parts.items():
+            if parts and (kind in self.pending or final):
+                text = _redact("".join(parts), self.secret, final)
+                if text:
+                    entries.append({"kind": kind, "id": f"api:{self.call}:{kind}", "text": text, "details": ""})
+        self.pending.clear()
+        if entries:
+            self.operations._store(entries, preview=True)

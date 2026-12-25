@@ -98,6 +98,12 @@ You can always edit and run finalized text without an agent.
 5. For cost estimates, enter a currency code and input and output prices per million tokens. The effective date is optional. Choose **Save profile**. If you supplied a relative **Models path**, reopen **Edit** and choose **Fetch models** for suggestions. You can always type the model ID yourself.
 6. **Test** asks for confirmation before sending one synthetic text request, which may incur charges. Saving a profile alone sends nothing to the endpoint. Select the saved profile in either Workbench. If a selection is unavailable or cleared on import, choose it again.
 
+During generation, open **Generation Results → Activity**. In Director Workbench, open **Review Draft → Activity**.
+Each API call shows any reasoning the provider shares in `reasoning_content`. Expand **Agent response** to read the reply.
+With **Stream responses** enabled, the text updates as it arrives. Otherwise it appears when the call completes.
+Only the validated reply contributes to the draft. Reasoning stays in Activity. If Activity reaches its size limit,
+generation continues without further response previews.
+
 ### Local Models
 
 Choose **Local Models → Refresh** to update the installed list, then **Choose model**. Select an installed model and its loader type. Set the available generation options. From a Workbench, choose **Use this model** for a direct selection, or give the settings a name and choose **Save profile** to reuse them.

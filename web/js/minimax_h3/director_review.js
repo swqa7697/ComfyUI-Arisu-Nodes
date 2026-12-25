@@ -86,6 +86,7 @@ export function openDirectorReview(run, read, apply) {
     }
     return {
       job: run.activityJob,
+      authorization: run.backend === 'api' ? run.authorization : undefined,
       running: run.running,
       message: run.status,
       generationTime: generationTime(run),

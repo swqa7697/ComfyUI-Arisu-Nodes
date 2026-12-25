@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 import aiohttp
 from PIL import Image
 
+from .agent_activity import ApiActivity
 from .agent_backends import GenerationRequest, GenerationResult
 from .core import h3_json
 from .proxy_worker import LimitedOutput
@@ -108,7 +109,8 @@ def _object(raw: bytes) -> Dict[str, Any]:
 class _Answer:
     """Keep one assistant answer separate from progress, reasoning and usage."""
 
-    def __init__(self):
+    def __init__(self, activity: Optional[ApiActivity] = None):
+        self.activity = activity
         self.parts: List[str] = []
         self.size = 0
         self.finished = False
@@ -154,6 +156,9 @@ class _Answer:
             self.finished = True
         elif reason is not None:
             raise InvalidResponse("The API did not confirm normal completion.")
+        if self.activity:
+            self.activity.add("analysis", message.get("reasoning_content"))
+            self.activity.add("agent", text)
 
     def result(self) -> GenerationResult:
         text = "".join(self.parts)
@@ -210,7 +215,7 @@ async def _response(response: aiohttp.ClientResponse, stream: bool, listing: boo
     return answer.result()
 
 
-async def _send(profile: Dict[str, Any], key: str, data: Optional[bytes], deadline: float) -> Any:
+async def _send(profile: Dict[str, Any], key: str, data: Optional[bytes], deadline: float, activity: Optional[ApiActivity]) -> Any:
     listing = data is None
     path = profile["models_path" if listing else "chat_path"]
     if not path:
@@ -233,7 +238,7 @@ async def _send(profile: Dict[str, Any], key: str, data: Optional[bytes], deadli
         aiohttp.ClientSession(connector=connector, timeout=timeout, auto_decompress=False, trust_env=False) as session,
         session.request("GET" if listing else "POST", url, data=data, headers=headers, allow_redirects=False) as response,
     ):
-        answer = _Answer()
+        answer = _Answer(activity)
         try:
             result = await _response(response, not listing and profile["generation"]["stream"], listing, answer)
         except InvalidResponse as error:
@@ -246,11 +251,18 @@ async def _send(profile: Dict[str, Any], key: str, data: Optional[bytes], deadli
         return result
 
 
-async def exchange(profile: Dict[str, Any], key: str, data: Optional[bytes], deadline: float, cancelled: threading.Event) -> Any:
+async def exchange(
+    profile: Dict[str, Any],
+    key: str,
+    data: Optional[bytes],
+    deadline: float,
+    cancelled: threading.Event,
+    activity: Optional[ApiActivity] = None,
+) -> Any:
     """Cancel only the active exchange and drain its connection before returning."""
     if cancelled.is_set():
         raise ValueError("Generation cancelled.")
-    task = asyncio.create_task(_send(profile, key, data, deadline))
+    task = asyncio.create_task(_send(profile, key, data, deadline, activity))
     try:
         while not task.done():
             if cancelled.is_set():
@@ -258,9 +270,13 @@ async def exchange(profile: Dict[str, Any], key: str, data: Optional[bytes], dea
             if time.monotonic() >= deadline:
                 raise asyncio.TimeoutError
             await asyncio.wait((task,), timeout=0.1)
+            if activity and not task.done() and not cancelled.is_set():
+                activity.flush()
         result = task.result()
         if cancelled.is_set():
             raise ValueError("Generation cancelled.")
+        if activity:
+            activity.flush(final=True)
         return result
     except asyncio.TimeoutError:
         raise ValueError("The API request timed out.") from None
