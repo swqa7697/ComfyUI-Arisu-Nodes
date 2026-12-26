@@ -10,6 +10,7 @@ import { agentPicker, agentStatus, saveNativeOptions } from './agent_settings.js
 import {
   ASPECTS,
   clearLocations,
+  DEFAULT_DIRECTOR,
   emptyPlan,
   OVERLAP_WINDOWS,
   readDocument,
@@ -153,7 +154,15 @@ function controls(node) {
       choices.map(([id, title]) => el('option', { value: id, textContent: title })),
     );
     input.value = value;
-    input.onchange = () => update(input.value);
+    // The modal handles keyboard selection without a canvas mouseup to record the edit.
+    input.onchange = () => {
+      node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
+      try {
+        update(input.value);
+      } finally {
+        node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
+      }
+    };
     return el('label', { className: 'field' }, [label(name), input]);
   }
   function check(name, checked, update, disabled = false) {
@@ -178,16 +187,20 @@ function controls(node) {
   };
 }
 const paired = (...items) => el('div', { className: 'paired' }, items);
-function skillChoices(state, current) {
+function directorSkills(state) {
+  return state.agents?.director_skills ?? [{ id: DEFAULT_DIRECTOR, name: 'sequence-director' }];
+}
+function skillChoices(catalog, current) {
+  const choices = catalog.map(({ id, name }) => [id, id.startsWith('custom:') ? `${name} · custom` : name]);
+  if (current && !catalog.some((s) => s.id === current)) choices.push([current, `${current} (unavailable)`]);
+  return choices;
+}
+function writerChoices(state, current) {
   const catalog = state.agents?.writing_skills ?? [
     { id: 'bundled:no-ref', name: 'no-ref' },
     { id: 'bundled:with-ref', name: 'with-ref' },
   ];
-  return [
-    ['', 'Automatic'],
-    ...catalog.map((s) => [s.id, s.name]),
-    ...(current && !catalog.some((s) => s.id === current) ? [[current, `${current} (unavailable)`]] : []),
-  ];
+  return [['', 'Automatic'], ...skillChoices(catalog, current)];
 }
 function hasInstructions(input, message) {
   input.setCustomValidity(input.value.trim() ? '' : message);
@@ -285,10 +298,12 @@ function generationRange(ui, film) {
 
 function filmView(ui, doc) {
   const f = doc.film;
-  const update = (key) => (value) =>
-    ui.change((next) => {
-      next.film[key] = value;
-    }, false);
+  const update =
+    (key, refresh = false) =>
+    (value) =>
+      ui.change((next) => {
+        next.film[key] = value;
+      }, refresh);
   const minutes = runtimeMinutes(f.target_runtime);
   const legacyTarget =
     f.target_runtime && minutes === ''
@@ -317,8 +332,14 @@ function filmView(ui, doc) {
           ...(legacyTarget ? [legacyTarget] : []),
         ]),
         group('Planning', [
+          ui.select(
+            'Director Skill',
+            f.director_skill,
+            skillChoices(directorSkills(ui.state), f.director_skill),
+            update('director_skill', true),
+          ),
           paired(
-            ui.select('Writing Skill for the Film', f.writing_skill, skillChoices(ui.state, f.writing_skill), update('writing_skill')),
+            ui.select('Writing Skill for the Film', f.writing_skill, writerChoices(ui.state, f.writing_skill), update('writing_skill')),
             ui.select(
               'Keyframe Picture Tags',
               f.frame_picture_tags,
@@ -503,7 +524,7 @@ function bindingsView(ui, doc, seg) {
     columns(
       group('Asset Bindings', [meta('Only these assets are sent to Hybrid for this segment.'), bindingView(ui, doc, seg)]),
       group('Writing Skill', [
-        ui.select('Segment Writing Skill', seg.skill, skillChoices(ui.state, seg.skill), (v) =>
+        ui.select('Segment Writing Skill', seg.skill, writerChoices(ui.state, seg.skill), (v) =>
           modify((s) => {
             s.skill = v;
             s.skill_locked = !!v;
@@ -780,6 +801,7 @@ function openEditor(ui, title, openerKey) {
     const planning = title === FILM;
     if (planning || (segmentEditor && tab === REVISION)) {
       const { picker, settings, current: provider } = directorAgent(node, state);
+      const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
       if (clearSegments) {
         const records = node.properties?.directorRenders;
         const hasWork =
@@ -795,6 +817,7 @@ function openEditor(ui, title, openerKey) {
         row([
           el('label', { className: 'field' }, [label('Agent'), picker]),
           ui.button('Agent settings', () => settings()),
+          ...(missingDirector ? [meta('Choose an available Director Skill in Film Setup.')] : []),
           ...(!provider?.ready
             ? [provider?.update_required ? text('p', provider.error, 'update-required') : meta(provider.error || 'Agent unavailable')]
             : []),
@@ -810,7 +833,7 @@ function openEditor(ui, title, openerKey) {
               dialog.close();
               return generate(ui, planning ? 'plan' : 'refine');
             },
-            !provider?.ready || state.run?.running,
+            missingDirector || !provider?.ready || state.run?.running,
           ),
         ]),
       );

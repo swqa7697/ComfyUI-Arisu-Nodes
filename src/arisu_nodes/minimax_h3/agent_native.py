@@ -214,7 +214,7 @@ def _image(path: Path) -> torch.Tensor:
 
 def _escape(text: str) -> str:
     """Prevent injected chat markup and ComfyUI embedding lookups inside creative text."""
-    text = re.sub(r"<(?!(?:Picture|Video|Audio)(?:\s+\d+|:[\w-]+)>)", r"\\u003c", text)
+    text = re.sub(r"<(?!(?:(?:Picture|Video|Audio)(?:\s+\d+|:[\w-]+)|Subject \d+|/?d)>)", r"\\u003c", text)
     return re.sub(r"embedding:", r"embedding\\u003a", text, flags=re.IGNORECASE)
 
 
@@ -229,7 +229,7 @@ def _infer(selection: Dict[str, Any], request: GenerationRequest, job: Any, dead
     try:
         # A writer batch has a single frozen loader selection. Share only the managed CLIP
         # object for consecutive calls, never a conversation, image tensor or model state.
-        batch = getattr(job, "direct", None) if request.stage == "write" else None
+        batch = getattr(job, "generation", None) if request.stage == "write" else None
         clip = batch.writer_clip if batch else None
         if clip is None:
             clip = nodes.NODE_CLASS_MAPPINGS["CLIPLoader"]().load_clip(clip_name=selection["model"], **loading)[0]

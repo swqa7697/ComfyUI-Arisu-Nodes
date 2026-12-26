@@ -25,6 +25,7 @@ from src.arisu_nodes.minimax_h3.agent_backends import GenerationRequest
 from src.arisu_nodes.minimax_h3.director_task import DirectorTask
 from src.arisu_nodes.minimax_h3.nodes import ArisuMiniMaxH3PromptWorkbench
 from src.arisu_nodes.minimax_h3.workbench import Generation, Workbench, skill_catalog
+from tests.support.workbench import h3_prompt
 
 pytestmark = pytest.mark.comfyui
 
@@ -460,7 +461,7 @@ def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serve
                     review = state.get("review")
                     if review and review["revision"] not in approved:
                         assert not state["draft"] and not queue.get_tasks_remaining() and state["state"] != "retry_available", state
-                        current.direct.decide("approve", {"revision": review["revision"], "maximum_calls": review["calls"]["maximum"]})
+                        current.generation.decide("approve", {"revision": review["revision"], "maximum_calls": review["calls"]["maximum"]})
                         approved.add(review["revision"])
                     elif queue.get_tasks_remaining():
                         execute_one()
@@ -469,29 +470,33 @@ def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serve
                 running.result()
                 assert current.state == "complete" and approved, current.public()
                 assert not answers and not owner.agents.guard.locked() and not current.directory.exists()
-                assert current.direct.writer_clip is None
+                assert current.generation.writer_clip is None
                 return current.draft
             finally:
                 current.cancelled.set()
 
-        answers.append("```text\nprivate-standalone\n```")
-        assert request("prompt", native) == "private-standalone" and not observed[-1]
-        answers.append("```text\nprivate-motion\n```")
-        assert request("prompt", profile, motion=True) == "private-motion"
+        def answer(action: str) -> str:
+            return "```text\n" + h3_prompt(action) + "\n```"
+
+        answers.append(answer("private-standalone"))
+        assert request("prompt", native) == h3_prompt("private-standalone") and not observed[-1]
+        answers.append(answer("private-motion"))
+        assert request("prompt", profile, motion=True) == h3_prompt("private-motion")
         assert contexts[-1]["motion"]["previous_prompt"] == "private-previous" and observed[-1] == [(0, 0, 255)]
         plan = {"version": 1, "outline": "Close up", "continuity": "Daylight", "coverage": {"Box": ["arrival"]}, "segments": [segment]}
         plan["segments"].append({**segment, "id": "end", "transition": "continuation", "overlap_frames": 22})
-        answers.extend(["```json\n" + json.dumps(plan) + "\n```", "```text\nHold on <Picture:box>.\n```", "```text\nPull back.\n```"])
+        answers.extend(["```json\n" + json.dumps(plan) + "\n```", answer("Hold on <Picture:box>."), answer("Pull back.")])
         before = len(loaded)
         film = json.loads(request("plan", native))
         assert [row["director"]["task"] for row in contexts[-3:]] == ["plan", "write", "write"]
-        assert contexts[-1]["director"]["previous"]["prompt"] == "Hold on <Picture:box>."
+        assert contexts[-1]["director"]["previous"]["prompt"] == h3_prompt("Hold on <Picture:box>.")
         # Planning releases the loader while waiting. The approved writers share weights but have fresh conversations.
         assert len(loaded) == before + 2 and states[-2] is not states[-1]
         assert observed[-2:] == [[(255, 0, 0)], [(255, 0, 0)]]
         document.update(film, selected="arrival")
-        revised = {"version": 1, "segment": {**segment, "prompt": "Pan to <Picture:box>."}, "suggestions": []}
-        answers.append("```json\n" + json.dumps(revised) + "\n```")
+        revised = {"version": 1, "segment": segment, "suggestions": []}
+        answers.extend(["```json\n" + json.dumps(revised) + "\n```", answer("Pan to <Picture:box>.")])
         draft = json.loads(request("refine", profile))
-        assert draft["segment"]["prompt"] == revised["segment"]["prompt"] and "previous_prompt" not in contexts[-1]["motion"]
-        assert document["segments"][0]["prompt"] == "Hold on <Picture:box>."
+        assert [c["director"]["task"] for c in contexts[-2:]] == ["refine", "write"]
+        assert draft["segment"]["prompt"] == h3_prompt("Pan to <Picture:box>.") and "previous_prompt" not in contexts[-1]["motion"]
+        assert document["segments"][0]["prompt"] == h3_prompt("Hold on <Picture:box>.")

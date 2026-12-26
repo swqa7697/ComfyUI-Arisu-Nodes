@@ -1298,8 +1298,16 @@ def finalized_markdown(text: str) -> str:
     return content
 
 
-def validate_direct_prompt(prompt: str, skill: str):
-    """Check direct prose independently of its Markdown or structured-response envelope."""
+_SOUND_FIELDS = ("overall_soundscape", "non_diegetic_music")
+_WRITER_FIELDS = {
+    "bundled:no-ref": ("integrated_multimodal_description", *_SOUND_FIELDS),
+    "bundled:with-ref": ("subject_definitions", "summary", "retention_analysis", "detailed_description", *_SOUND_FIELDS),
+}
+_FIELD_LINE = re.compile(r"^[ \t]*(" + "|".join(sorted(set().union(*_WRITER_FIELDS.values()))) + r"):", re.MULTILINE)
+
+
+def validate_writer_prompt(prompt: str, skill: str):
+    """Check writer prose independently of its Markdown or structured-response envelope."""
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
         raise ValueError("Expected one complete prompt of up to 65,536 characters.")
     if "ARISU_POLICY_REFUSAL" in prompt:
@@ -1312,14 +1320,24 @@ def validate_direct_prompt(prompt: str, skill: str):
         re.IGNORECASE | re.MULTILINE,
     ):
         raise ValueError("The prompt contains invalid text, a nested fence, reasoning or a tool record.")
-    if skill in ("bundled:no-ref", "bundled:with-ref") and len(prompt) > 7000:
+    expected = _WRITER_FIELDS.get(skill)
+    if expected is None:
+        return
+    if len(prompt) > 7000:
         raise ValueError("The selected writer allows at most 7,000 characters per prompt.")
+    headers = list(_FIELD_LINE.finditer(prompt))
+    if tuple(match[1] for match in headers) != expected:
+        raise ValueError("Return the selected writer's fields in order: " + ", ".join(expected))
+    for i, match in enumerate(headers):
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(prompt)
+        if not prompt[match.end() : end].strip():
+            raise ValueError("Complete all required fields of the selected writer.")
 
 
-def direct_prompt(text: str, skill: str) -> str:
-    """Extract one complete direct writer answer, retaining its indentation and line breaks."""
+def writer_prompt(text: str, skill: str) -> str:
+    """Extract one complete writer answer, retaining its indentation and line breaks."""
     prompt = finalized_markdown(text)
-    validate_direct_prompt(prompt, skill)
+    validate_writer_prompt(prompt, skill)
     return prompt
 
 

@@ -33,7 +33,9 @@ DOCUMENT_LIMIT = 1024 * 1024
 RESULT_LIMIT = 256 * 1024
 MAX_SEGMENTS = 128
 ROLES = ("first", "last", "image", "video", "audio")
+DIRECTOR_SKILL = "bundled:sequence-director"
 FILM_DEFAULTS = {
+    "director_skill": DIRECTOR_SKILL,
     "brief": "",
     "aspect_ratio": "16:9 (Widescreen)",
     "megapixels": 1.0,
@@ -202,7 +204,7 @@ def parse_document(text: str) -> Dict[str, Any]:
         if value:
             parts.append(f"{title}:\n{value}")
     film["brief"] = "\n\n".join(parts)
-    for field, limit in (("target_runtime", 256), ("writing_skill", 160)):
+    for field, limit in (("target_runtime", 256), ("writing_skill", 160), ("director_skill", 160)):
         _text(film[field], field, limit)
     if film["aspect_ratio"] not in ASPECT_RATIO_LABELS or film["frame_picture_tags"] not in FRAME_TAG_MODES:
         raise ValueError("invalid film canvas ratio or keyframe tag setting")
@@ -337,7 +339,7 @@ def segment_snapshot(doc: Dict[str, Any], segment_id: Optional[str] = None) -> T
     return {**seg, "prompt": stable}, settings, bundle
 
 
-def _draft_asset_resolver(assets: Sequence[Dict[str, Any]], attachments: Mapping[str, str]) -> Callable[[str], str]:
+def draft_asset_resolver(assets: Sequence[Dict[str, Any]], attachments: Mapping[str, str]) -> Callable[[str], str]:
     """Resolve only library IDs and source associations from this job's staged media."""
     library = {asset["id"]: asset for asset in assets}
     sources: Dict[str, Set[str]] = {}
@@ -378,24 +380,24 @@ def validate_draft(
     task: str,
     result: Dict[str, Any],
     *,
-    attachment_sources: Optional[Mapping[str, str]] = None,
     prepared_assets: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Validate the complete response against the request snapshot without modifying finalized state."""
-    normalized, _ = _validate_proposal(doc, task, result, attachment_sources, prepared_assets, outline=False)
+    normalized, _ = _validate_proposal(doc, task, result, prepared_assets, outline=False)
     return normalized
 
 
-def validate_outline(doc: Dict[str, Any], result: Dict[str, Any], prepared_assets: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:
-    """Validate a plan before writing and return the available JSON byte budget for all prompts."""
-    return _validate_proposal(doc, "plan", result, None, prepared_assets, outline=True)
+def validate_outline(
+    doc: Dict[str, Any], task: str, result: Dict[str, Any], prepared_assets: List[Dict[str, Any]]
+) -> Tuple[Dict[str, Any], int]:
+    """Validate a full or revised design and calculate the remaining prompt budget."""
+    return _validate_proposal(doc, task, result, prepared_assets, outline=True)
 
 
 def _validate_proposal(
     doc: Dict[str, Any],
     task: str,
     result: Dict[str, Any],
-    attachment_sources: Optional[Mapping[str, str]],
     prepared_assets: Optional[List[Dict[str, Any]]],
     *,
     outline: bool,
@@ -440,12 +442,6 @@ def _validate_proposal(
     candidate = {**doc, "segments": proposed}
     # Media validation uses the inspected revisions and soundtracks. Apply keeps the submitted film's library.
     snapshot = {**candidate, "assets": prepared_assets} if prepared_assets is not None else candidate
-    resolve_asset = _draft_asset_resolver(doc["assets"], attachment_sources or {})
-
-    def stable_tag(match: re.Match) -> str:
-        kind, _, identifier = match.groups()
-        return f"<{kind}:{resolve_asset(identifier)}>" if identifier is not None else match[0]
-
     for seg in changed:
         key = seg["id"]
         prior = old.get(key, {})
@@ -457,14 +453,10 @@ def _validate_proposal(
             required = prior["skill"] if seg["skill_locked"] else doc["film"]["writing_skill"]
             if required and required != seg["skill"]:
                 raise ValueError(f"expected writing skill {required}")
-            for binding in seg["bindings"]:
-                binding["asset_id"] = resolve_asset(binding["asset_id"])
-            if not outline:
-                seg["prompt"] = TAG.sub(stable_tag, seg["prompt"])
         except ValueError as error:
             raise ValueError(f"Segment {key}: {error}") from error
         if outline:
-            _segment_setup(snapshot, key)
+            _, settings, _ = _segment_setup(snapshot, key)
         else:
             normalized, settings, _ = segment_snapshot(snapshot, key)
             seg["prompt"] = _text(normalized["prompt"], f"Segment {key} normalized prompt", 65536, True)

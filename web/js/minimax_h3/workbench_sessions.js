@@ -2,7 +2,7 @@ import { api } from '../../../../scripts/api.js';
 import { app } from '../../../../scripts/app.js';
 import { el } from '../common/dom.js';
 import { observeWorkflowLoads } from '../common/selection_context.js';
-import { directProgress, reviewDelivery, usageSummary } from './agent_review.js';
+import { generationProgress, reviewDelivery, usageSummary } from './agent_review.js';
 import { workbenchRequest } from './agent_settings.js';
 import { executionTarget } from './settings_broadcast.js';
 
@@ -232,17 +232,18 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         return;
       }
       run.started = true;
-      const direct = ['api', 'native'].includes(payload.options.agent);
       run.backend = payload.options.agent;
-      const submission = { ...payload, workflow: run.workflow, client_id: api.clientId };
-      if (direct) {
-        run.authorization ??= identity();
-        submission.owner = run.authorization;
-        submission.submission_id = identity();
-      }
+      run.authorization ??= identity();
+      const submission = {
+        ...payload,
+        workflow: run.workflow,
+        client_id: api.clientId,
+        owner: run.authorization,
+        submission_id: identity(),
+      };
       // Recover the reservation by submission ID. Never repeat an approval or a model request.
       const response = await reserve(submission).catch((error) => {
-        if (!direct || error.status || !current() || run.cancelling) throw error;
+        if (error.status || !current() || run.cancelling) throw error;
         return reserve(submission);
       });
       if (!current()) {
@@ -257,20 +258,17 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       }
       while (current()) {
         const response = await api
-          .fetchApi(
-            `/arisu/workbench/jobs/${run.job}`,
-            direct ? { headers: { 'X-Arisu-Owner': run.authorization }, cache: 'no-store' } : undefined,
-          )
+          .fetchApi(`/arisu/workbench/jobs/${run.job}`, { headers: { 'X-Arisu-Owner': run.authorization }, cache: 'no-store' })
           .catch(() => null);
         if (!current()) return;
-        if (direct && (!response || response.status >= 500)) {
+        if (!response || response.status >= 500) {
           run.timingUnavailable = true;
           run.status = 'Reconnecting to generation…';
           refreshProgress(run);
           await wait(1500);
           continue;
         }
-        if (!response?.ok) throw new Error('Generation job is unavailable.');
+        if (!response.ok) throw new Error('Generation job is unavailable.');
         const job = await response.json();
         if (!current()) return;
         run.timingUnavailable = false;
@@ -291,11 +289,9 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
                 complete: 'Output ready to apply',
                 cancelled: 'Generation cancelled',
               }[job.state] ?? job.state);
-        if (direct) {
-          run.usage = usageSummary(job);
-          if (!run.cancelling || terminal) run.status = directProgress(job, job.error || run.status);
-          showReview(run, job);
-        }
+        run.usage = usageSummary(job, run.backend);
+        if (!run.cancelling || terminal) run.status = generationProgress(job, job.error || run.status, run.usage);
+        showReview(run, job);
         if (job.state === 'complete') {
           run.draft = job.draft;
           run.hasOutput = true;
@@ -304,7 +300,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
           break;
         }
         if (job.state === 'cancelled') break;
-        if (job.state === 'failed') throw new Error(direct ? run.status : job.error || run.status);
+        if (job.state === 'failed') throw new Error(run.status);
         refreshProgress(run);
         await wait(750);
       }

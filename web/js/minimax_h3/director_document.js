@@ -2,9 +2,11 @@ import { resourceId } from '../common/shared.js';
 
 export const TAIL_TRIM_FRAMES = 17;
 export const OVERLAP_WINDOWS = [5, 22, 39, 56];
+export const DEFAULT_DIRECTOR = 'bundled:sequence-director';
 
 // Film document helpers for editing and review. Execution validates the same contract on the host.
 const DEFAULT_FILM = {
+  director_skill: DEFAULT_DIRECTOR,
   brief: '',
   aspect_ratio: '16:9 (Widescreen)',
   megapixels: 1,
@@ -41,6 +43,7 @@ export function readDocument(text) {
   const { requirements = [], triggers = '', continuity = '', ...film } = result.film;
   if (
     typeof film.brief !== 'string' ||
+    typeof film.director_skill !== 'string' ||
     typeof triggers !== 'string' ||
     typeof continuity !== 'string' ||
     !Array.isArray(requirements) ||

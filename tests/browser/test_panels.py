@@ -541,15 +541,30 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     node_id = add_node(page, "ArisuMiniMaxH3DirectorWorkbench")
     panel = page.locator(".arisu-director")
     setup = panel.get_by_role("button", name="Film Setup", exact=True)
-    # Agent choice belongs to the workflow, including refresh and undo/redo.
+    # Agent and director choices belong to the workflow, including refresh and undo/redo.
     setup.click()
     agent = page.get_by_role("combobox", name="Agent", exact=True)
+    director = page.get_by_role("combobox", name="Director Skill", exact=True)
+    writer = page.get_by_role("combobox", name="Writing Skill for the Film", exact=True)
     expect(agent).to_have_value("codex")
+    director.select_option("custom:pond")
+    expect(writer.locator('option[value="custom:pond"]')).to_have_count(0)
+    writer.select_option("custom:boat")
+    expect(director.locator('option[value="custom:boat"]')).to_have_count(0)
     agent.select_option("grok")
     page.keyboard.press("Escape")
     page.reload()
     setup.click()
     expect(agent).to_have_value("grok")
+    expect(director).to_have_value("custom:pond")
+    expect(writer).to_have_value("custom:boat")
+    page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
+    director.select_option("bundled:sequence-director")
+    page.keyboard.press("Escape")
+    page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.undo()")
+    setup.click()
+    expect(director).to_have_value("custom:pond")
+    writer.select_option("")
     page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
     agent.select_option("codex")
     page.keyboard.press("Escape")
@@ -581,6 +596,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
         const widget = window.comfyAPI.app.app.graph.getNodeById(id).widgets.find(w => w.name === 'film_json');
         const doc = JSON.parse(widget.value);
         doc.film.target_runtime = 'about 12 seconds';
+        doc.film.director_skill = 'custom:removed';
         Object.assign(doc, {outline:'Old sequence', continuity:'Old ending', coverage:{'Old requirement':[]}});
         doc.assets = [{id:'archive', kind:'video', root:'input', path:'clip.webm', clip:{start:0, end:2}}];
         widget.value = JSON.stringify(doc);
@@ -605,6 +621,23 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     expect(brief).to_have_value("")
     requirements += "\n\nMaintain the soft morning light."
     brief.fill(requirements)
+    plan = film.get_by_role("button", name="Plan the film", exact=True)
+    expect(director).to_have_value("custom:removed")
+    expect(plan).to_be_disabled()
+    viewport = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 620})
+    contained(page, "dialog.arisu-director-dialog")
+    contained(page, ".arisu-director-dialog .dialog-body")
+    director.scroll_into_view_if_needed()
+    expect(plan).to_be_in_viewport()
+    screenshot(page, name, "director-mobile-setup")
+    page.set_viewport_size(viewport)
+    director.press("Home")
+    expect(plan).to_be_enabled()
+    director.press("ArrowDown")
+    expect(director).to_be_focused()
+    expect(director).to_have_value("custom:pond")
+    expect(writer).to_have_value("")
     target = film.get_by_role("spinbutton", name="Target Film Runtime (minutes, optional)")
     pixels = film.get_by_role("spinbutton", name="Megapixels")
     expect(target).to_have_value("0.2")
@@ -641,7 +674,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     brief.click()
     screenshot(page, name, "director-setup")
     before = len(server.generation_requests)
-    film.get_by_role("button", name="Plan the film", exact=True).click()
+    plan.click()
     expect(page.locator(".arisu-director .status")).to_contain_text("Output ready to apply")
     assert len(server.generation_requests) == before + 1
     planned = server.generation_requests[-1]
@@ -649,6 +682,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     assert not planned["director"].get("request") and "predecessor" not in planned["director"]
     submitted = json.loads(planned["prompt"][planned["node_id"]]["inputs"]["film_json"])["film"]
     assert submitted["brief"] == requirements and submitted["target_runtime"] == "0.2 min"
+    assert submitted["director_skill"] == "custom:pond"
     assert "geiru_drop" not in submitted
     assert (submitted["megapixels"], submitted["min_seconds"], submitted["max_seconds"]) == (1.25, 5, 15)
     assert not json.loads(widget_value(page, node_id, "film_json"))["segments"]
@@ -720,6 +754,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     assert revised["director"]["request"] == "Settle the camera on the boat." and "predecessor" not in revised["director"]
     snapshot = json.loads(revised["prompt"][revised["node_id"]]["inputs"]["film_json"])
     assert snapshot["selected"] == "follow" and snapshot["film"]["brief"] == requirements
+    assert snapshot["film"]["director_skill"] == "custom:pond"
     edit_segment(page, "Revise Prompt")
     expect(segment_two).to_have_value("")
     page.keyboard.press("Escape")

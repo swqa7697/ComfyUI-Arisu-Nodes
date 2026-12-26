@@ -61,9 +61,10 @@ JSONC supports comments; omit trailing commas.
 
 #### Optional setup
 
-- **Custom prompt skills:** place each skill folder, including its `SKILL.md` and supporting files, at
-  `user/__arisu_nodes/skills/<skill-name>/` under ComfyUI's user directory. The pack creates the `skills`
-  directory on startup; administrators manage its contents. Select `custom:<skill-name>` in either Workbench.
+- **Custom director and writing skills** live in separate directories under ComfyUI's user directory. The pack creates both on startup. Administrators can add a folder with `SKILL.md` and supporting text files for each skill.
+  - Put film planning guides in `user/__arisu_nodes/skills/director/<skill-name>/`. Choose `custom:<skill-name>` under **Film Setup → Director Skill**.
+  - Put single-clip writing guides in `user/__arisu_nodes/skills/writing/<skill-name>/`. Select them in Prompt Workbench or assign them to a film or segment in Director Workbench. Older `skills/<skill-name>/` writers remain available unless a writer of the same name exists in `skills/writing/`.
+
   To make a writing skill eligible for automatic Director selection, add a `director.json` beside `SKILL.md`.
   Provide a short `purpose`, a description of its writing `characteristics`, and an `inputs` array listing supported roles from `first`, `last`, `image`, `video`, and `audio`. Use an empty array for text-only writing.
 
@@ -87,7 +88,7 @@ Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft.
 
 Connect **Director Workbench** to the `prompt`, `video_settings`, and `resources` inputs on **MiniMax H3 Hybrid to Video**. In **Film Setup**, enter the film requirements and choose a duration range for individual segments.
 
-Add reference material to the asset library and click **Plan the film**. For API and local models, approve the outline request, then review the proposed calls for individual segments. Review and apply the completed plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
+Choose a director and either let the director assign writers or choose a film-wide writing skill. Add reference material to the asset library and click **Plan the film**. The director plans the sequence, then an independent writer drafts each segment in order. For API and local models, approve the outline request, then review the proposed calls for individual segments. Review and apply the completed plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
 
 ### Save and assemble takes
 

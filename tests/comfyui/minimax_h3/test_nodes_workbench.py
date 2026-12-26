@@ -17,7 +17,7 @@ from PIL import Image
 from safetensors.torch import save_file
 
 from src.arisu_nodes.common.media import MediaRef, revision_for
-from src.arisu_nodes.minimax_h3 import director_generation, media, nodes, workbench, workbench_execution
+from src.arisu_nodes.minimax_h3 import agent_generation, director_generation, media, nodes, workbench, workbench_execution
 from src.arisu_nodes.minimax_h3.agent_context import compile_request
 from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, preparation_graph, workbench_options
 from src.arisu_nodes.minimax_h3.director_task import DirectorTask
@@ -25,6 +25,7 @@ from src.arisu_nodes.minimax_h3.workbench import Generation, Workbench, job_cont
 from src.arisu_nodes.minimax_h3.workbench_context import context_inputs
 from src.arisu_nodes.minimax_h3.workbench_media import stage
 from tests.support.media import make_audio, make_av, make_video
+from tests.support.workbench import h3_prompt
 from tests.support.workers import assert_worker_isolated, poison_parent
 
 pytestmark = pytest.mark.comfyui
@@ -419,6 +420,8 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         workbench, "time", SimpleNamespace(monotonic=lambda: clock[0], time=workbench.time.time, sleep=workbench.time.sleep)
     )
 
+    monkeypatch.setattr(agent_generation, "time", workbench.time)
+
     def generated(agent: str, directory: Path, skill: Path, selection: Dict[str, Any], cancelled: threading.Event, deadline: float) -> str:
         assert prepared_job.public()["generation_elapsed_ms"] == 0
         clock[0] += 42.25
@@ -598,20 +601,6 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     grouped_job.settings = replace(grouped_job.settings, frame_picture_tags="before_refs")
     grouped = job_context(grouped_job, mixed_assets + grouped_job.motion, grouped_resources)
     assert grouped["frame_picture_tags"] == "after_refs"
-    (mixed / "context.json").write_text(json.dumps(grouped))
-    monkeypatch.syspath_prepend(str(workbench.ASSETS))
-    validated = importlib.import_module("contract").context(mixed)
-    assert validated["workbench"] == "prompt" and validated["motion"]["previous_prompt"] == grouped_job.previous_prompt
-    assert validated["motion"].keys().isdisjoint({"notes", "audio_notes", "audio_continuity"})
-    assert len(validated["assets"]) == 22 and len({a["id"] for a in validated["assets"]}) == 22
-    assert all("selected_clip" not in ref for ref in validated["references"])
-    for asset in validated["assets"]:
-        assert "source_timestamp" not in asset
-        assert asset["file"] == asset["id"] + ".webp"
-        assert (
-            asset["note"]
-            == {"first": "", "ref": "red coat", "video": "slow camera", "second-video": "fast camera", "motion": ""}[asset["resource_id"]]
-        )
     assert grouped["keyframes"]["first"]["asset_id"] == mixed_assets[0]["id"] and grouped["keyframes"]["last"] is None
     assert grouped["motion"]["present"] and len(grouped["motion"]["stills"]) == 4
     assert grouped["duration_seconds"] == 145 / 24
@@ -640,6 +629,20 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     (guide / "voice.txt").write_text("Shadowed by the sibling.", encoding="utf-8")
     (guide / "private.md").write_text("Do not disclose this.", encoding="utf-8")
     grouped_job.options["skill"] = "custom:chosen"
+    (mixed / "context.json").write_text(compile_request(grouped_job, "prompt", grouped, None, cli=True).request.text)
+    monkeypatch.syspath_prepend(str(workbench.ASSETS))
+    validated = importlib.import_module("contract").context(mixed)
+    assert validated["workbench"] == "prompt" and validated["motion"]["previous_prompt"] == grouped_job.previous_prompt
+    assert validated["motion"].keys().isdisjoint({"notes", "audio_notes", "audio_continuity"})
+    assert len(validated["assets"]) == 22 and len({a["id"] for a in validated["assets"]}) == 22
+    assert all("selected_clip" not in ref for ref in validated["references"])
+    for asset in validated["assets"]:
+        assert "source_timestamp" not in asset
+        assert asset["file"] == asset["id"] + ".webp"
+        assert (
+            asset["note"]
+            == {"first": "", "ref": "red coat", "video": "slow camera", "second-video": "fast camera", "motion": ""}[asset["resource_id"]]
+        )
     delivery = compile_request(grouped_job, "prompt", grouped, None)
     assert set(delivery.documents) == {
         "custom:chosen / SKILL.md",
@@ -760,6 +763,7 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
         job = Generation(
             task, "d", "tab", workbench_options({}), {"generation": {"structured_output": mode}}, directory, {}, director=director
         )
+        job.options["agent"] = "api"
         job.roots = payload["roots"]
         job.resources = director.prepare_resources(job.roots)
         return job
@@ -774,7 +778,7 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
         }
     )
     context = job_context(job, assets, job.resources)
-    context["director"] = job.director.stage(job.directory / "skill", skills, 1024 * 1024)
+    context["director"] = job.director.stage(job.directory / "skill", skills, 1024 * 1024, skill_catalog(user, directors=True))
     coverage = [{"requirement": "Goodbye", "segment_ids": ["wave"]}]
     outline = {"version": 1, "outline": "A farewell", "continuity": "Noon", "coverage": coverage, "segments": [first, last]}
     previews = []
@@ -803,28 +807,44 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
             assert [a["resource_id"] for a in data["assets"]] == ["pan"] * 8 + ["coat"]
             assert data["assets"][-1]["note"] == "Red" and data["assets"][-1]["role"] == "first_keyframe"
             assert data["keyframes"]["first"]["asset_id"] == data["assets"][-1]["id"]
-            for invalid in ("<Audio:pan>", "<Picture:secret>", "<think>secret</think>", "<tool_call/>", "x" * 7001):
+            for invalid in (
+                h3_prompt("<Audio:pan>"),
+                h3_prompt("<Picture:secret>"),
+                "<think>secret</think>",
+                "<tool_call/>",
+                "x" * 7001,
+                "summary: Incomplete",
+                h3_prompt("Wrong writer", references=False),
+            ):
                 with pytest.raises(ValueError) as error:
                     accept("```markdown\n" + invalid + "\n```")
                 assert "secret" not in str(error.value)
-            return accept("```markdown\n<Picture 1> hears <Audio 1>.\n```")
+            return accept("```markdown\n" + h3_prompt("<Picture 1> hears <Audio 1>.") + "\n```")
         assert data["motion"]["audio_context_length"] == 39 and data["motion"]["delivered_duration_seconds"] == 204 / 24
-        assert direction["previous"]["prompt"] == "<Picture:coat> hears <Audio:bell>."
+        assert direction["previous"]["prompt"] == h3_prompt("<Picture:coat> hears <Audio:bell>.")
         assert not data["assets"] and not data["references"] and not direction["library"]
-        return accept("```text\nWave slowly.\n```")
+        return accept("```text\n" + h3_prompt("Wave slowly.", references=False) + "\n```")
 
     draft = json.loads(director_generation.generate(job, context, invoke, prepare_writers=previews.extend))
     assert draft["coverage"] == {"Goodbye": ["wave"]} and draft["segments"][1]["skill_locked"]
-    assert draft["segments"][1]["prompt"] == "Wave slowly." and job.director.document["segments"][1]["prompt"] == "Turn."
+    assert (
+        draft["segments"][1]["prompt"] == h3_prompt("Wave slowly.", references=False)
+        and job.director.document["segments"][1]["prompt"] == "Turn."
+    )
 
     # A replacement must still supply enough frames to its unchanged successor.
     job = prepare("refine", "json_object")
-    context = job_context(job, [], job.resources)
-    context["director"] = job.director.stage(job.directory / "skill", skills, 1024 * 1024)
+    context = job_context(job, assets, job.resources)
+    context["director"] = job.director.stage(job.directory / "skill", skills, 1024 * 1024, skill_catalog(user, directors=True))
 
-    def revise(phase: str, data: Dict[str, Any], accept: Callable[[str], str], **progress: Any) -> str:
+    def revise(phase: str, data: Dict[str, Any], accept: Callable[[str], Any], **progress: Any) -> Any:
+        if phase == "write":
+            assert data["director"]["original_prompt"] == "Go inside." and data["director"]["next_opening"] == "Look up"
+            with pytest.raises(ValueError):
+                accept("```text\n" + h3_prompt("<Picture 2>") + "\n```")
+            return accept("```text\n" + h3_prompt("Walk through the doorway.") + "\n```")
         result = {"version": 1, "suggestions": ["Extend the wave."]}
-        segment = {**first, "prompt": "Walk through the doorway."}
+        segment = first
         for invalid in ({"seconds": 0.8}, {"id": "wave"}, {"uid": "forged"}, {"prompt": "<Picture 2>"}):
             with pytest.raises(ValueError):
                 accept(json.dumps({**result, "segment": {**segment, **invalid}}))

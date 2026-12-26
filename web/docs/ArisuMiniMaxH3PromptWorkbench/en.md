@@ -83,6 +83,15 @@ can still cause reloads or recomputation.
   With a 22-frame overlap, allow the first 39 sampled frames for that handoff before starting new dialogue.
   The agent receives stills and text. Its opening follows the last delivered picture, including when a first keyframe is bound.
 
+## Writing skills
+
+The bundled **with-ref** writer produces six fields for Ref2VA or Hybrid. **no-ref** produces three fields for T2VA, I2VA, FL2VA or L2VA. Workbench checks their fields and 7,000-character limit per clip. The same writer works in two modes across Docker, API and local models.
+
+- With `workbench` set to `prompt`, the writer analyzes the supplied media, decides how to stage the action and writes one clip. Use the numbered slots in `hybrid_tags`. Only a Prompt continuation can include `motion.previous_prompt`.
+- With `director.task` set to `write`, the writer follows the approved segment, its assigned references and the adjacent story beats. Use stable library IDs such as `<Picture:coat>` for bound media. A continuation follows the segment's transition, even when there is no footage yet.
+
+Administrators can add `user/__arisu_nodes/skills/writing/<name>/SKILL.md` with instructions for both modes. Keep each guide and any local text references in its own folder. Return one complete prompt in a single text fence. Custom writers can define their own fields. To let the director choose a writer automatically, add a sibling `director.json` with a short `purpose`, `characteristics` and an `inputs` array of supported roles (`first`, `last`, `image`, `video`, `audio`). Use `[]` for text only. Manual choices work without this file.
+
 ## Agent setup
 
 Open **Settings → Arisu Nodes → Prompt Workbench → Agents** or the node’s **Setup** shortcut.
@@ -114,7 +123,7 @@ Choose **Local Models → Refresh** to update the installed list, then **Choose 
 
 For an API or local request, **Review inputs** shows where the material will go, the model, selected writing documents, reference notes or previous prompt when present, and the images in delivery order. API generation sends that material to the displayed service.
 
-Both Workbenches follow local `.md` and `.txt` links in custom writing guides. They look beside the referring document first, then in the selected skill's root folder. A short name in the text such as `cast.md` can also refer to `references/cast.md`. Director paths such as `writing/2/SKILL.md` in example text do not select additional documents. Check the document list before approval.
+Both Workbenches follow local `.md` and `.txt` links in custom director and writing guides. They look beside the referring document first, then in the selected skill's root folder. A short name in the text such as `cast.md` can also refer to `references/cast.md`. Director paths such as `writing/2/SKILL.md` in example text do not select additional documents. Check the document list before approval.
 
 Independent pictures and keyframes, the ends of each video selection and the newest motion still must fit. The review shows any dropped intermediate samples. This affects only the model inputs. If required images cannot fit, choose a model with more slots or edit the references and generate again. For a context or request size error, shorten the brief or guide, reduce references or choose a larger supported limit.
 
@@ -135,7 +144,7 @@ model resets the window to its default.
 Docker must already be installed and accessible to the ComfyUI server process.
 Images use `python:3.13-slim-trixie` and official standalone CLI distributions.
 If Workbench reports an outdated image, open **Agents**, select the named provider, and click **Update CLI** to resume generation.
-Images built before this check require one update per installed provider. After that, a change to shared agent code requires both images to be updated. A provider-specific change requires an update for that provider alone. Edits to mounted writing skills take effect on the next generation.
+Update each installed provider once for the separate director and writer tasks. Edits to mounted guides take effect on the next generation.
 Updates preserve login. A failed update keeps the previously installed image. Confirmed complete removal deletes only that provider’s owned images, containers, and login volume.
 
 Agent accounts are shared by trusted users of this ComfyUI installation.
@@ -143,15 +152,12 @@ The existing ComfyUI access boundary is trusted; this feature adds no login.
 CLI credentials remain in dedicated Docker volumes, never workflows.
 Generation requires network access to the provider and may consume account usage.
 
-Bundled skills are **with-ref** (default for Ref2VA / Hybrid) and **no-ref** (T2VA / I2VA / FL2VA /
-L2VA). Both Workbenches read the same bundled or custom writing files.
-In `get_context`, `workbench` is `prompt` or `director`. Custom writing rules can use this field to select their instructions.
-Only a Prompt Workbench continuation can include `motion.previous_prompt`.
-The same MCP also supplies duration, aspect, requirements, trigger words, keyframes, grouped references and motion stills.
+Each Docker task starts automatically with one guide and its own attachments. A task can involve multiple model calls. If a task fails and **Review retry** appears, review the task limit and approve a retry to resume at that step.
+The agent uses `get_context` for its assignment, required guide documents, clip settings and selected media.
 `read_skill` serves selected `.md`/`.txt` skill documents. Raster assets include absolute mounted
 paths and unique IDs matching their initial-prompt attachments; image/file readers are disabled.
 MCP never transfers image bytes. Video references are ordered stills; audio is listed with notes
-only. Administrators can add `<skill-name>/SKILL.md` folders under `user/__arisu_nodes/skills`.
+only.
 Files and skills are mounted read-only for generation; the agent has no Docker socket, GPU, or
 mount of the ComfyUI installation.
 
@@ -172,8 +178,9 @@ output stay outside the workflow and node data; only the node's saved fields, in
 explicitly applied finalized text, travel with workflow copies.
 
 Only the current operation is retained until the next operation or server shutdown.
-There is no separate Docker log container. Output is paged without message clipping;
-exceeding the 16 MiB operation output budget stops the operation with an error.
+There is no separate Docker log container. Each CLI task has a 16 MiB output limit.
+When the shared Activity preview fills up during a long sequence, Workbench continues
+generating and shows progress without additional response previews.
 Codex and Grok show specific failure messages and expandable result details in Activity.
 Expand **Grok result details** to check the failure category, HTTP status and recognized error code
 when available. Workbench hides raw error messages because they may include private inputs.
@@ -186,7 +193,7 @@ generation continues.
 Selected media and motion stills are cached beneath ComfyUI temp, bounded to 2 GiB and expired
 after 30 idle minutes. Closing/removing the workflow releases its interests.
 
-Docker generation disables native CLI sandboxes inside Docker and never asks for approval or decisions.
+Workbench disables native CLI sandboxes inside Docker. The CLI cannot ask questions or request tool approvals.
 Docker protects the root filesystem and input/skill mounts; writable locations are limited to CLI
 runtime state and authentication. Immutable policies disable web, shell, edits, delegation and
 unrelated reads. Results come from provider streams, never a generated file.

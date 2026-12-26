@@ -79,7 +79,7 @@ class Operations:
         self.logs: List[str] = []
         self.log_lock = threading.Lock()
         self.log_bytes = 0
-        self.api_log_full = False
+        self.preview_full = False
         self.log_items: Dict[Tuple[str, str], Dict[str, str]] = {}
         self.log_session: Dict[str, Any] = {}
         self.operation: Optional[Dict[str, Any]] = None
@@ -92,7 +92,7 @@ class Operations:
             self.log_bytes = 0
             self.log_items.clear()
             self.log_session = {"session": uuid.uuid4().hex, "agent": agent, "action": action, "job": job, "state": "running"}
-            self.api_log_full = False
+            self.preview_full = False
 
     def finish_logs(self, state: str):
         """Retain the current session for its open viewers until the next operation."""
@@ -113,18 +113,23 @@ class Operations:
                 end += 1
             return {**self.log_session, "lines": self.logs[start:end], "cursor": end, "more": end < len(self.logs)}
 
-    def log(self, text: str) -> int:
+    def log(self, text: str, *, namespace: Optional[str] = None) -> int:
         """Retain redacted updates; return their byte charge for the operation budget."""
         raw_size = len(text.encode("utf-8")) + 1
         entries = None
         if text.startswith("ARISU_ACTIVITY "):
             try:
                 entries = [{k: _redact(v) for k, v in row.items()} for row in _activity_entries(text)]
+                # CLI sessions can reuse event IDs for each independent writer.
+                if namespace:
+                    for row in entries:
+                        if row["id"]:
+                            row["id"] = namespace + ":" + row["id"]
             except (ValueError, RecursionError):
                 text = "[details] Invalid activity record"
         else:
             text = _redact(text)
-        return self._store(entries, text=text, raw_size=raw_size)
+        return self._store(entries, text=text, raw_size=raw_size, preview=namespace is not None)
 
     def _store(self, entries: Optional[List[Dict[str, str]]], *, text: str = "", raw_size: int = 0, preview: bool = False) -> int:
         """Compact redacted snapshots and account for the stored wire size."""
@@ -153,23 +158,23 @@ class Operations:
                     return 0
                 text = "ARISU_ACTIVITY " + json.dumps({"version": 1, "entries": compact}, ensure_ascii=False)
             size = len(text.encode("utf-8")) + 1
-            # Reserve space for progress across all Director calls. A full activity
-            # view must never turn a paid completion into a failed request or retry.
-            if preview and self.log_bytes + size > MAX_OPERATION_LOG - 64 * 1024:
-                if self.api_log_full:
-                    return 0
-                self.api_log_full = True
+            # Malformed frames and plain diagnostics retain their full transport charge.
+            # A Docker task still has its own hard limit even when previous writers
+            # exhausted the shared preview space.
+            charge = size if entries is not None else max(size, raw_size)
+            if preview and (self.preview_full or self.log_bytes + size > MAX_OPERATION_LOG - 64 * 1024):
+                if self.preview_full:
+                    self.log_items.update(updates)
+                    return charge
+                self.preview_full = True
                 text = "[progress] Activity limit reached. Generation continues without further response previews."
                 size = len(text.encode("utf-8")) + 1
-                updates.clear()
             if self.log_bytes + size > MAX_OPERATION_LOG:
                 raise ValueError("operation log exceeds 16 MiB; stopped without truncating output")
             self.logs.append(text)
             self.log_bytes += size
             self.log_items.update(updates)
-            # Malformed frames and plain diagnostics cannot evade the transport
-            # limit by collapsing to a short redacted message.
-            return size if entries is not None else max(size, raw_size)
+            return charge
 
 
 class ApiActivity:
@@ -183,13 +188,13 @@ class ApiActivity:
         self.pending: Set[str] = set()
 
     def add(self, kind: str, text: Any):
-        if isinstance(text, str) and text and not self.operations.api_log_full:
+        if isinstance(text, str) and text and not self.operations.preview_full:
             self.parts[kind].append(text)
             self.pending.add(kind)
 
     def flush(self, *, final: bool = False):
         """Publish redacted snapshots at the cancellation poll rate, not per token."""
-        if self.operations.api_log_full or not (self.pending or final):
+        if self.operations.preview_full or not (self.pending or final):
             return
         entries = []
         for kind, parts in self.parts.items():

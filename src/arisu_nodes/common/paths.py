@@ -274,6 +274,10 @@ def initialize_roots(directory: Path):
         try:
             if not skills.is_symlink():
                 skills.mkdir(exist_ok=True)
+                for role in ("director", "writing"):
+                    folder = skills / role
+                    if not folder.is_symlink():
+                        folder.mkdir(exist_ok=True)
         except OSError:
             logger.exception("Cannot create the custom skills directory in the system-user directory.")
         config = directory / CONFIG_NAME

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,7 +23,6 @@ from .core import (
 )
 from .director_media import director_video_ref, library_resources, segment_resources, validate_draft_media, verify_director_video
 
-DIRECTOR_SKILL = "bundled:sequence-director"
 MAX_SKILL_BYTES = 32 * 1024 * 1024
 
 
@@ -37,8 +34,6 @@ def writing_catalog(skills: Dict[str, Path]) -> Dict[str, Dict[str, Any]]:
     """Describe discovered writing skills. Incomplete metadata allows manual selection only."""
     rows = {}
     for key, path in skills.items():
-        if key == DIRECTOR_SKILL:
-            continue
         row = {"id": key, "name": path.name, "purpose": "", "inputs": [], "characteristics": "", "automatic": False}
         try:
             with open(path / "director.json", "rb", opener=_open_document) as f:
@@ -64,28 +59,28 @@ def writing_catalog(skills: Dict[str, Path]) -> Dict[str, Dict[str, Any]]:
 
 
 def copy_documents(source: Path, target: Path, remaining: int) -> int:
-    """Snapshot only regular UTF-8 writing documents under the admitted skill directory."""
+    """Snapshot only regular UTF-8 documents under the admitted skill directory."""
     if source.is_symlink():
-        raise ValueError("Writing skill changed during preparation.")
+        raise ValueError("The selected guide changed during preparation.")
     target.mkdir()
     for item in source.rglob("*"):
         if item.suffix.lower() not in (".md", ".txt") or item.is_dir():
             continue
         if item.is_symlink() or not item.resolve().is_relative_to(source.resolve()):
-            raise ValueError("Writing skill changed during preparation.")
+            raise ValueError("The selected guide changed during preparation.")
         with open(item, "rb", opener=_open_document) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                raise ValueError("Invalid writing skill document.")
+                raise ValueError("Invalid guide document.")
             data = f.read(min(1024 * 1024, remaining) + 1)
         if len(data) > min(1024 * 1024, remaining):
-            raise ValueError("Writing skill documents exceed the single-task budget.")
+            raise ValueError("Guide documents exceed the single-task budget.")
         data.decode("utf-8")
         destination = target / item.relative_to(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
         remaining -= len(data)
     if not (target / "SKILL.md").is_file():
-        raise ValueError("Writing skill changed during preparation.")
+        raise ValueError("The selected guide changed during preparation.")
     return remaining
 
 
@@ -99,6 +94,7 @@ class DirectorTask:
     reselect: bool
     catalog: Dict[str, Dict[str, Any]]
     predecessor: Optional[MediaRef] = None
+    writer_folders: Dict[str, Path] = field(default_factory=dict, init=False, repr=False)
     prepared_document: Optional[Dict[str, Any]] = field(default=None, init=False, repr=False)
 
     @classmethod
@@ -152,7 +148,7 @@ class DirectorTask:
         return selected
 
     def prepare_resources(self, roots: Mapping[str, str]) -> ResourceBundle:
-        """Freeze the revisions inspected by the agent and each planning reference's effective soundtrack."""
+        """Freeze the revisions inspected by the agent and each reference's effective soundtrack."""
         if self.predecessor:
             try:
                 self.check_predecessor(roots)
@@ -165,7 +161,7 @@ class DirectorTask:
         assets = {asset["id"]: asset for asset in doc["assets"]}
         for item in resources.sources():
             asset = {**assets[item.id], "revision": item.revision}
-            if plan and item.kind == "video":
+            if item.kind == "video":
                 asset["include_audio"] = item.include_audio
             assets[item.id] = asset
         self.prepared_document = {**doc, "assets": list(assets.values())}
@@ -199,23 +195,25 @@ class DirectorTask:
                 chosen[segment["id"]] = segment["skill"]
         return chosen
 
-    def stage(self, target: Path, skills: Dict[str, Path], remaining: int) -> Dict[str, Any]:
-        """Mount only eligible or explicitly requested writing documents and expose relative document paths."""
-        source = skills.get(DIRECTOR_SKILL)
+    def stage(self, target: Path, skills: Dict[str, Path], remaining: int, directors: Dict[str, Path]) -> Dict[str, Any]:
+        """Snapshot the director and eligible writers in independent, host-selected roots."""
+        source = directors.get(self.document["film"]["director_skill"])
         if source is None:
-            raise ValueError("The bundled sequence-director skill is unavailable.")
+            raise ValueError("The selected Director skill is unavailable. Choose a replacement in Film Setup.")
         remaining = copy_documents(source, target, min(remaining, MAX_SKILL_BYTES))
         fixed = set(self.fixed_choices().values())
         options = []
-        (target / "writing").mkdir()
+        writers = target.parent / "writing"
+        writers.mkdir()
         for key, row in self.catalog.items():
             if key not in fixed and (not row["automatic"] or "" not in fixed):
                 continue
             if key not in skills:
                 raise ValueError(f"Writing skill {key} became unavailable. Generate again.")
-            directory = "writing/" + str(len(options) + 1)
-            remaining = copy_documents(skills[key], target / directory, remaining)
-            options.append({**row, "path": directory + "/SKILL.md"})
+            folder = writers / str(len(options) + 1)
+            remaining = copy_documents(skills[key], folder, remaining)
+            self.writer_folders[key] = folder
+            options.append(row)
         doc = self.prepared_document or self.document
         # Asset locations, revisions and render receipts are host data. Expose creative metadata only.
         return {
@@ -266,39 +264,14 @@ class DirectorTask:
             },
         }
 
-    def result(self, text: str, roots: Mapping[str, str], *, attachment_sources: Optional[Mapping[str, str]] = None) -> str:
-        """Validate one complete provider result and every selected writing skill against the submitted snapshot."""
-        budget_error = "Director output exceeds the single-task 256 KiB budget. Shorten the brief or target runtime."
-        if len(text) > director.RESULT_LIMIT + 32:
-            raise ValueError(budget_error)
-        fence = re.fullmatch(r"\s*```(?:json|text|markdown)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*", text)
-        if len((fence[1] if fence else text).encode("utf-8")) > director.RESULT_LIMIT:
-            raise ValueError(budget_error)
-        if "ARISU_POLICY_REFUSAL" in text:
-            raise ValueError("Request refused by Workbench policy.")
-        if not fence or not fence[1].strip() or "```" in fence[1]:
-            raise ValueError(
-                "Invalid Director response format. Expected one JSON fence; text, markdown, or unlabeled fences are also accepted."
-            )
-        try:
-            raw = h3_json(fence[1])
-        except ValueError:
-            raise ValueError("Incomplete or malformed Director JSON; a token limit has not been confirmed.") from None
-        result = self.validated_result(raw, roots, attachment_sources=attachment_sources)
-        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-
     def validated_result(
         self,
         raw: Dict[str, Any],
         roots: Mapping[str, str],
-        *,
-        attachment_sources: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
         """Normalize a full plan or replacement and verify the task's media before review."""
         prepared = self.prepared_document or self.document
-        result = director.validate_draft(
-            self.document, self.task, raw, attachment_sources=attachment_sources, prepared_assets=prepared["assets"]
-        )
+        result = director.validate_draft(self.document, self.task, raw, prepared_assets=prepared["assets"])
         self.validate_writers(result["segments"] if self.task == "plan" else [result["segment"]])
         validate_draft_media(prepared, result, self.task, roots)
         return result

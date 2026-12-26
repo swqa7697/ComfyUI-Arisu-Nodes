@@ -341,7 +341,7 @@ function render(node) {
       run.activity = openAgentActivity(
         () => ({
           job: run.activityJob,
-          authorization: run.backend === 'api' ? run.authorization : undefined,
+          authorization: run.authorization,
           running: run.running,
           message: run.status,
           generationTime: generationTime(run),

@@ -25,7 +25,8 @@ const STYLE = `
 @media(pointer:coarse){.delivery :is(button,input){min-height:44px}}
 `;
 
-const stages = { prompt: 'Prompt generation', plan: 'Film planning', write: 'Segment writing', refine: 'Segment revision' };
+const stages = { prompt: 'Prompt generation', plan: 'Film planning', write: 'Segment writing', refine: 'Planning a segment revision' };
+const usesCLI = (backend) => backend === 'codex' || backend === 'grok';
 const text = (tag, textContent, className = '') => el(tag, { textContent, className });
 function phase(job) {
   return (
@@ -33,20 +34,22 @@ function phase(job) {
     (job.segment_index ? ` · ${job.segment_index} of ${job.segment_count}` : '')
   );
 }
-export function usageSummary(job) {
+export function usageSummary(job, backend) {
   const reported = job.usage;
   const details = [];
-  if (job.calls_started)
-    details.push(`${job.calls_completed} of ${job.calls_started} ${job.calls_started === 1 ? 'call' : 'calls'} completed`);
+  if (job.calls_started) {
+    const unit = usesCLI(backend) ? 'CLI task' : 'call';
+    details.push(`${job.calls_completed} of ${job.calls_started} ${unit}${job.calls_started === 1 ? '' : 's'} completed`);
+  }
   if (reported?.prompt_tokens != null) details.push(`${reported.prompt_tokens} input · ${reported.completion_tokens} output tokens`);
   if (reported?.cost != null) details.push(`${reported.currency} ${reported.cost} from reported usage`);
   if (job.uncertain) details.push('The service may have charged this attempt.');
   return details.join(' · ');
 }
 
-export function directProgress(job, message) {
+export function generationProgress(job, message, usage) {
   const stage = job.state === 'generating' ? phase(job) : '';
-  return [stage || message, usageSummary(job)].filter(Boolean).join(' · ');
+  return [stage || message, usage].filter(Boolean).join(' · ');
 }
 
 function estimateText(estimate, local) {
@@ -114,6 +117,7 @@ export function reviewDelivery(run, cancel) {
   const { review } = job;
   const retry = job.state === 'retry_available';
   const local = run.backend === 'native';
+  const cli = usesCLI(run.backend);
   const heading = retry ? 'Review retry' : job.state === 'awaiting_revised_approval' ? 'Review changes' : 'Review inputs';
   const epoch = run.epoch;
   const dialog = el('dialog', { className: 'arisu-agents delivery', ariaLabel: heading });
@@ -121,7 +125,7 @@ export function reviewDelivery(run, cancel) {
   const { calls, images, documents } = review;
   const limit = el('input', {
     type: 'number',
-    ariaLabel: 'Call limit',
+    ariaLabel: cli ? 'CLI task limit' : 'Call limit',
     min: (job.calls_started || 0) + 1,
     max: calls.maximum,
     value: calls.maximum,
@@ -169,8 +173,8 @@ export function reviewDelivery(run, cancel) {
     return text('li', delivery ? `${summary} · Order ${delivery}` : summary);
   });
   const omitted = review.prepared - images.length;
-  const count = `${images.length} of ${review.prepared} images · ${review.max_images} slots per call`;
-  const where = local ? 'Local model' : 'Remote API';
+  const count = cli ? `${images.length} images` : `${images.length} of ${review.prepared} images · ${review.max_images} slots per call`;
+  const where = cli ? 'Docker CLI' : local ? 'Local model' : 'Remote API';
   const materials = el('section', {}, [
     text('h3', 'Included material'),
     ...(review.warnings ?? []).map((warning) => text('p', warning, 'warning')),
@@ -184,7 +188,7 @@ export function reviewDelivery(run, cancel) {
     ...(documents.length
       ? [
           el('details', {}, [
-            text('summary', `Writing documents (${documents.length})`),
+            text('summary', `Skill documents (${documents.length})`),
             el(
               'ul',
               {},
@@ -211,23 +215,34 @@ export function reviewDelivery(run, cancel) {
         text('p', review.reason || job.error || '', 'warning'),
       ]),
       el('section', {}, [
-        text('h3', `${calls.expected} expected ${calls.expected === 1 ? 'call' : 'calls'} · ${calls.maximum} maximum`),
-        text('p', usageSummary(job)),
+        text(
+          'h3',
+          cli
+            ? `${calls.maximum} CLI tasks maximum`
+            : `${calls.expected} expected ${calls.expected === 1 ? 'call' : 'calls'} · ${calls.maximum} maximum`,
+        ),
+        text('p', usageSummary(job, run.backend)),
         text(
           'p',
           review.input_tokens != null
             ? `Estimated input per call ${review.input_tokens} · Output reserve ${review.output_tokens} · Context ${review.context_tokens} tokens`
             : '',
         ),
-        text('p', (job.calls_started ? 'Remaining · ' : '') + estimateText(review.estimate, local)),
-        text('p', review.stage === 'plan' ? 'One planning call, then one call for each accepted segment.' : ''),
+        text(
+          'p',
+          cli
+            ? 'One CLI task can use multiple model calls.'
+            : (job.calls_started ? 'Remaining · ' : '') + estimateText(review.estimate, local),
+        ),
+        text('p', review.stage === 'plan' ? 'The director plans the film, then a separate writer drafts each segment.' : ''),
+        text('p', review.stage === 'refine' ? 'The director revises the plan, then a writer drafts the selected segment.' : ''),
         time,
       ]),
       materials,
     ]),
     el('footer', {}, [
       error,
-      el('label', {}, [text('span', 'Call limit'), limit]),
+      el('label', {}, [text('span', limit.ariaLabel), limit]),
       el('button', { textContent: 'Cancel job', onclick: () => cancel(run) }),
       approve,
     ]),

@@ -1,4 +1,4 @@
-"""Direct Director planning, sequential writing and local revision on one captured film."""
+"""Orchestrate one director and independent, sequential writers on a captured film."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from . import director
-from .core import CLIP_FRAME_STEP, FPS, direct_prompt, validate_direct_prompt
+from .core import AGENT_IDS, CLIP_FRAME_STEP, FPS, validate_writer_prompt, writer_prompt
 
 if TYPE_CHECKING:
     from .director_task import DirectorTask
@@ -23,7 +23,7 @@ def _array(items: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _schema(task: str, mode: str) -> Dict[str, Any]:
-    """Describe only decisions a direct model can make. The host owns identities and locks."""
+    """The director designs the segments. Only the assigned writer produces prose."""
     text = {"type": "string"}
     version = {"type": "integer", "enum": [1]}
     segment = {
@@ -39,7 +39,7 @@ def _schema(task: str, mode: str) -> Dict[str, Any]:
         "skill_reason": text,
     }
     if task == "refine":
-        return _object(version=version, segment=_object(**segment, prompt=text), suggestions=_array(text))
+        return _object(version=version, segment=_object(**segment), suggestions=_array(text))
     if mode == "json_schema":
         # Strict schema mode cannot declare arbitrary property names for the requirement map.
         coverage = _array(_object(requirement=text, segment_ids=_array(text)))
@@ -52,6 +52,8 @@ def _decode(text: str, task: str, mode: str) -> Dict[str, Any]:
     """Require one completed, versioned response in the exact format requested."""
     if "ARISU_POLICY_REFUSAL" in text:
         raise ValueError("Request refused by Workbench policy.")
+    if len(text) > director.RESULT_LIMIT + 32:
+        raise ValueError("Director output exceeds the 256 KiB budget.")
     if mode == "fenced_json":
         fence = re.fullmatch(r"\s*```json[ \t]*\r?\n([\s\S]*?)\r?\n```\s*", text)
         if not fence:
@@ -78,16 +80,14 @@ def _decode(text: str, task: str, mode: str) -> Dict[str, Any]:
     return result
 
 
-def _check_designs(result: Dict[str, Any], task: DirectorTask, scope: Dict[str, Any]):
+def _check_designs(result: Dict[str, Any], task: DirectorTask, scope: Dict[str, Any], resolve: Optional[Callable[[str], str]]):
     """Reject forged host fields and sources outside the prepared inventory before normalization."""
     refining = task.task == "refine"
     rows = [result.get("segment")] if refining else result.get("segments")
     if not isinstance(rows, list) or not 1 <= len(rows) <= director.MAX_SEGMENTS:
         raise ValueError("The outline must contain 1 to 128 segments.")
-    fields = director.SEGMENT_FIELDS - {"uid", "skill_locked"}
-    if not refining:
-        fields.remove("prompt")
-    sources = {a["id"] for a in scope["library"]}
+    fields = director.SEGMENT_FIELDS - {"uid", "skill_locked", "prompt"}
+    sources = {a["id"]: a for a in scope["library"]}
     writers = {entry["id"] for entry in scope["writing_skills"]}
     overrides = {}
     if refining:
@@ -96,19 +96,27 @@ def _check_designs(result: Dict[str, Any], task: DirectorTask, scope: Dict[str, 
     for index, row in enumerate(rows, 1):
         if not isinstance(row, dict) or set(row) != fields or not isinstance(row["bindings"], list):
             raise ValueError(f"Segment {index} has missing or unexpected fields.")
+        if not isinstance(row["id"], str) or not director.ID.fullmatch(row["id"]):
+            raise ValueError(f"Segment {index} requires a valid ID.")
         if not isinstance(row["skill"], str) or row["skill"] not in writers:
             raise ValueError(f"Segment {index} requires an eligible writing skill from the supplied catalog.")
         for binding in row["bindings"]:
-            if (
-                not isinstance(binding, dict)
-                or set(binding) != {"asset_id", "role"}
-                or not isinstance(binding["asset_id"], str)
-                or binding["asset_id"] not in sources
-            ):
+            if not isinstance(binding, dict) or not isinstance(binding.get("asset_id"), str) or not binding["asset_id"]:
+                raise ValueError(f"Segment {index} requires a binding from the prepared library.")
+            if resolve:
+                try:
+                    binding["asset_id"] = resolve(binding["asset_id"])
+                except ValueError as error:
+                    raise ValueError(f"Segment {row['id']}: {error}") from error
+            if set(binding) != {"asset_id", "role"} or binding["asset_id"] not in sources:
+                if resolve:
+                    raise ValueError(f"Segment {row['id']}: asset {binding['asset_id']} must use its prepared selection.")
                 raise ValueError(f"Segment {index} requires a binding from the prepared library.")
             # A revision may change roles. It cannot widen a submitted crop or clip.
             original = overrides.get(binding["asset_id"], {})
             binding.update({k: v for k, v in original.items() if k in director.BINDING_FIELDS})
+            if "include_audio" in binding:
+                binding["include_audio"] = sources[binding["asset_id"]].get("include_audio", False)
 
 
 def _writer_context(context: Dict[str, Any], plan: Dict[str, Any], index: int, budget: int) -> Dict[str, Any]:
@@ -124,23 +132,34 @@ def _writer_context(context: Dict[str, Any], plan: Dict[str, Any], index: int, b
     keyframes = {"first": None, "last": None}
     for binding in segment["bindings"]:
         source, role = binding["asset_id"], binding["role"]
-        library.append(sources[source])
-        pictures = [item for item in context["assets"] if item["role"] != "motion" and item["resource_id"] == source]
-        if role in keyframes:
+        item = sources[source]
+        library.append(item)
+        pictures = [asset for asset in context["assets"] if asset["role"] != "motion" and asset["resource_id"] == source]
+        # A revision may reassign a keyframe to an image reference or vice versa.
+        if item["kind"] == "image":
             if len(pictures) != 1:
-                raise ValueError("A keyframe is unavailable. Prepare the film again.")
-            keyframes[role] = {"asset_id": pictures[0]["id"], "resource_id": source}
-            pictures = [{**pictures[0], "role": role + "_keyframe"}]
+                raise ValueError("A bound image is unavailable. Prepare the film again.")
+            picture = pictures[0]
+            if role in keyframes:
+                keyframes[role] = {"asset_id": picture["id"], "resource_id": source}
+                pictures = [{**picture, "role": role + "_keyframe"}]
+            else:
+                pictures = [{**picture, "role": "reference"}]
+                refs.append(
+                    {"kind": "image", "id": source, "note": picture["note"], "inspect": {"type": "image", "asset_ids": [picture["id"]]}}
+                )
         else:
             refs.append(references[source])
-        for picture in pictures:
-            assets.append({**picture, "attachment_index": len(assets) + 1})
+        assets.extend(pictures)
+    overlap = segment["overlap_frames"]
+    if overlap:
+        assets.extend(asset for asset in context["assets"] if asset["role"] == "motion")
+    assets = [{**picture, "attachment_index": i} for i, picture in enumerate(assets, 1)]
 
     previous = {key: segments[index - 1].get(key) for key in ("id", "closing", "prompt")} if index else None
     following = segments[index + 1]["opening"] if index + 1 < len(segments) else None
     film = task["film"]
     frames = director.segment_frames(segment["seconds"], film["min_seconds"], film["max_seconds"])
-    overlap = segment["overlap_frames"]
     return {
         **context,
         "frame_count": frames,
@@ -150,6 +169,8 @@ def _writer_context(context: Dict[str, Any], plan: Dict[str, Any], index: int, b
         "keyframes": keyframes,
         "motion": {
             **context["motion"],
+            "present": bool(overlap and context["motion"]["present"]),
+            "stills": context["motion"]["stills"] if overlap else [],
             "context_length": overlap,
             "audio_context_length": overlap + CLIP_FRAME_STEP if overlap else 0,
             "sample_duration_seconds": frames / FPS,
@@ -158,6 +179,7 @@ def _writer_context(context: Dict[str, Any], plan: Dict[str, Any], index: int, b
         "director": {
             **task,
             "task": "write",
+            **({"original_prompt": task["segments"][index]["prompt"]} if task["task"] == "refine" else {}),
             "writing_skills": [entry for entry in task["writing_skills"] if entry["id"] == segment["skill"]],
             "limits": {**task["limits"], "max_prompt_json_bytes": budget},
             "library": library,
@@ -167,20 +189,24 @@ def _writer_context(context: Dict[str, Any], plan: Dict[str, Any], index: int, b
             "next_opening": following,
             "outline": plan["outline"],
             "continuity": plan["continuity"],
-            "coverage": [req for req, positions in plan["coverage"].items() if segment["id"] in positions],
+            "coverage": [req for req, positions in plan["coverage"].items() if isinstance(positions, list) and segment["id"] in positions],
         },
     }
 
 
-def _writer_result(text: str, prepared: Dict[str, Any], segment: Dict[str, Any], budget: int) -> Tuple[str, int]:
+def _writer_result(
+    text: str, prepared: Dict[str, Any], segment: Dict[str, Any], budget: int, resolve: Optional[Callable[[str], str]]
+) -> Tuple[str, int]:
     """Validate a writer before its text can influence the next segment."""
-    prompt = direct_prompt(text, segment["skill"])
+    prompt = writer_prompt(text, segment["skill"])
     try:
+        if resolve:
+            prompt = director.TAG.sub(lambda m: f"<{m[1]}:{resolve(m[3])}>" if m[3] else m[0], prompt)
         bindings = director.segment_bindings(prepared, segment)
         normalized = director.prompt_tags(prompt, segment["id"], bindings, prepared["film"]["frame_picture_tags"], stable=True)
     except ValueError:
         raise ValueError("Invalid segment tag. Use only Picture, Video and Audio tags for this segment's bindings.") from None
-    validate_direct_prompt(normalized, segment["skill"])
+    validate_writer_prompt(normalized, segment["skill"])
     size = len(json.dumps(normalized, ensure_ascii=False).encode("utf-8")) - 2
     if size > budget:
         raise ValueError("The segment prompt exceeds the remaining film budget. Use a shorter prompt.")
@@ -193,9 +219,6 @@ def _finish(job: Generation, result: Dict[str, Any]) -> str:
     except (TypeError, ValueError, KeyError, OverflowError, RecursionError):
         # Existing CLI errors may contain filenames or untrusted strings from a response.
         raise ValueError("Invalid Director draft. Check segment timing, neighboring overlaps, tags, bindings and writing skills.") from None
-    if job.director.task == "refine":
-        segment = normalized["segment"]
-        validate_direct_prompt(segment["prompt"], segment["skill"])
     return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -206,52 +229,63 @@ def generate(
     *,
     prepare_writers: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
 ) -> str:
-    """Run Refine or one validated outline followed by its ordered writers.
-
-    The shared job owns approval, reservation and retry of each invocation. A failed
-    validation leaves the accepted prefix intact while the current call awaits retry.
-    """
+    """Validate a director's design before dispatching one fresh writer per changed segment."""
     task = job.director
     prepared = task.prepared_document or task.document
     scope = context["director"]
-    mode = job.selection["generation"].get("structured_output", "fenced_json")
+    refining = task.task == "refine"
+    cli = job.options["agent"] in AGENT_IDS
+    mode = job.selection.get("generation", {}).get("structured_output", "fenced_json")
     schema = _schema(task.task, mode)
-    if task.task == "refine":
-        selected = next(row for row in scope["segments"] if row["id"] == scope["selected"])
-        active = {binding["asset_id"] for binding in selected["bindings"]}
+    if refining:
+        index = next(i for i, row in enumerate(scope["segments"]) if row["id"] == scope["selected"])
+        active = {binding["asset_id"] for binding in scope["segments"][index]["bindings"]}
         scope = {**scope, "library": [a for a in scope["library"] if a["id"] in active]}
+        context = {**context, "director": scope}
 
-        def revision(text: str) -> str:
-            result = _decode(text, "refine", mode)
-            _check_designs(result, task, scope)
-            segment = result["segment"]
-            validate_direct_prompt(segment["prompt"], segment["skill"])
-            return _finish(job, result)
+    def resolver(inputs: Dict[str, Any]) -> Optional[Callable[[str], str]]:
+        # Preserve the shipped CLI's job-local attachment aliases. Never use a predecessor as a binding.
+        if not cli:
+            return None
+        aliases = {a["id"]: a["resource_id"] for a in inputs["assets"] if a["role"] != "motion"}
+        return director.draft_asset_resolver(prepared["assets"], aliases)
 
-        return invoke("refine", {**context, "director": scope}, revision, schema=schema)
-
-    def outline(text: str) -> Tuple[Dict[str, Any], int]:
-        result = _decode(text, "plan", mode)
-        _check_designs(result, task, scope)
+    def design(text: str) -> Tuple[Dict[str, Any], int]:
+        result = _decode(text, task.task, mode)
+        _check_designs(result, task, scope, resolver(context))
         try:
-            plan, remaining = director.validate_outline(task.document, result, prepared["assets"])
-            task.validate_writers(plan["segments"])
-            return plan, remaining
-        except (TypeError, ValueError, KeyError, OverflowError, RecursionError):
-            raise ValueError("Invalid outline. Check coverage, segment IDs, timing, role limits, writer locks and film size.") from None
+            proposal, remaining = director.validate_outline(task.document, task.task, result, prepared["assets"])
+            task.validate_writers([proposal["segment"]] if refining else proposal["segments"])
+            return proposal, remaining
+        except (TypeError, ValueError, KeyError, OverflowError, RecursionError) as error:
+            if cli and isinstance(error, ValueError):
+                raise
+            raise ValueError("Invalid design. Check coverage, segment IDs, timing, role limits, writer locks and film size.") from None
 
-    plan, remaining = invoke("plan", context, outline, schema=schema)
-    count = len(plan["segments"])
+    proposal, remaining = invoke(task.task, context, design, schema=schema)
+    if refining:
+        segments = list(scope["segments"])
+        segments[index] = proposal["segment"]
+        plan = {**scope, "segments": segments}
+        indices = [index]
+    else:
+        plan = proposal
+        indices = list(range(len(plan["segments"])))
+    count = len(indices)
     if prepare_writers is not None:
-        prepare_writers([_writer_context(context, plan, index, remaining) for index in range(count)])
-    for index, segment in enumerate(plan["segments"]):
-        budget = remaining - (count - index - 1)
-        inputs = _writer_context(context, plan, index, budget)
+        prepare_writers([_writer_context(context, plan, i, remaining) for i in indices])
+    for position, i in enumerate(indices, 1):
+        segment = plan["segments"][i]
+        budget = remaining - (count - position)
+        inputs = _writer_context(context, plan, i, budget)
+        resolve = resolver(inputs)
 
-        def accept(text: str, segment: Dict[str, Any] = segment, budget: int = budget) -> Tuple[str, int]:
-            return _writer_result(text, prepared, segment, budget)
+        def accept(
+            text: str, segment: Dict[str, Any] = segment, budget: int = budget, resolve: Optional[Callable[[str], str]] = resolve
+        ) -> Tuple[str, int]:
+            return _writer_result(text, prepared, segment, budget, resolve)
 
-        prompt, size = invoke("write", inputs, accept, segment_index=index + 1, segment_count=count)
+        prompt, size = invoke("write", inputs, accept, segment_index=position, segment_count=count)
         segment["prompt"] = prompt
         remaining -= size
-    return _finish(job, plan)
+    return _finish(job, proposal)

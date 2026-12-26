@@ -73,6 +73,8 @@ with Runtime(agent):
     metadata = json.loads(messages[2]['result']['content'][0]['text'])
     assert metadata['assets'][0]['path'] == '/inputs/pixel.webp'
     assert metadata['workbench'] == 'prompt'
+    for path in metadata['guide_documents']:
+        assert call('read_skill', {'path': path})['content'][0]['text'].strip()
     assert metadata['motion']['previous_prompt'] == 'A slow dolly through the trees. Wind rises over a quiet piano score.'
     assert metadata['assets'][-1]['note'] == ''
     assert contained_file(pathlib.Path('/inputs'), 'pixel.webp').read_bytes() == pathlib.Path('/inputs/pixel.webp').read_bytes()
@@ -124,6 +126,8 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
     manifest = {
         "version": 3,
         "workbench": "prompt",
+        "guide_documents": ["SKILL.md", "references/prompt.md", "references/practical-tips.md"],
+        "hybrid_tags": {},
         "duration_seconds": frames / 24,
         "frame_count": frames,
         "aspect_ratio": "16:9",
@@ -144,6 +148,8 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
         },
     }
     if images:
+        manifest["guide_documents"].append("references/motion-context.md")
+        manifest["hybrid_tags"] = {"<Picture 1>": "reference", "<Video 1>": "video", "<Audio 1>": "audio"}
         for identifier, role in (
             ("first", "first_keyframe"),
             ("last", "last_keyframe"),
@@ -248,7 +254,7 @@ def main():
                 assert details["policy_ready"] and details["policy_revision"] == POLICY_REVISION
                 print(json.dumps(details), flush=True)
                 inputs = fixture(directory / (agent + "-probe"), "temporary fixture", images=True)
-                skill = ASSETS / "skills" / "with-ref"
+                skill = ASSETS / "skills" / "writing" / "with-ref"
                 name = agents.namespace + "-probe-" + agent
                 mounts = [
                     "--mount",
@@ -299,7 +305,7 @@ def main():
                         output = agents.generate(
                             agent,
                             job,
-                            skill if media else ASSETS / "skills" / "no-ref",
+                            skill if media else ASSETS / "skills" / "writing" / "no-ref",
                             {"model": chosen, "effort": effort},
                             threading.Event(),
                             time.monotonic() + 300,

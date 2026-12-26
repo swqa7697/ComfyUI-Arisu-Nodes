@@ -23,7 +23,7 @@ BASE_IMAGE = "python:3.13-slim-trixie"
 LABEL = "org.arisu.workbench.instance"
 PROVIDER_LABEL = "org.arisu.workbench.provider"
 IMAGE_SOURCE_LABEL = "org.arisu.workbench.source"
-POLICY_REVISION = 7
+POLICY_REVISION = 8
 MAX_OUTPUT = 2 * 1024 * 1024
 PROVIDER_FAILURES = {
     "turn_limit": "{provider} reached its limit on the number of turns for this request.",
@@ -329,7 +329,7 @@ class DockerAgents(Operations):
                     if not line.startswith(
                         ("ARISU_RESULT ", "ARISU_AUDIT ", "ARISU_GROK_ERROR ", "ARISU_CODEX_ERROR ", "ARISU_WORKBENCH_ERROR ")
                     ):
-                        size = self.log(line.rstrip("\r\n"))
+                        size = self.log(line.rstrip("\r\n"), namespace=name if receive else None)
                     # Count new log content, not repeated full-text activity
                     # snapshots. Audits and final results retain their raw bound.
                     total += size
@@ -477,6 +477,7 @@ class DockerAgents(Operations):
                 response_error = {
                     "format": "Expected one nonempty fenced prompt. Use a text, markdown, or unlabeled fence. See the agent response in Generation Activity.",
                     "length": "The generated prompt exceeds the 65,536-character limit.",
+                    "skill_unread": "The agent did not read every required document for this task.",
                     "refused": "Workbench request refused by the prompt-only policy.",
                 }.get(reason, "The Workbench response failed validation. See Generation Activity.")
                 self.log("[error] " + response_error)
@@ -489,13 +490,16 @@ class DockerAgents(Operations):
                     "json": "The Director response contains incomplete or malformed JSON. See the agent response in the logs; a token limit has not been confirmed.",
                     "structure": "The Director response must contain a nonempty list of segment objects for a plan, or a segment object for a revision.",
                     "skill": "Each Director segment must name a writing skill from the catalog for this task.",
-                    "skill_unread": "The Director agent did not read every writing skill selected in the draft.",
+                    "skill_unread": "The agent did not read every required document for this Director task.",
                     "budget": "The Director task exceeded the provider context/output limit or the host's 256 KiB response limit. See the logs for the reported limit.",
                 }.get(reason, "The Director response failed validation. See the logs.")
             if line.startswith("ARISU_RESULT "):
                 result.append(json.loads(line.removeprefix("ARISU_RESULT "))["final"])
 
-        self.log("[job " + inputs.name + "] generating with " + agent)
+        # Activity IDs and snapshot deltas belong to this one CLI process.
+        with self.log_lock:
+            self.log_items.clear()
+        self.log("[progress] Generating with " + agent)
         try:
             self.stream(
                 [
@@ -521,7 +525,7 @@ class DockerAgents(Operations):
             raise ValueError(response_error)
         if incomplete:
             raise ValueError(
-                "The Director response is incomplete or exceeds the single-task context or output budget. Shorten the brief or target runtime and try again."
+                "The Director response is incomplete or exceeds the current stage’s context or output budget. Shorten the brief or target runtime and try again."
             )
         if len(result) != 1:
             raise ValueError("agent did not return one final response")

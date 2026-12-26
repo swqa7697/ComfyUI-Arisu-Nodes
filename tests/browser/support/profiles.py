@@ -65,7 +65,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     destination = "Local ComfyUI"
                     model = next(m["label"] for m in native["models"] if m["id"] == options["selection_id"])
                 stage = data.get("director", {}).get("task", "prompt")
-                count = 3 if stage == "plan" else 1
+                count = {"plan": 3, "refine": 2, "prompt": 1}[stage]
                 review.update(
                     revision="first",
                     expires_in=300,
@@ -75,7 +75,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     input_tokens=2300,
                     output_tokens=3000,
                     context_tokens=64000,
-                    documents=["bundled:with-ref / SKILL.md"],
+                    documents=["bundled:with-ref / SKILL.md" if stage == "prompt" else "bundled:sequence-director / SKILL.md"],
                     notes=True,
                     previous_prompt=False,
                     prepared=3,
@@ -97,12 +97,20 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     route.fulfill(body=server.png, content_type="image/png")
                 elif cancelled:
                     route.fulfill(json={"state": "cancelled"})
-                elif approved == 1 and review["stage"] == "plan":
+                elif approved == 1 and review["stage"] in ("plan", "refine"):
                     writers = [
                         {"id": "launch", "skill": "bundled:with-ref", "prepared": 3, "selected": 2, "images": ["last", "first"]},
                         {"id": "follow", "skill": "bundled:no-ref", "prepared": 0, "selected": 0, "images": []},
                     ]
-                    revised = {**review, "revision": "writers", "stage": "write", "segments": writers}
+                    if review["stage"] == "refine":
+                        writers = writers[:1]
+                    revised = {
+                        **review,
+                        "revision": "writers",
+                        "stage": "write",
+                        "segments": writers,
+                        "documents": [writer["skill"] + " / SKILL.md" for writer in writers],
+                    }
                     route.fulfill(
                         json={
                             "state": "awaiting_revised_approval",
@@ -286,6 +294,9 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             page.get_by_label("What should change in segment 1?").fill("Move slowly")
             page.get_by_role("button", name="Refine current segment").click()
             expect(delivery).to_contain_text("new/shared")
+            expect(delivery).to_contain_text("2 expected calls")
+            delivery.get_by_role("button", name="Approve and generate").click()
+            expect(delivery).to_contain_text("Segment writers (1)")
             delivery.get_by_role("button", name="Approve and generate").click()
             expect(director.locator(".status")).to_contain_text("Output ready")
             # Finish the owner's release before tearing down the isolated request handlers.

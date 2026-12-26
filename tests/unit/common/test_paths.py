@@ -151,6 +151,8 @@ def test_external_roots_are_local_validated_and_cached(tmp_path: Path, monkeypat
     assert not (tmp_path / "missing.jsonc").exists()
     # Startup leaves existing skills and symlink destinations alone, including dangling links.
     skills = directory / "skills"
+    for role in ("director", "writing"):
+        (skills / role).rmdir()
     skills.rmdir()
     config.write_text(json.dumps({"roots": {"photos": str(photos)}}))
     for target in [photos, tmp_path / "missing-skills"]:

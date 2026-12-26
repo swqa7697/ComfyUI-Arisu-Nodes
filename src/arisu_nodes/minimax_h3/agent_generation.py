@@ -1,4 +1,4 @@
-"""Review, call accounting and cancellation for direct Workbench jobs."""
+"""Review, call accounting and cancellation for Workbench jobs."""
 
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ from .agent_activity import AgentBusy, ApiActivity
 from .agent_backends import GenerationRequest, GenerationResult
 from .agent_budget import amount
 from .agent_context import Delivery, compile_request
-from .core import CLIP_FRAME_STEP, FPS, direct_prompt, frames_for_duration, min_masked_frames
-from .director import MAX_SEGMENTS
+from .core import AGENT_IDS, CLIP_FRAME_STEP, FPS, frames_for_duration, min_masked_frames, writer_prompt
+from .director import MAX_SEGMENTS, TAG
 
 REVIEW_SECONDS = 300
 MAX_RETRIES = 3
@@ -44,21 +44,34 @@ def _expected(context: Dict[str, Any]) -> int:
     return 1 + max(1, len(context["director"]["segments"]))
 
 
+def _correction(stage: str, error: ValueError) -> str:
+    """Translate a failed validation into a bounded, non-sensitive correction."""
+    reason = str(error).lower()
+    if "tag" in reason:
+        return "Correct the media tags. Cite only assigned inputs, never image attachment IDs or unbound references."
+    if "budget" in reason or "characters" in reason:
+        return "Shorten the answer within the supplied limits and keep all required fields complete."
+    if stage in ("plan", "refine"):
+        return "Check the complete design against the schema, IDs, timings, transitions, coverage, bindings and writer locks. Omit all prompts."
+    return "Return exactly one text fence with the complete fields of the selected writer in order. Omit commentary and tool or reasoning records."
+
+
 def dispatch(owner: Any, job: Any, request: GenerationRequest, body: Optional[bytes], deadline: float) -> GenerationResult:
     """Run one authorized interaction in the owning worker."""
     if job.options["agent"] == "native":
         return GenerationResult(owner.profiles.native.generate(owner.server, job, job.selection, request, deadline))
     key = owner.profiles.credential(job.selection)
-    activity = None if request.stage == "test" else ApiActivity(owner.agents, key, job.direct.started)
+    activity = None if request.stage == "test" else ApiActivity(owner.agents, key, job.generation.started)
     return asyncio.run(agent_api.exchange(job.selection, key, body, deadline, job.cancelled, activity))
 
 
-class DirectJob:
+class GenerationJob:
     """A server-owned review can be consumed once. Only this job's worker can dispatch."""
 
     def __init__(self, owner: Any, job: Any):
         self.owner = owner
         self.job = job
+        self.cli = job.options["agent"] in AGENT_IDS
         self.remote = job.options["agent"] == "api"
         self.lock = threading.Condition()
         self.review: Optional[Dict[str, Any]] = None
@@ -106,17 +119,20 @@ class DirectJob:
         """Recheck the binding and authorized sources before and after each interaction."""
         self._check()
         job = self.job
-        if before_dispatch:
+        if before_dispatch and not self.cli:
             try:
                 current = self.owner.profiles.resolve(job.options)
             except (OSError, ValueError, TypeError, KeyError):
                 raise AgentBusy("The selection is no longer available. Refresh Settings and generate again.") from None
             if current != job.selection:
                 raise AgentBusy("The submitted selection changed. Generate again.")
+        source = ""
         try:
             for item in job.resources.sources() if job.resources else ():
+                source = item.id
                 with source_file(job.roots, item):
                     pass
+            source = ""
             if job.motion:
                 if job.motion_source:
                     with source_file(job.roots, job.motion_source):
@@ -124,7 +140,8 @@ class DirectJob:
                 elif job.director and job.director.predecessor:
                     job.director.check_predecessor(job.roots)
         except (OSError, ValueError, KeyError):
-            raise AgentBusy("A submitted source changed. Prepare the selection again.") from None
+            label = f"Submitted asset {source}" if source and self.cli else "A submitted source"
+            raise AgentBusy(label + " changed. Prepare the selection again.") from None
         self._check()
 
     def decide(self, action: str, value: Dict[str, Any]):
@@ -176,9 +193,9 @@ class DirectJob:
         self._current()
         selection = self.job.selection
         prices = selection.get("pricing")
-        limits = selection["capabilities"]
+        limits = selection.get("capabilities", {})
         remaining = expected - self.started
-        output = selection["generation"]["output_tokens"]
+        output = selection.get("generation", {}).get("output_tokens")
         cost = None
         inputs = delivery.tokens * remaining
         if delivery.request.stage == "write":
@@ -194,18 +211,23 @@ class DirectJob:
                 "lower_amount": amount(prices, inputs, 0),
                 "amount": amount(prices, inputs, output * remaining),
             }
+        destination = "This ComfyUI server"
+        if self.remote:
+            destination = selection["base_url"] + "/" + selection["chat_path"]
+        elif self.cli:
+            destination = self.job.options["agent"].capitalize() + " CLI in Docker"
         with self.lock:
             self.expires = min(self.deadline, time.monotonic() + REVIEW_SECONDS)
             self.job.state = "retry_available" if retry else "awaiting_revised_approval" if self.started else "awaiting_approval"
             self.review = {
                 "revision": uuid.uuid4().hex,
-                "destination": selection["base_url"] + "/" + selection["chat_path"] if self.remote else "This ComfyUI server",
+                "destination": destination,
                 "model": selection["model"],
                 "stage": delivery.request.stage,
                 "documents": list(delivery.documents),
                 "images": delivery.images,
                 "prepared": delivery.prepared,
-                "max_images": limits["max_images"],
+                "max_images": limits.get("max_images"),
                 "calls": {"expected": expected, "maximum": expected},
                 "estimate": cost,
                 "reason": reason,
@@ -213,9 +235,9 @@ class DirectJob:
                 "previous_prompt": delivery.previous,
                 "warnings": delivery.warnings,
                 "segments": segments or [],
-                "input_tokens": math.ceil(inputs / remaining),
+                "input_tokens": None if self.cli else math.ceil(inputs / remaining),
                 "output_tokens": output,
-                "context_tokens": limits["context_tokens"],
+                "context_tokens": limits.get("context_tokens"),
             }
             while self.review:
                 self._check()
@@ -294,16 +316,25 @@ class DirectJob:
         job = self.job
         job.phase = stage
         self.index, self.count = segment_index, segment_count
-        delivery = compile_request(job, stage, context, schema)
+        delivery = compile_request(job, stage, context, schema, cli=self.cli)
         body = self._body(delivery)
         if not self.started:
             job.check_preparation_time()
-            self._wait(delivery, _expected(context) if stage == "plan" else 1)
-        elif stage == "write" and self.writers[self.index - 1] != delivery.scope():
-            raise ValueError("The segment material changed after review.")
+            if self.cli:
+                self.maximum = 1
+                job.state = "generating"
+            else:
+                self._wait(delivery, _expected(context) if stage == "plan" else 2 if stage == "refine" else 1)
+        elif stage == "write":
+            if self.cli:
+                if self.index == 1:
+                    self.maximum = self.started + self.count
+            elif self.writers[self.index - 1] != delivery.scope():
+                raise ValueError("The segment material changed after review.")
+        unit = "CLI task" if self.cli else "call"
         while True:
             if self.started >= self.maximum:
-                self._wait(delivery, self.started + 1, "The approved call limit was reached. Review this additional call.")
+                self._wait(delivery, self.started + 1, f"The approved {unit} limit was reached. Review this additional {unit}.")
             self._current()
             with self.lock:
                 self._check()
@@ -313,10 +344,13 @@ class DirectJob:
                     job.generation_started = time.monotonic()
                     self.deadline = job.generation_started + self.owner.generation_timeout
                 self.started += 1
-            self.owner.agents.log(f"[progress] {stage} · call {self.started} of {self.maximum} · {len(delivery.images)} images")
+            self.owner.agents.log(f"[progress] {stage} · {unit} {self.started} of {self.maximum} · {len(delivery.images)} images")
             result = None
             try:
-                result = dispatch(self.owner, job, delivery.request, body, self.deadline)
+                if self.cli:
+                    result = GenerationResult(self.owner.generate_cli(job, delivery, self.deadline))
+                else:
+                    result = dispatch(self.owner, job, delivery.request, body, self.deadline)
                 self._record(result.usage)
                 self._current(before_dispatch=False)
                 accepted = validate(result.text)
@@ -328,15 +362,26 @@ class DirectJob:
                 if self.remote and result is None:
                     self.uncertain = True
                 self._check()
+                if self.cli and not job.owner_token:
+                    # Older CLI clients cannot approve extra calls.
+                    raise
                 if self.retries >= MAX_RETRIES or "refus" in str(error).lower() or "declined" in str(error).lower():
                     raise
                 self.retries += 1
+                if result is not None:
+                    # Only fixed host instructions may enter a retry. Never echo provider text or errors.
+                    hint = _correction(stage, error)
+                    revised = compile_request(job, stage, {**context, "retry_feedback": hint}, schema, cli=self.cli)
+                    if revised.scope() != delivery.scope():
+                        raise ValueError("The assignment changed before retry.")
+                    delivery = revised
+                    body = self._body(delivery)
                 reason = (f"Segment {self.index} of {self.count}. " if self.index else "") + str(error)
                 # Only the failed step consumes a new call. Previously approved writers
                 # keep their original scopes and the remainder of their call allowance.
                 remaining = max(0, self.maximum - self.started) if stage == "write" else 0
                 if remaining:
-                    reason += f" Retry once, then continue with {remaining} previously approved writers."
+                    reason += f" Retry once, then continue with {remaining} remaining writer{'s' if remaining != 1 else ''}."
                 self._wait(delivery, self.started + 1 + remaining, reason, retry=True)
                 continue
             self.completed += 1
@@ -345,9 +390,16 @@ class DirectJob:
     def generate(self, context: Dict[str, Any]) -> str:
         """Publish only a complete validated result for the submitted snapshot."""
         if self.job.director:
-            draft = director_generation.generate(self.job, context, self.invoke, prepare_writers=self.prepare_writers)
+            draft = director_generation.generate(self.job, context, self.invoke, prepare_writers=None if self.cli else self.prepare_writers)
         else:
-            draft = self.invoke("prompt", context, lambda text: direct_prompt(text, self.job.options["skill"]))
+
+            def standalone(text: str) -> str:
+                prompt = writer_prompt(text, self.job.options["skill"])
+                if any(tag[0] not in context["hybrid_tags"] for tag in TAG.finditer(prompt)):
+                    raise ValueError("Invalid media tag. Use only numbered slots from hybrid_tags.")
+                return prompt
+
+            draft = self.invoke("prompt", context, standalone)
         self._current(before_dispatch=False)
         return draft
 

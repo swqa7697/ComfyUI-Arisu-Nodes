@@ -284,7 +284,7 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
     agents.manage("grok", "build")
 
     # Skills are mounted per job. Only the provider whose installed code changed needs a rebuild.
-    (context / "skills" / "no-ref" / "SKILL.md").write_text("Updated writing instructions")
+    (context / "skills" / "writing" / "no-ref" / "SKILL.md").write_text("Updated writing instructions")
     assert all(provider["ready"] for provider in agents.status(refresh=True)["agents"].values())
     (context / "agents" / "codex" / "adapter.py").write_text("# updated provider adapter")
     providers = agents.status(refresh=True)["agents"]
@@ -682,8 +682,15 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
     agents.log("[progress] next call")
     assert agents.logs[-1] == "[progress] next call" and "x" * 2048 not in str(agents.logs)
     agents.begin_logs("codex", "generate", "fresh")
-    agents.log(framed(replacement))
-    assert "append" not in json.loads(agents.logs[0].removeprefix("ARISU_ACTIVITY "))["entries"][0]
+    for task in ("writer1", "writer2"):
+        agents.log(framed(replacement), namespace=task)
+    rows = [json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"][0] for line in agents.logs]
+    assert len(rows) == 2 and rows[0]["id"] != rows[1]["id"] and all("append" not in row for row in rows)
+    agents.log_bytes = MAX_OPERATION_LOG - 1024
+    for length in (2048, 4096):
+        assert agents.log(framed({**entry, "text": "x" * length}), namespace="writer3") >= 2048
+    agents.log("[progress] next task")
+    assert agents.logs[-1] == "[progress] next task" and "x" * 2048 not in str(agents.logs)
 
     # Grok can return context and skill text together in one user event. Keep
     # both complete across the Docker pipe, including escaped text near the limit.
@@ -760,6 +767,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     manifest = {
         "version": 3,
         "workbench": "prompt",
+        "guide_documents": ["SKILL.md"],
         "requirements": "selected shot",
         "motion": {
             "present": False,
@@ -862,21 +870,48 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         invalid["assets"][0].update(change)
         (root / "context.json").write_text(json.dumps(invalid))
         assert module.respond({"method": "tools/call", "params": {"name": "get_context", "arguments": {}}}, root, skill)["isError"]
-    # A shared custom writing document can branch on the host's identity, for both Director operations.
+    # Design and writing use different guides mounted at the same private root.
+    catalog = [{"id": "base"}]
+    planner = {"schema": {"type": "object"}, "writing_skills": catalog}
     for task in ("plan", "refine"):
-        director = {**manifest, "workbench": "director", "director": {"task": task}}
+        director = {**manifest, "workbench": "director", "director": {**planner, "task": task}}
         (root / "context.json").write_text(json.dumps(director))
         assert contract.context(root)["workbench"] == "director"
         assert module.call("read_skill", {"path": "SKILL.md"}, root, skill)["content"][0]["text"] == "Use the selected H3 grammar."
     # A planned handoff still has a masked window when its predecessor has not been rendered.
     handoff = {**manifest["motion"], "context_length": 22, "audio_context_length": 39}
-    revision = {**manifest, "workbench": "director", "director": {"task": "refine"}, "motion": handoff}
+    revision = {**manifest, "workbench": "director", "director": {**planner, "task": "refine"}, "motion": handoff}
     (root / "context.json").write_text(json.dumps(revision))
     assert json.loads(module.call("get_context", {}, root, skill)["content"][0]["text"])["motion"] == handoff
+    segment = {"id": "arrival", "skill": "base", "transition": "continuation", "overlap_frames": 22}
+    writer = {"task": "write", "selected": "arrival", "segments": [segment], "writing_skills": catalog}
+    assignment = {**revision, "director": writer}
+    (root / "context.json").write_text(json.dumps(assignment))
+    assert contract.context(root)["director"] == writer
+    (root / "motion.webp").write_bytes(original)
+    tail = {
+        **manifest["assets"][0],
+        "id": "motion",
+        "file": "motion.webp",
+        "attachment_index": 2,
+        "note": "",
+        "role": "motion",
+        "resource_id": "motion",
+    }
+    observed = {**handoff, "present": True, "notes": "", "stills": [{"asset_id": "motion", "timestamp": 0}]}
+    (root / "context.json").write_text(json.dumps({**assignment, "assets": [*manifest["assets"], tail], "motion": observed}))
+    assert contract.context(root)["motion"]["stills"] == observed["stills"]
     for changes in (
         {"workbench": "unknown"},
         {"workbench": "director"},
         {"director": {"task": "plan"}},
+        {"guide_documents": []},
+        {"guide_documents": ["SKILL.md", "../writing/private.md"]},
+        {**revision, "director": {"task": "refine", "writing_skills": catalog}},
+        {**assignment, "director": {**writer, "selected": "other"}},
+        {**assignment, "director": {**writer, "writing_skills": [{"id": "other"}]}},
+        {**assignment, "director": {**writer, "segments": [segment, segment]}},
+        {**assignment, "motion": manifest["motion"]},
         {"motion": handoff},
         {**revision, "motion": {**handoff, "audio_context_length": 18}},
         {"motion": {**manifest["motion"], "tail_trim_frames": 0}},
@@ -942,9 +977,9 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     codex_provider = importlib.import_module("agents.codex.adapter")
     grok_provider = importlib.import_module("agents.grok.adapter")
 
-    # A Director writer can quote another catalog number. Replay the lookup,
-    # native hook and streamed call, then read the reference at its actual path.
-    reference = skill / "writing/1/references/guide.txt"
+    # A writer can quote an old catalog path. Replay the missing lookup,
+    # native hook and streamed call, then read from its own guide root.
+    reference = skill / "references/guide.txt"
     reference.parent.mkdir(parents=True)
     reference.write_text("The selected writer's guide.")
     hook_audit = tmp_path / "lookup-audit.jsonl"
@@ -957,7 +992,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         for path, expected in (
             ("writing/2/references/guide.txt", "missing"),
             ("sequence-director/SKILL.md", "missing"),
-            ("writing/1/references/guide.txt", "read"),
+            ("references/guide.txt", "read"),
             ("SKILL.md", "read"),
             ("../private.md", "denied"),
             ("nested/private.md", "denied"),
@@ -983,7 +1018,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
                 assert grok_provider.event(event) is None
                 assert bool(record.get("missing_document")) == (expected == "missing")
                 if expected == "missing":
-                    assert "director.writing_skills" in reply["content"][0]["text"] and "selected writer's guide" not in str(reply)
+                    assert reply["_meta"][module.MISSING_DOCUMENT] and "selected writer's guide" not in str(reply)
                 else:
                     assert reply["content"][0]["text"] == (skill / path).read_text()
 
@@ -1113,10 +1148,10 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         runner.audit()
     audit_path.rmdir()
     provider = importlib.import_module("agents.codex.adapter")
-    monkeypatch.setattr(provider, "inspect", lambda: {"policy_ready": True, "policy_revision": 7})
+    monkeypatch.setattr(provider, "inspect", lambda: {"policy_ready": True, "policy_revision": POLICY_REVISION})
     monkeypatch.setattr(provider, "authorize", lambda name, args: gate.authorize(name, args, root, skill))
     monkeypatch.setattr(runner, "adapter_for", lambda agent: provider)
-    monkeypatch.setattr(runner, "context", lambda: {"assets": []})
+    monkeypatch.setattr(runner, "context", lambda: {**manifest, "assets": []})
     reads = [{"tool": "get_context", "arguments": {}}, {"tool": "read_skill", "arguments": {"path": "SKILL.md"}}]
     audit_path.write_text("".join(json.dumps({**row, "allowed": True}) + "\n" for row in reads))
     tool_reads = [
@@ -1236,7 +1271,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     monkeypatch.setattr(
         grok_provider,
         "inspect",
-        lambda: {"policy_ready": True, "policy_revision": 7, "models": [{"id": "test", "context_windows": [256000, 500000]}]},
+        lambda: {"policy_ready": True, "policy_revision": POLICY_REVISION, "models": [{"id": "test", "context_windows": [256000, 500000]}]},
     )
     monkeypatch.setattr(runner, "adapter_for", lambda agent: grok_provider)
     for agent, model_id, window in (
@@ -1453,15 +1488,14 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         assert stopped.value.code == 1
         assert capsys.readouterr().out.splitlines()[-1] == "ARISU_GROK_ERROR execution"
 
-    # A Director task shares one audited writing-skill read across a film whose
-    # combined prompts exceed both 7000 characters and the single-prompt output cap.
+    # The director can return a design larger than the single-prompt cap.
+    # Only the next call reads the writer's documents and emits prompt text.
     with monkeypatch.context() as director:
-        path = "writing/1/SKILL.md"
-        director.setattr(
-            runner, "context", lambda: {"assets": [], "director": {"task": "plan", "writing_skills": [{"id": "base", "path": path}]}}
-        )
-        film = {"segments": [{"id": f"scene-{i}", "skill": "base", "prompt": "A quiet room. " * 300} for i in range(20)]}
-        film["segments"][0]["prompt"] += "Look up.\u2028Stay still."
+        path = "references/guide.txt"
+        plan = {**revision, "director": {**planner, "task": "plan"}, "guide_documents": ["SKILL.md", path]}
+        director.setattr(runner, "context", lambda: plan)
+        film = {"segments": [{"id": f"scene-{i}", "skill": "base", "intent": "A quiet room. " * 250} for i in range(20)]}
+        film["segments"][0]["intent"] += "Look up.\u2028Stay still."
         payload = json.dumps(film, ensure_ascii=False)
         message = {**result, "result": "```json\n" + payload + "\n```"}
         wire = json.dumps(init) + "\n" + json.dumps(message)
@@ -1480,12 +1514,14 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
                 ("plan", [], "structure"),
                 ("plan", {"segments": []}, "structure"),
                 ("refine", {"segment": []}, "structure"),
+                ("plan", {"segments": [{**segment, "prompt": "Premature."}]}, "structure"),
+                ("refine", {"segment": {**segment, "prompt": "Premature."}}, "structure"),
                 ("plan", {"segments": [{"skill": []}]}, "skill"),
                 ("refine", {"segment": {"skill": {"id": "base"}}}, "skill"),
                 ("plan", {"segments": [{"skill": ""}]}, "skill"),
                 ("refine", {"segment": {"skill": "unknown"}}, "skill"),
             ):
-                task_context = {"assets": [], "director": {"task": task, "writing_skills": [{"id": "base", "path": path}]}}
+                task_context = {**plan, "director": {**planner, "task": task}}
                 invalid.setattr(runner, "context", lambda task_context=task_context: task_context)
                 wire = json.dumps({**result, "result": "```json\n" + json.dumps(draft) + "\n```"})
                 invalid.setattr(grok_provider, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
@@ -1517,6 +1553,19 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
                     line.removeprefix("ARISU_RESULT ") for line in capsys.readouterr().out.split("\n") if line.startswith("ARISU_RESULT ")
                 )
                 assert json.loads(output)["final"] == "```json\n" + payload + "\n```"
+            with director.context() as writing:
+                writing.setattr(runner, "context", lambda: {**assignment, "guide_documents": ["SKILL.md", path]})
+                events = [init, result] if agent == "grok" else [assistant, complete]
+                wire = "\n".join(json.dumps(event) for event in events)
+                writing.setattr(selected, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
+                writing.setattr(runner, "audit", lambda: reads)
+                with pytest.raises(runner.DirectorResponseError, match="skill_unread"):
+                    runner.generate(agent, {"model": "test"})
+                assert "ARISU_RESULT " not in capsys.readouterr().out
+                writing.setattr(runner, "audit", lambda: [*reads, {"tool": "read_skill", "arguments": {"path": path}}])
+                runner.generate(agent, {"model": "test"})
+                output = capsys.readouterr().out.splitlines()[-1].removeprefix("ARISU_RESULT ")
+                assert json.loads(output)["final"] == canonical_prompt
         director.setattr(runner, "adapter_for", lambda agent: grok_provider)
         # Wrong labels, incomplete fences and invalid JSON remain distinct from
         # actual budget exhaustion. Never salvage or truncate an invalid result.
@@ -1692,7 +1741,9 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
             (grok_provider, ["private-envelope"]),
         ):
             patches.setattr(runner, "adapter_for", lambda agent, selected=selected: selected)
-            patches.setattr(selected, "inspect", lambda: {"policy_ready": True, "policy_revision": 7, "version": "test-cli 1.0"})
+            patches.setattr(
+                selected, "inspect", lambda: {"policy_ready": True, "policy_revision": POLICY_REVISION, "version": "test-cli 1.0"}
+            )
             wire = json.dumps(invalid) + "\n"
             patches.setattr(selected, "command", lambda *args, wire=wire: [sys.executable, "-c", "print(" + repr(wire) + ")"])
             with pytest.raises(ValueError):

@@ -692,6 +692,43 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     t.mock.timers.tick(750);
     await settle();
     assert(find(panel(node), ' · Agent time 0:43 (updates unavailable)'));
+    api.responses.push((route, init) => {
+      assert(route.endsWith('/jobs/timed'));
+      assert.equal(init.headers['X-Arisu-Owner'], captured.owner);
+      return jsonResponse(200, {
+        state: 'retry_available',
+        calls_started: 1,
+        calls_completed: 0,
+        review: {
+          stage: 'prompt',
+          revision: 'retry-cli',
+          model: 'writer',
+          destination: 'Codex',
+          calls: { expected: 2, maximum: 2 },
+          documents: [],
+          images: [],
+          prepared: 0,
+        },
+      });
+    });
+    t.mock.timers.tick(1500);
+    await settle();
+    assert(captured.owner && captured.submission_id && !JSON.stringify(saved()).includes(captured.owner));
+    const taskLimit = find(body, 'CLI task limit');
+    taskLimit.reportValidity = () => true;
+    api.responses.push(
+      (route, init) => {
+        assert(route.endsWith('/jobs/timed/retry'));
+        assert.equal(init.headers['X-Arisu-Owner'], captured.owner);
+        assert.deepEqual(JSON.parse(init.body), { revision: 'retry-cli', maximum_calls: 2 });
+        return jsonResponse(200, {});
+      },
+      jsonResponse(200, { state: 'complete', draft: 'Recovered CLI answer' }),
+    );
+    await find(body, 'Approve retry').onclick();
+    t.mock.timers.tick(750);
+    await settle();
+    assert(find(panel(node), 'Apply Output'));
     api.responses.push(jsonResponse(202, { id: 'cancel-timed' }), jsonResponse(200, { state: 'generating', generation_elapsed_ms: 1500 }));
     find(panel(node), 'Generate Prompt').onclick();
     await settle();
