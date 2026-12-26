@@ -9,7 +9,7 @@ import stat
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-POLICY_REVISION = 7
+POLICY_REVISION = 8
 REFUSAL = "ARISU_POLICY_REFUSAL"
 INPUTS = Path("/inputs")
 SKILL = Path("/skill")
@@ -56,15 +56,19 @@ def read_text(path: Path, limit: int = MAX_TEXT) -> str:
     return value.decode("utf-8")
 
 
-def contained_file(root: Path, relative: str) -> Path:
-    """Accept only regular files beneath a fixed root, without symlink traversal."""
+def _relative_parts(relative: str) -> Tuple[str, ...]:
     if not isinstance(relative, str) or not relative or any(c in relative for c in ("\\", ":", "\x00")):
         raise ValueError("invalid relative file")
-    parts = relative.split("/")
+    parts = tuple(relative.split("/"))
     if any(part in ("", ".", "..") or part.startswith("~") for part in parts):
         raise ValueError("invalid relative file")
+    return parts
+
+
+def contained_file(root: Path, relative: str) -> Path:
+    """Accept only regular files beneath a fixed root, without symlink traversal."""
     path = root
-    for part in parts:
+    for part in _relative_parts(relative):
         path = path / part
         if path.is_symlink():
             raise ValueError("symlink is not an authorized file")
@@ -79,6 +83,57 @@ def contained_file(root: Path, relative: str) -> Path:
     return path
 
 
+def _validate_assignment(data: Dict[str, Any], overlap: int):
+    """Require a single guide and keep Director decisions separate from writing."""
+    documents = data.get("guide_documents")
+    if not isinstance(documents, list) or not 1 <= len(documents) <= 128 or "SKILL.md" not in documents:
+        raise ValueError("invalid required guide documents")
+    for name in documents:
+        if Path(*_relative_parts(name)).suffix.lower() not in (".md", ".txt"):
+            raise ValueError("invalid guide document")
+    if data.get("workbench") == "prompt" and "director" not in data:
+        return
+    director = data.get("director")
+    if data.get("workbench") != "director" or not isinstance(director, dict):
+        raise ValueError("invalid workbench")
+    writers = director.get("writing_skills")
+    if (
+        not isinstance(writers, list)
+        or not writers
+        or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in writers)
+    ):
+        raise ValueError("invalid writer catalog")
+    if director.get("task") in ("plan", "refine"):
+        if (
+            any("path" in row for row in writers)
+            or not isinstance(director.get("schema"), dict)
+            or director["schema"].get("type") != "object"
+        ):
+            raise ValueError("missing Director design schema")
+        return
+    segments = director.get("segments")
+    if (
+        director.get("task") != "write"
+        or "schema" in director
+        or not isinstance(segments, list)
+        or len(segments) != 1
+        or not isinstance(segments[0], dict)
+        or len(writers) != 1
+        or writers[0].get("path", "SKILL.md") != "SKILL.md"
+    ):
+        raise ValueError("expected one assigned segment and writer")
+    segment = segments[0]
+    if (
+        "prompt" in segment
+        or not segment.get("id")
+        or segment["id"] != director.get("selected")
+        or segment.get("skill") != writers[0]["id"]
+        or segment.get("overlap_frames") != overlap
+        or segment.get("transition") != ("continuation" if overlap else "cut")
+    ):
+        raise ValueError("assignment does not match the segment design")
+
+
 def context(root: Path = INPUTS) -> Dict[str, Any]:
     """Load bounded metadata and authorize the container paths it advertises."""
     path = contained_file(root, "context.json")
@@ -88,11 +143,6 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
     if not isinstance(data, dict) or data.get("version") != 3 or not isinstance(data.get("assets"), list):
         raise ValueError("unsupported context manifest")
     workbench = data.get("workbench")
-    if workbench == "director":
-        if not isinstance(data.get("director"), dict) or data["director"].get("task") not in ("plan", "refine"):
-            raise ValueError("invalid Director task")
-    elif workbench != "prompt" or "director" in data:
-        raise ValueError("invalid workbench")
     seen = {}
     for index, asset in enumerate(data["assets"], 1):
         if not isinstance(asset, dict) or not isinstance(asset.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]+", asset["id"]):
@@ -159,7 +209,8 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
         or audio != (head + tail if head else 0)
     ):
         raise ValueError("invalid masked motion window")
-    # Director can plan or revise a continuation before a previous take exists.
+    _validate_assignment(data, head)
+    # A Director writer can continue a planned segment before a previous take exists.
     if (motion["present"] and not head) or (workbench == "prompt" and bool(head) != motion["present"]):
         raise ValueError("motion evidence does not match the continuation")
     if "previous_prompt" in motion:
@@ -201,19 +252,19 @@ def _fenced_body(value: str, labels: Tuple[str, ...]) -> Optional[str]:
     return body if body.strip() and "```" not in body else None
 
 
-def final_response(value: str, director: bool = False) -> str:
+def final_response(value: str, design: bool = False) -> str:
     """Extract the single draft from provider output, preserving its body verbatim."""
     if not isinstance(value, str):
         value = ""
     if REFUSAL in value:
         raise WorkbenchResponseError("refused")
-    labels = ("json", "markdown", "text", "") if director else ("markdown", "text", "")
+    labels = ("json", "markdown", "text", "") if design else ("markdown", "text", "")
     content = _fenced_body(value.removeprefix("\ufeff").strip(), labels)
     if content is None:
-        if director:
+        if design:
             raise DirectorResponseError("format")
         raise WorkbenchResponseError("format")
-    if director:
+    if design:
         size = len(content.encode("utf-8"))
         if size > 256 * 1024:
             raise DirectorBudgetError(f"Director response is {size} UTF-8 bytes; the output limit is 262144 bytes.")

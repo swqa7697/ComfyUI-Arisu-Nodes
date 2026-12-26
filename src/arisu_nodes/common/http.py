@@ -24,13 +24,18 @@ class Busy(ValueError):
     """A bounded worker cannot accept more work now."""
 
 
-async def body(request: web.Request) -> Dict[str, Any]:
-    """Require same-origin JSON and count streamed request bytes."""
+def require_same_origin(request: web.Request):
+    """Apply the same browser origin checks to reads and writes."""
     origin = request.headers.get("Origin")
     if origin and urlsplit(origin).netloc != request.host:
         raise web.HTTPForbidden(text="Cross-origin requests are refused")
     if request.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
         raise web.HTTPForbidden(text="Cross-origin requests are refused")
+
+
+async def body(request: web.Request, *, decode: Callable[[bytes], Any] = json.loads) -> Dict[str, Any]:
+    """Require same-origin JSON and count streamed request bytes."""
+    require_same_origin(request)
     if request.content_type != "application/json":
         raise web.HTTPUnsupportedMediaType(text="JSON required")
     content = bytearray()
@@ -38,7 +43,7 @@ async def body(request: web.Request) -> Dict[str, Any]:
         content.extend(chunk)
         if len(content) > MAX_BODY:
             raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY, actual_size=len(content))
-    value = json.loads(content)
+    value = decode(bytes(content))
     if not isinstance(value, dict):
         raise TypeError("expected a JSON object")
     return value

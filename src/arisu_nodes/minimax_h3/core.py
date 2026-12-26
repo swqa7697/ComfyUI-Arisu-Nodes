@@ -1298,6 +1298,49 @@ def finalized_markdown(text: str) -> str:
     return content
 
 
+_SOUND_FIELDS = ("overall_soundscape", "non_diegetic_music")
+_WRITER_FIELDS = {
+    "bundled:no-ref": ("integrated_multimodal_description", *_SOUND_FIELDS),
+    "bundled:with-ref": ("subject_definitions", "summary", "retention_analysis", "detailed_description", *_SOUND_FIELDS),
+}
+_FIELD_LINE = re.compile(r"^[ \t]*(" + "|".join(sorted(set().union(*_WRITER_FIELDS.values()))) + r"):", re.MULTILINE)
+
+
+def validate_writer_prompt(prompt: str, skill: str):
+    """Check writer prose independently of its Markdown or structured-response envelope."""
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
+        raise ValueError("Expected one complete prompt of up to 65,536 characters.")
+    if "ARISU_POLICY_REFUSAL" in prompt:
+        raise ValueError("Request refused by Workbench policy.")
+    if re.search(
+        r"[\x00\ud800-\udfff]|```|^[ \t]*~{3,}|<\||"
+        r"</?(?:think(?:ing)?|analysis|reasoning|tool(?:_calls?|_use|_response)?|function_call|invoke)(?:\s|/?>)|"
+        r'"(?:tool_calls?|function_call|reasoning_content)"\s*:',
+        prompt,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        raise ValueError("The prompt contains invalid text, a nested fence, reasoning or a tool record.")
+    expected = _WRITER_FIELDS.get(skill)
+    if expected is None:
+        return
+    if len(prompt) > 7000:
+        raise ValueError("The selected writer allows at most 7,000 characters per prompt.")
+    headers = list(_FIELD_LINE.finditer(prompt))
+    if tuple(match[1] for match in headers) != expected:
+        raise ValueError("Return the selected writer's fields in order: " + ", ".join(expected))
+    for i, match in enumerate(headers):
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(prompt)
+        if not prompt[match.end() : end].strip():
+            raise ValueError("Complete all required fields of the selected writer.")
+
+
+def writer_prompt(text: str, skill: str) -> str:
+    """Extract one complete writer answer, retaining its indentation and line breaks."""
+    prompt = finalized_markdown(text)
+    validate_writer_prompt(prompt, skill)
+    return prompt
+
+
 def workbench_options(value: Any) -> Dict[str, Any]:
     """Validate the generation snapshot without allowing executable configuration."""
     if not isinstance(value, dict):
@@ -1317,7 +1360,19 @@ def workbench_options(value: Any) -> Dict[str, Any]:
         if not isinstance(item, str) or len(item) > limit or "\x00" in item:
             raise ValueError("invalid " + key)
         result[key] = item
-    if result["agent"] not in AGENT_IDS:
+    if result["agent"] in ("api", "native"):
+        for key in ("selection_id", "revision"):
+            item = value.get(key)
+            if not isinstance(item, str) or not 1 <= len(item) <= 256 or "\x00" in item:
+                raise ValueError("Select the current model or profile in Workbench.")
+            result[key] = item
+        if result["agent"] == "native" and "native_options" in value:
+            if not isinstance(value["native_options"], dict):
+                raise ValueError("Invalid native options.")
+            result["native_options"] = dict(value["native_options"])
+        if set(value) - set(result) - {"context_length", "reference_notes", "frame_picture_tags"}:
+            raise ValueError("Unknown Workbench option. Configure the connection in Settings.")
+    elif result["agent"] not in AGENT_IDS:
         raise ValueError("unsupported agent")
     length = str(value.get("context_length", "22"))
     if length not in MOTION_WINDOWS:

@@ -85,7 +85,7 @@ dialog.arisu-director-dialog[open]{display:flex;flex-direction:column}
 .arisu-director-dialog .film-requirements{align-self:stretch;grid-template-rows:auto 1fr}
 .arisu-director-dialog .film-requirements>span{font-size:13px;font-weight:650;color:var(--fg-color,#eee)}
 .arisu-director-dialog .dialog-foot .field{display:flex;align-items:center;gap:6px}
-.arisu-director-dialog .dialog-foot .field>select{width:auto}
+.arisu-director-dialog .dialog-foot .field>select{width:auto;max-width:min(250px,58vw)}
 .arisu-director-dialog .library{display:grid;gap:8px}
 .arisu-director-dialog .card{
  --kind:var(--edge);display:grid;gap:10px;padding:10px 12px;background:var(--panel);border:1px solid var(--edge);

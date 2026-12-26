@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -152,7 +153,7 @@ def test_resource_routes_browse_probe_ranges_and_reject_untrusted_inputs(tmp_pat
             response = await client.post("/arisu/resources/proxy", data="{}")
             assert response.status == 415
             response = await client.post(
-                "/arisu/resources/proxy", data="x" * (1024 * 1024 + 1), headers={"Content-Type": "application/json"}
+                "/arisu/resources/proxy", data=BytesIO(b"x" * (1024 * 1024 + 1)), headers={"Content-Type": "application/json"}
             )
             assert response.status == 413
 

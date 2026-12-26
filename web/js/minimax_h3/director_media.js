@@ -134,7 +134,7 @@ function mediaHeading(ui, asset, detail, binding, segmentId) {
   const command = asset.kind === 'image' ? 'Edit crop' : 'Edit clip';
   const editButton = ui.button('', () => edit(ui, asset, binding, segmentId));
   editButton.className = 'media-preview';
-  editButton.title = editButton.ariaLabel = command + ' · ' + filename(asset);
+  editButton.title = editButton.ariaLabel = `${command} · ${filename(asset)}`;
   editButton.append(preview(boundMedia(asset, binding)), binding ? el('span', { textContent: command }) : glyph('pencil'));
   return el('div', { className: 'asset-title' }, [
     editButton,
@@ -146,7 +146,7 @@ function mediaHeading(ui, asset, detail, binding, segmentId) {
   ]);
 }
 
-const glyph = (name) => el('span', { className: 'pi pi-' + name, ariaHidden: 'true' });
+const glyph = (name) => el('span', { className: `pi pi-${name}`, ariaHidden: 'true' });
 
 export function assetButton(ui, name, icon, action) {
   const button = ui.button('', action);
@@ -234,7 +234,7 @@ export function libraryView(ui, doc) {
       textContent: '⠿',
       draggable: true,
       disabled: doc.assets.length < 2,
-      ariaLabel: 'Reorder ' + filename(asset),
+      ariaLabel: `Reorder ${filename(asset)}`,
       title: 'Drag to reorder, or use the up and down arrow keys',
     });
     handle.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
@@ -260,7 +260,7 @@ export function libraryView(ui, doc) {
     );
     const card = el('article', { className: asset.muted ? 'card muted' : 'card', ariaLabel: filename(asset) }, [
       handle,
-      mediaHeading(ui, asset, uses.length ? 'Used by segments ' + uses.join(', ') : 'Unbound'),
+      mediaHeading(ui, asset, uses.length ? `Used by segments ${uses.join(', ')}` : 'Unbound'),
       ui.field('Asset Notes', asset.note, (value) => update('note', value, false)),
       el('div', { className: 'card-tools' }, actions),
     ]);
@@ -284,7 +284,7 @@ export function libraryView(ui, doc) {
     ...[...missing].map((id) => {
       const original = submitted?.assets.get(id);
       const name = original ? `${original.path} (${id})` : id;
-      return ui.button('Reselect missing asset ' + name, () => browseAssets(ui, id));
+      return ui.button(`Reselect missing asset ${name}`, () => browseAssets(ui, id));
     }),
   ];
 }
@@ -296,7 +296,7 @@ export function bindingView(ui, doc, segment) {
     const opts = asset?.kind === 'image' ? ['first', 'last', 'image'] : [asset?.kind ?? b.role];
     const override = ['clip', 'crop', 'include_audio'].some((k) => Object.hasOwn(b, k));
     const card = el('div', { className: asset?.muted ? 'binding card muted' : 'binding card' }, [
-      asset ? mediaHeading(ui, asset, '', b, segment.id) : el('strong', { textContent: 'Missing asset ' + b.asset_id }),
+      asset ? mediaHeading(ui, asset, '', b, segment.id) : el('strong', { textContent: `Missing asset ${b.asset_id}` }),
       ui.select(
         'Role',
         b.role,

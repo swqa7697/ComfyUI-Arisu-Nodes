@@ -2,12 +2,12 @@
 
 ## Establish the candidate
 
-Use the source selected in [release-pr](../SKILL.md). Inspect the
+Use `dev` as the only source for [release-pr](../SKILL.md). Inspect the
 [Makefile](../../../../Makefile) and delegated scripts at that revision before
 using a recipe. The entire pack has one SemVer version in `pyproject.toml`
 under `[project]`. The editable `arisu-nodes` entry in `uv.lock` follows it.
 
-1. Fetch and record the `main` and source tips. Read `pyproject.toml`, `uv.lock`
+1. Fetch and record the `main` and `dev` tips. Read `pyproject.toml`, `uv.lock`
    and `CHANGELOG.md` at both SHAs, for example `git show "${head_sha}:pyproject.toml"`.
    Compare the complete three-dot diff, main-only changes and the last published
    `vX.Y.Z` release. Check the published baseline even when `main` has moved.
@@ -65,13 +65,12 @@ Use the first incomplete phase. Check the pre-bump CI requirement in
    version agreement. Run the [project checks](../../review-comments-fix/references/engineering.md#project-checks)
    on the candidate. Recheck origin, the index and working tree. Keep unrelated
    changes out of the release checkout. Never bypass a failing validator.
-3. For approved prepared files use `make release-commit YES=1` once.
-   [release_commit.py](../../../../scripts/release_commit.py) requires a non-main
-   branch, a version different from HEAD, the version heading and no other tracked
-   changes. An existing origin branch must equal HEAD. The helper stages
+3. Verify that the current branch is `dev` and HEAD matches `origin/dev`.
+   For approved prepared files use `make release-commit YES=1` once.
+   [release_commit.py](../../../../scripts/release_commit.py) requires a version
+   different from HEAD, the version heading and no other tracked changes. It stages
    `pyproject.toml`, `CHANGELOG.md` and `uv.lock`, commits exactly
-   `release arisu_nodes: X.Y.Z` and pushes the current branch to origin with
-   upstream tracking. An absent source branch is created by the push.
+   `release arisu_nodes: X.Y.Z` and pushes `dev` to `origin/dev` with upstream tracking.
 4. Verify the commit, parent, files and remote tip. If a previous attempt committed
    but failed to push, verify the local commit and remote ancestry before retrying
    only the outstanding normal push. Never repeat a successful push or rewrite

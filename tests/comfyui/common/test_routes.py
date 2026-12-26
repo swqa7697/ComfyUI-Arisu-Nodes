@@ -136,7 +136,8 @@ def test_save_route_refuses_bad_requests(dirs: Path, monkeypatch: pytest.MonkeyP
     assert not (dirs / "output").exists()
     assert call("POST", routes.SAVE_IMAGE_ROUTE, data="{}", headers={"Content-Type": "text/plain"})[0] == 415
     assert call("POST", routes.SAVE_IMAGE_ROUTE, data="{", headers={"Content-Type": "application/json"})[0] == 400
-    assert call("POST", routes.SAVE_IMAGE_ROUTE, data=" " * (1024 * 1024 + 1), headers={"Content-Type": "application/json"})[0] == 413
+    oversized = BytesIO(b" " * (1024 * 1024 + 1))
+    assert call("POST", routes.SAVE_IMAGE_ROUTE, data=oversized, headers={"Content-Type": "application/json"})[0] == 413
 
     (dirs / "temp").mkdir()
     (dirs / "output").mkdir()

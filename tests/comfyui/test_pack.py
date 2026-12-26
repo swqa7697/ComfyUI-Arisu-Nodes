@@ -85,7 +85,7 @@ def test_pack_loads_like_comfyui(pack: ModuleType, tmp_path: Path, monkeypatch: 
     assert config.is_file()
     original = config.read_bytes()
     skills = config.parent / "skills"
-    assert skills.is_dir() and not list(skills.iterdir())
+    assert all((skills / role).is_dir() and not list((skills / role).iterdir()) for role in ("director", "writing"))
     custom = skills / "my-skill"
     custom.mkdir()
     definition = custom / "SKILL.md"

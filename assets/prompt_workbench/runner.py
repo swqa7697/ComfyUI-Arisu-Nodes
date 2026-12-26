@@ -36,10 +36,12 @@ from gate import AUDIT
 from runtime import Runtime, stop_on_signal
 
 BASIC = ("low", "medium", "high")
-PROMPT = (
-    "Read the selected skill and all video generation context through Workbench MCP, use the attached images and their matching notes, "
-    "and return the finished MiniMax H3 prompt in one text fence."
-)
+TASKS = {
+    "prompt": "Plan and write one standalone H3 clip. Return its complete prompt in one text fence.",
+    "plan": "Design the film and assign a writer to each segment. Return only the design in one json fence using director.schema.",
+    "refine": "Redesign only the selected segment. Return the design and suggestions in one json fence using director.schema.",
+    "write": "Write the assigned segment only. Use stable library tags. Return its complete H3 prompt in one text fence.",
+}
 EVENT_LIMIT = 1024 * 1024
 STREAM_LIMIT = 16 * 1024 * 1024
 
@@ -115,14 +117,14 @@ def generate(agent: str, options: Dict[str, Any]):
         command_options["context_window"] = window
     manifest = context()
     director = manifest.get("director")
-    instruction = (
-        "Read the complete Director task and skills via Workbench MCP. Return the structured film or segment draft in one json fence."
-        " Use director.library[].id for bindings and stable prompt tags. Match each non-motion attachment by resource_id."
-        " Use motion stills only to inspect the predecessor."
-        if director
-        else PROMPT
+    stage = director["task"] if director else "prompt"
+    design = stage in ("plan", "refine")
+    prompt = (
+        "Use Workbench MCP to read get_context and every guide_documents entry with read_skill. "
+        + TASKS[stage]
+        + "\nAttachment identity index (image order is one-based):\n"
+        + json.dumps(manifest["assets"], ensure_ascii=False)
     )
-    prompt = instruction + "\nAttachment identity index (image order is one-based):\n" + json.dumps(manifest["assets"], ensure_ascii=False)
     final = ""
     completed = False
     # Codex reads text from stdin to avoid the per-argument limit on large note sets.
@@ -206,32 +208,30 @@ def generate(agent: str, options: Dict[str, Any]):
             raise ValueError("agent execution failed")
         if not final.strip():
             raise ProviderResultError("empty_response")
-        content = final_response(final, director=bool(director))
+        content = final_response(final, design=design)
         records = audit()
         read = {r["arguments"].get("path") for r in records if r["tool"] == "read_skill" and not r.get("missing_document")}
-        if not any(r["tool"] == "get_context" for r in records) or "SKILL.md" not in read:
-            raise ValueError("agent did not read the required context and skill through the managed gate")
-        if director:
-            # A writing skill may serve many segments. Audit each distinct selection once.
+        if not any(r["tool"] == "get_context" for r in records) or not read.issuperset(manifest["guide_documents"]):
+            if director:
+                raise DirectorResponseError("skill_unread")
+            raise WorkbenchResponseError("skill_unread")
+        if design:
+            # Only the host starts a writer, after validating every design decision.
             try:
                 payload = json.loads(content)
             except (ValueError, RecursionError):
                 raise DirectorResponseError("json") from None
             if not isinstance(payload, dict):
                 raise DirectorResponseError("structure")
-            segments = payload.get("segments") if director["task"] == "plan" else [payload.get("segment")]
-            if not isinstance(segments, list) or not segments or not all(isinstance(s, dict) for s in segments):
+            segments = payload.get("segments") if stage == "plan" else [payload.get("segment")]
+            if not isinstance(segments, list) or not segments or not all(isinstance(s, dict) and "prompt" not in s for s in segments):
                 raise DirectorResponseError("structure")
-            paths = {row["id"]: row["path"] for row in director["writing_skills"]}
-            required_paths = set()
+            writers = {row["id"] for row in director["writing_skills"]}
             for segment in segments:
                 skill = segment.get("skill")
-                if not isinstance(skill, str) or skill not in paths:
+                if not isinstance(skill, str) or skill not in writers:
                     raise DirectorResponseError("skill")
-                required_paths.add(paths[skill])
-            if not required_paths.issubset(read):
-                raise DirectorResponseError("skill_unread")
-        label = "json" if director else "text"
+        label = "json" if design else "text"
         # Keep a trailing CR in the draft distinct from the closing line break.
         newline = "\r\n" if content.endswith("\r") else "\n"
         final = f"```{label}\n{content}{newline}```"

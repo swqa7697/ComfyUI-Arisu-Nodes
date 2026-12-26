@@ -6,10 +6,11 @@ import { installSelectionGuards, preservingSelections, registerSelectionOwner } 
 import { moveItem, resourceId } from '../common/shared.js';
 import { registerTakeSource } from '../common/take_sources.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
-import { agentStatus, openAgentSettings } from './agent_settings.js';
+import { agentPicker, agentStatus, saveNativeOptions } from './agent_settings.js';
 import {
   ASPECTS,
   clearLocations,
+  DEFAULT_DIRECTOR,
   emptyPlan,
   OVERLAP_WINDOWS,
   readDocument,
@@ -57,7 +58,30 @@ const sessions = workbenchSessions(
 );
 const filmWidget = (node) => node.widgets.find((w) => w.name === 'film_json');
 const read = (node) => readDocument(filmWidget(node).value);
-const selectedAgent = (node) => (node.properties?.directorAgent === 'grok' ? 'grok' : 'codex');
+function directorAgent(node, state) {
+  return agentPicker(
+    state.agents,
+    node.properties?.directorAgent ?? 'codex',
+    node.properties?.directorSelectionId ?? '',
+    node.properties?.arisuNative,
+    (kind, id, settings, status = state.agents) => {
+      if (nodes.get(node) !== state) return;
+      node.graph?.beforeChange?.();
+      node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
+      try {
+        node.properties ??= {};
+        node.properties.directorAgent = kind;
+        node.properties.directorSelectionId = id;
+        saveNativeOptions(node, id, settings, status);
+        state.agents = status;
+      } finally {
+        node.graph?.afterChange?.();
+        node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
+      }
+      render(node);
+    },
+  );
+}
 const selected = (doc) => doc.segments.find((segment) => segment.id === doc.selected);
 const label = (textContent) => el('span', { textContent });
 const row = (children) => el('div', { className: 'actions' }, children);
@@ -130,7 +154,15 @@ function controls(node) {
       choices.map(([id, title]) => el('option', { value: id, textContent: title })),
     );
     input.value = value;
-    input.onchange = () => update(input.value);
+    // The modal handles keyboard selection without a canvas mouseup to record the edit.
+    input.onchange = () => {
+      node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
+      try {
+        update(input.value);
+      } finally {
+        node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
+      }
+    };
     return el('label', { className: 'field' }, [label(name), input]);
   }
   function check(name, checked, update, disabled = false) {
@@ -155,16 +187,20 @@ function controls(node) {
   };
 }
 const paired = (...items) => el('div', { className: 'paired' }, items);
-function skillChoices(state, current) {
+function directorSkills(state) {
+  return state.agents?.director_skills ?? [{ id: DEFAULT_DIRECTOR, name: 'sequence-director' }];
+}
+function skillChoices(catalog, current) {
+  const choices = catalog.map(({ id, name }) => [id, id.startsWith('custom:') ? `${name} · custom` : name]);
+  if (current && !catalog.some((s) => s.id === current)) choices.push([current, `${current} (unavailable)`]);
+  return choices;
+}
+function writerChoices(state, current) {
   const catalog = state.agents?.writing_skills ?? [
     { id: 'bundled:no-ref', name: 'no-ref' },
     { id: 'bundled:with-ref', name: 'with-ref' },
   ];
-  return [
-    ['', 'Automatic'],
-    ...catalog.map((s) => [s.id, s.name]),
-    ...(current && !catalog.some((s) => s.id === current) ? [[current, current + ' (unavailable)']] : []),
-  ];
+  return [['', 'Automatic'], ...skillChoices(catalog, current)];
 }
 function hasInstructions(input, message) {
   input.setCustomValidity(input.value.trim() ? '' : message);
@@ -227,7 +263,7 @@ function generationRange(ui, film) {
     const input = el('input', { type: 'range', min: '5', max: '15', step: '0.1', value, ariaLabel: name });
     const display = label('');
     const show = () => {
-      display.textContent = input.value + ' s';
+      display.textContent = `${input.value} s`;
       input.setAttribute('aria-valuetext', display.textContent);
     };
     show();
@@ -262,17 +298,19 @@ function generationRange(ui, film) {
 
 function filmView(ui, doc) {
   const f = doc.film;
-  const update = (key) => (value) =>
-    ui.change((next) => {
-      next.film[key] = value;
-    }, false);
+  const update =
+    (key, refresh = false) =>
+    (value) =>
+      ui.change((next) => {
+        next.film[key] = value;
+      }, refresh);
   const minutes = runtimeMinutes(f.target_runtime);
   const legacyTarget =
     f.target_runtime && minutes === ''
-      ? row([meta('Saved target: ' + f.target_runtime), ui.button('Clear target', () => saveTarget(null))])
+      ? row([meta(`Saved target: ${f.target_runtime}`), ui.button('Clear target', () => saveTarget(null))])
       : null;
   const saveTarget = (value) => {
-    update('target_runtime')(value === null ? '' : value + ' min');
+    update('target_runtime')(value === null ? '' : `${value} min`);
     legacyTarget?.remove();
   };
   return [
@@ -294,8 +332,14 @@ function filmView(ui, doc) {
           ...(legacyTarget ? [legacyTarget] : []),
         ]),
         group('Planning', [
+          ui.select(
+            'Director Skill',
+            f.director_skill,
+            skillChoices(directorSkills(ui.state), f.director_skill),
+            update('director_skill', true),
+          ),
           paired(
-            ui.select('Writing Skill for the Film', f.writing_skill, skillChoices(ui.state, f.writing_skill), update('writing_skill')),
+            ui.select('Writing Skill for the Film', f.writing_skill, writerChoices(ui.state, f.writing_skill), update('writing_skill')),
             ui.select(
               'Keyframe Picture Tags',
               f.frame_picture_tags,
@@ -318,7 +362,8 @@ function filmView(ui, doc) {
             el('p', { textContent: doc.continuity }),
             ...Object.entries(doc.coverage).map(([requirement, ids]) => {
               const segments = doc.segments.flatMap((segment, i) => (ids.includes(segment.id) ? [i + 1] : []));
-              return el('p', { textContent: requirement + ' — ' + (segments.length ? 'Segment ' + segments.join(', ') : 'Uncovered') });
+              const coverage = segments.length ? `Segment ${segments.join(', ')}` : 'Uncovered';
+              return el('p', { textContent: `${requirement} — ${coverage}` });
             }),
           ]),
         ]
@@ -479,7 +524,7 @@ function bindingsView(ui, doc, seg) {
     columns(
       group('Asset Bindings', [meta('Only these assets are sent to Hybrid for this segment.'), bindingView(ui, doc, seg)]),
       group('Writing Skill', [
-        ui.select('Segment Writing Skill', seg.skill, skillChoices(ui.state, seg.skill), (v) =>
+        ui.select('Segment Writing Skill', seg.skill, writerChoices(ui.state, seg.skill), (v) =>
           modify((s) => {
             s.skill = v;
             s.skill_locked = !!v;
@@ -582,7 +627,8 @@ async function generate(ui, task) {
     state.message = '';
     const target = executionTarget(node);
     if (!target) throw new Error('The Director is absent from this workflow.');
-    const agent = selectedAgent(node);
+    const { options } = directorAgent(node, state);
+    const reselect = !!draft?.reselect && !doc.segments[index]?.skill_locked;
     const predecessor = refine && (await revisionFootage(node, doc, index));
     if (refine) submitted.context = predecessor ? `Requested tail frames from segment ${index}.` : 'Using the film plan.';
     return {
@@ -590,11 +636,11 @@ async function generate(ui, task) {
       prompt: { [target.id]: { class_type: TYPE, inputs: { film_json: JSON.stringify(doc) } } },
       director: {
         task,
-        request: draft?.request ?? '',
-        reselect_skill: !!draft?.reselect && !doc.segments[index]?.skill_locked,
+        request: submitted.request ?? '',
+        reselect_skill: reselect,
         ...(predecessor && { predecessor }),
       },
-      options: { agent },
+      options,
     };
   });
   // Keep failed requests for a retry, and preserve edits made while the submitted revision was running.
@@ -615,7 +661,7 @@ function review(ui) {
         const draft = JSON.parse(run.draft);
         change(run.node, (doc) => applyDraft(doc, draft, run.directorSubmission));
         if (draft.segments) nodes.get(run.node)?.revisions.clear();
-        run.status = 'Draft applied';
+        run.status = ['Draft applied', run.usage].filter(Boolean).join(' · ');
         sessions.updateRun(run);
       } catch (e) {
         ui.error(e.message);
@@ -754,7 +800,8 @@ function openEditor(ui, title, openerKey) {
     }
     const planning = title === FILM;
     if (planning || (segmentEditor && tab === REVISION)) {
-      const provider = state.agents?.agents?.[selectedAgent(node)];
+      const { picker, settings, current: provider } = directorAgent(node, state);
+      const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
       if (clearSegments) {
         const records = node.properties?.directorRenders;
         const hasWork =
@@ -768,29 +815,11 @@ function openEditor(ui, title, openerKey) {
       }
       foot.replaceChildren(
         row([
-          ui.select(
-            'Agent',
-            selectedAgent(node),
-            [
-              ['codex', 'Codex'],
-              ['grok', 'Grok'],
-            ],
-            (v) => {
-              node.graph?.beforeChange?.();
-              node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
-              try {
-                node.properties ??= {};
-                node.properties.directorAgent = v;
-              } finally {
-                node.graph?.afterChange?.();
-                node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
-              }
-              render(node);
-            },
-          ),
-          ui.button('Agent settings', () => openAgentSettings(selectedAgent(node))),
+          el('label', { className: 'field' }, [label('Agent'), picker]),
+          ui.button('Agent settings', () => settings()),
+          ...(missingDirector ? [meta('Choose an available Director Skill in Film Setup.')] : []),
           ...(!provider?.ready
-            ? [provider?.update_required ? text('p', provider.error, 'update-required') : meta('Agent unavailable')]
+            ? [provider?.update_required ? text('p', provider.error, 'update-required') : meta(provider.error || 'Agent unavailable')]
             : []),
         ]),
         row([
@@ -804,7 +833,7 @@ function openEditor(ui, title, openerKey) {
               dialog.close();
               return generate(ui, planning ? 'plan' : 'refine');
             },
-            !provider?.ready || state.run?.running,
+            missingDirector || !provider?.ready || state.run?.running,
           ),
         ]),
       );
@@ -860,12 +889,8 @@ function sequenceView(ui, doc, times) {
     button.append(
       text('span', number, 'index'),
       text('span', intent, 'intent'),
-      text('small', secondsLabel(t.start) + ' – ' + secondsLabel(t.end), 'card-time'),
-      text(
-        'small',
-        (seg.transition === 'continuation' ? 'Continuation' : 'Hard cut') + ' · ' + seg.bindings.length + ' assets',
-        'card-detail',
-      ),
+      text('small', `${secondsLabel(t.start)} – ${secondsLabel(t.end)}`, 'card-time'),
+      text('small', `${seg.transition === 'continuation' ? 'Continuation' : 'Hard cut'} · ${seg.bindings.length} assets`, 'card-detail'),
     );
     const edit = ui.button('Edit', () => {
       selectSegment();
@@ -968,29 +993,29 @@ function render(node) {
   const listTop = body.querySelector('.timeline')?.scrollTop ?? 0;
   const timelinePane = sequenceView(ui, doc, times);
   const status = label(run.status ?? '');
-  const elapsed = label(run.elapsedMs != null ? ' · ' + generationTime(run) : '');
+  const elapsed = label(run.elapsedMs != null ? ` · ${generationTime(run)}` : '');
   state.statusElement = status;
   state.timeElement = elapsed;
   const summary = [
     String(doc.film.aspect_ratio).split(' ')[0],
     doc.segments.length + (doc.segments.length === 1 ? ' segment' : ' segments'),
-    ...(times.length ? [secondsLabel(times.at(-1).end) + ' estimated'] : []),
-    ...(doc.film.target_runtime ? ['Target ' + doc.film.target_runtime] : []),
+    ...(times.length ? [`${secondsLabel(times.at(-1).end)} estimated`] : []),
+    ...(doc.film.target_runtime ? [`Target ${doc.film.target_runtime}`] : []),
   ];
   const library = launcher(ui, LIBRARY);
   library.ariaLabel = LIBRARY;
   library.append(text('span', String(doc.assets.length), 'count'));
-  const provider = state.agents?.agents?.[selectedAgent(node)];
+  const { current: provider } = directorAgent(node, state);
   const message = state.message || ((run.running || run.hasOutput) && run.directorSubmission?.context);
   const feedback = el('div', { className: 'status', role: 'status' }, [
     ...(provider?.update_required
       ? [text('p', provider.error, 'update-required')]
       : !run.status && !state.message
-        ? [label((selectedAgent(node) === 'codex' ? 'Codex' : 'Grok') + (provider?.ready ? ' ready' : ' unavailable'))]
+        ? [label(provider.label + (provider?.ready ? ' ready' : ' unavailable'))]
         : []),
     status,
     elapsed,
-    ...(message ? [label(' ' + message)] : []),
+    ...(message ? [label(` ${message}`)] : []),
   ]);
   const reviewButton = ui.button('Review Draft', () => review(ui), !run.started && !run.running && !run.hasOutput);
   if (run.hasOutput) reviewButton.className = 'review';
@@ -1003,7 +1028,11 @@ function render(node) {
     renderControls(ui, doc),
     el('footer', { className: 'bar' }, [
       feedback,
-      row([...(run.running ? [ui.button('Cancel generation', () => sessions.cancelGeneration(run), run.cancelling)] : []), reviewButton]),
+      row([
+        ...(run.running ? [ui.button('Cancel generation', () => sessions.cancelGeneration(run), run.cancelling)] : []),
+        ...sessions.reviewButton(run),
+        reviewButton,
+      ]),
     ]),
   );
   timelinePane.scrollTop = listTop;
@@ -1113,6 +1142,7 @@ app.registerExtension({
       if (linked || !preservingSelections() || !app.configuringGraph) {
         w.value = clearLocations(w.value);
         if (this.properties) delete this.properties.directorRenders;
+        if (this.properties?.directorAgent === 'api') delete this.properties.directorSelectionId;
         if (linked) notify('warn', 'Film location wire removed. Reselect assets.');
       } else {
         try {

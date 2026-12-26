@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Use shared Chat Completions profiles or local ComfyUI models to draft prompts in Prompt Workbench and to plan films or revise segments in Director Workbench. Follow API replies and any reasoning the provider shares in Activity.
+- Review the destination, guides and their linked documents, selected frames, estimated cost and call limit before API or local generation. Approve segment writing after the director plans a film or revises a segment.
+- Choose a custom director independently of the film and segment writers. Add guides under `user/__arisu_nodes/skills/director/` and `user/__arisu_nodes/skills/writing/`. Existing custom writers remain available.
+
+### Changed
+
+- Run Codex and Grok film planning and revision in separate Docker tasks for the director and each assigned writer. Retry a failed step without repeating completed work. Use **Update CLI** for each installed provider.
+- Have the bundled writers analyze references and plan shots in Prompt Workbench or follow an assigned segment in Director Workbench. Check each draft's required fields, media tags and 7,000-character limit before accepting it.
+
 ## [1.5.0] - 2026-12-15
 
 ### Added

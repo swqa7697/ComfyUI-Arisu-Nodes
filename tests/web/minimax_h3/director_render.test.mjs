@@ -438,7 +438,7 @@ test('Director renders through either saver into the default or project director
   await render('b');
   const take = renderTake(director, 'a');
   assert.equal(renderTake(director, 'b').predecessor, take.id);
-  assert.equal(last().prompt[3].inputs.latent_path, take.latent.subfolder + '/' + take.latent.filename);
+  assert.equal(last().prompt[3].inputs.latent_path, `${take.latent.subfolder}/${take.latent.filename}`);
   assert.deepEqual(
     [last().prompt[6].inputs.prompt, last().prompt[6].inputs.pin_frames, last().prompt[6].inputs.geiru_drop],
     [

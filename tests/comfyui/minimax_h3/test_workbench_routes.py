@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import shutil
 import threading
+import uuid
 from copy import deepcopy
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -19,9 +23,10 @@ from PIL import Image
 from src.arisu_nodes.common.media import revision_for
 from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE, read_configuration
 from src.arisu_nodes.minimax_h3 import workbench_routes
-from src.arisu_nodes.minimax_h3.agent_docker import IMAGE_SOURCE_LABEL, POLICY_REVISION, image_source_digest
+from src.arisu_nodes.minimax_h3.agent_docker import ASSETS, IMAGE_SOURCE_LABEL, POLICY_REVISION, image_source_digest
 from src.arisu_nodes.minimax_h3.workbench import Workbench
 from tests.support.media import make_audio, make_video
+from tests.support.workbench import h3_prompt
 
 pytestmark = pytest.mark.comfyui
 
@@ -74,7 +79,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 ({"Content-Type": "text/plain"}, "{}", 415),
                 ({"Content-Type": "application/json", "Origin": "https://foreign.invalid"}, "{}", 403),
                 ({"Content-Type": "application/json"}, "{", 400),
-                ({"Content-Type": "application/json"}, " " * (1024 * 1024 + 1), 413),
+                ({"Content-Type": "application/json"}, BytesIO(b" " * (1024 * 1024 + 1)), 413),
             ):
                 response = await client.post("/arisu/workbench/action", data=data, headers=headers)
                 assert response.status == code
@@ -184,7 +189,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 assert read_configuration(owner.directory)["workbench"]["grok"]["context_window"] is None
                 assert job.selection["context_window"] == 500000
             # Cross the whole Director HTTP/CPU/attachment/review path, replacing only the provider.
-            # The planning call returns both prompts. Refinement returns one draft and preserves the neighbor.
+            # One director returns the design. Each independent writer receives only the assigned segment.
             root = tmp_path / "media"
             root.mkdir()
             Image.new("RGB", (20, 16), "red").save(root / "prop.png")
@@ -212,11 +217,25 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             custom = owner.directory / "skills" / "handwritten"
             custom.mkdir(parents=True)
             (custom / "SKILL.md").write_text("Write in short sentences.")
+            planner = owner.directory / "skills" / "director" / "handwritten"
+            planner.mkdir(parents=True)
+            (planner / "SKILL.md").write_text("Plan circular stories. See [Arc](arc.md).")
+            (planner / "arc.md").write_text("Open and close on the brass lock.")
+            manual = owner.directory / "skills" / "writing" / "story"
+            manual.mkdir(parents=True)
+            (manual / "SKILL.md").write_text("Write a single story.")
+            available = await (await client.get("/arisu/workbench/status")).json()
+            assert {entry["id"] for entry in available["director_skills"]} == {"bundled:sequence-director", "custom:handwritten"}
+            assert {entry["id"] for entry in available["writing_skills"] if not entry["automatic"]} == {
+                "custom:handwritten",
+                "custom:story",
+            }
             document = {
                 "version": 1,
                 "film": {
                     "brief": "# Find the red box\n\nKeep  **this**  formatting.",
                     "target_runtime": "2 min",
+                    "director_skill": "custom:handwritten",
                     "requirements": ["Open the box"],
                     "triggers": "brass lock",
                     "continuity": "Morning light.",
@@ -259,7 +278,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     "seconds": 8,
                     "transition": "cut",
                     "overlap_frames": 0,
-                    "prompt": "Walk into the room.",
+                    "prompt": h3_prompt("Walk into the room.", references=False),
                     "bindings": [],
                     "skill": "bundled:no-ref",
                     "skill_reason": "Original establishing shot.",
@@ -273,7 +292,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     "seconds": 6,
                     "transition": "continuation",
                     "overlap_frames": 39,
-                    "prompt": f"The lock on <Picture 1> opens.\u2028Hold <Picture:box> during <Video:{video_id}>.",
+                    "prompt": h3_prompt(f"The lock on <Picture 1> opens.\u2028Hold <Picture:box> during <Video:{video_id}>."),
                     "bindings": [{"asset_id": "box", "role": "first"}, {"asset_id": video_id, "role": "video"}],
                     "skill": "bundled:with-ref",
                     "skill_reason": "Match the lock.",
@@ -288,21 +307,65 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 "coverage": {"Show the opening of the red box": ["opening"]},
             }
             calls = []
+            writes = []
+            retry_once = False
+
+            monkeypatch.syspath_prepend(str(ASSETS))
+            cli_context = importlib.import_module("contract").context
 
             def generate_director(agent: str, directory: Path, skill: Path, *_args: Any) -> str:
-                context = json.loads((directory / "context.json").read_bytes())
+                context = cli_context(directory)
                 task = context["director"]
                 assert context["workbench"] == "director" and "previous_prompt" not in context["motion"]
                 assert context["motion"]["notes"] == context["motion"]["audio_notes"] == ""
+                assert {path.name for path in directory.iterdir()} == {"context.json", *(a["file"] for a in context["assets"])}
+                assert all((skill / name).is_file() for name in context["guide_documents"])
+                assert all("path" not in row for row in task["writing_skills"])
+                assert not (skill / "writing").exists()
+                if task["task"] == "write":
+                    writes.append(task["selected"])
+                    assert len(task["segments"]) == len(task["writing_skills"]) == 1
+                    [assignment] = task["segments"]
+                    assert assignment["skill"] == task["writing_skills"][0]["id"]
+                    assert "prompt" not in assignment and "schema" not in task
+                    assert {r["id"] for r in task["library"]} == {b["asset_id"] for b in assignment["bindings"]}
+                    if task["request"]:
+                        assert (skill / "SKILL.md").read_bytes() == (custom / "SKILL.md").read_bytes()
+                        assert task["original_prompt"] == document["segments"][1]["prompt"]
+                        assert task["previous"]["prompt"] == segments[0]["prompt"]
+                        if task["request"] == "Slow the action":
+                            assert context["references"][0]["inspect"]["asset_ids"] == [context["assets"][0]["id"]]
+                            assert context["keyframes"]["first"] is None and context["assets"][0]["role"] == "reference"
+                        if task["request"] == "use the footage":
+                            assert context["motion"]["present"] and context["assets"][-1]["role"] == "motion"
+                        if task["request"] == "hard cut":
+                            assert not context["motion"]["present"] and not context["motion"]["stills"]
+                            assert all(a["role"] != "motion" for a in context["assets"])
+                        return "```text\nOpen <Picture:box> slowly.\n```"
+                    scene = next(s for s in plan["segments"] if s["id"] == task["selected"])
+                    if not scene["bindings"]:
+                        assert not context["assets"] and not context["references"]
+                    if retry_once and assignment["id"] == "opening":
+                        if not context.get("retry_feedback"):
+                            return "```text\n" + h3_prompt("x" * 7001) + "\n```"
+                        assert task["previous"]["prompt"] == segments[0]["prompt"]
+                    text = scene["prompt"].replace(video_id, video_id.replace("-", "").upper())
+                    if scene["bindings"]:
+                        text = text.replace("<Picture:box>", f"<Picture:{context['assets'][0]['id']}>")
+                    return "```text\n" + text + "\n```"
                 calls.append(task["task"])
                 assert set(task["film"]).isdisjoint({"requirements", "triggers", "continuity"})
                 assert context["requirements"] == ""
                 assert context["assets"][0]["note"] == "The brass lock" and "root" not in task["library"][0]
-                assert {row["id"] for row in task["library"]} == {row["id"] for row in document["assets"] if not row.get("muted")}
+                assert {row["id"] for row in task["library"]} == (
+                    {"box", "motion", video_id} if task["task"] == "plan" else {"box", video_id}
+                )
                 assert (directory / context["assets"][0]["file"]).is_file()
                 catalog = {row["id"]: row for row in task["writing_skills"]}
-                assert all((skill / row["path"]).is_file() for row in catalog.values())
+                assert "schema" in task
                 if task["task"] == "plan":
+                    assert (skill / "SKILL.md").read_bytes() == (planner / "SKILL.md").read_bytes()
+                    assert "arc.md" in context["guide_documents"]
                     assert context["motion"]["context_length"] == context["motion"]["audio_context_length"] == 0
                     assert (task["segments"], task["outline"], task["continuity"], task["coverage"]) == ([], "", "", {})
                     assert task["film"]["target_runtime"] == "2 min"
@@ -320,14 +383,13 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     response = deepcopy(plan)
                     for scene in response["segments"]:
                         scene["bindings"] = [{**b, "asset_id": attachments[b["asset_id"]]} for b in scene["bindings"]]
-                        scene["prompt"] = scene["prompt"].replace("<Picture:box>", f"<Picture:{attachments['box']}>")
-                        scene["prompt"] = scene["prompt"].replace(video_id, video_id.replace("-", "").upper())
+                        del scene["prompt"], scene["skill_locked"]
                     return "```json \t\r\n" + json.dumps(response, ensure_ascii=False) + "\r\n```"
                 assert task["selected"] == "opening" and task["segments"][0]["id"] == "arrival"
                 assert task["film"]["brief"] == document["film"]["brief"] and task["coverage"] == plan["coverage"]
                 assert set(catalog) == {"custom:handwritten"}
-                assert (skill / catalog["custom:handwritten"]["path"]).read_bytes() == (custom / "SKILL.md").read_bytes()
-                assert context["motion"]["present"] == (task["request"] in ("use the footage", "bind the tail"))
+                assert (skill / "SKILL.md").read_bytes() != (custom / "SKILL.md").read_bytes()
+                assert context["motion"]["present"] == (task["request"] in ("use the footage", "bind the tail", "hard cut"))
                 # Refining an unrendered continuation uses the same clock as refining it with footage.
                 assert (context["motion"]["context_length"], context["motion"]["audio_context_length"]) == (39, 56)
                 if context["motion"]["present"]:
@@ -347,6 +409,8 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     replacement.update(
                         seconds=9, bindings=[{"asset_id": preview, "role": "image"}], prompt=f"Open <Picture:{preview}> slowly."
                     )
+                if task["request"] == "hard cut":
+                    replacement.update(transition="cut", overlap_frames=0)
                 if task["request"] == "zoom":
                     crop = {"left": 0, "top": 0, "width": 1000, "height": 1000}
                     replacement["bindings"] = [{**replacement["bindings"][0], "crop": crop}]
@@ -367,6 +431,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 if task["request"] == "replace source":
                     Image.new("RGB", (20, 16), "blue").save(root / "replacement.png")
                     (root / "replacement.png").replace(root / "prop.png")
+                del replacement["prompt"], replacement["skill_locked"]
                 return "```json\n" + json.dumps({"version": 1, "segment": replacement, "suggestions": ["Hold on the desk."]}) + "\n```"
 
             # Even invalid single-clip settings cannot select the Director's timing or creative inputs.
@@ -389,6 +454,10 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 }
                 if predecessor is not None:
                     value["director"]["predecessor"] = predecessor
+                headers = {}
+                if retry_once:
+                    value.update(owner=uuid.uuid4().hex, submission_id=uuid.uuid4().hex, options={"agent": "codex"})
+                    headers = {"X-Arisu-Owner": value["owner"]}
                 accepted = await client.post("/arisu/workbench/generate", json=value)
                 assert accepted.status == expected_status, await accepted.text()
                 if expected_status != 202:
@@ -396,7 +465,17 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 pending = await accepted.json()
                 assert pending["prompt_id"] is None
                 for _ in range(250):
-                    result = await (await client.get("/arisu/workbench/jobs/" + pending["id"])).json()
+                    path = "/arisu/workbench/jobs/" + pending["id"]
+                    result = await (await client.get(path, headers=headers)).json()
+                    if result["state"] == "retry_available":
+                        assert retry_once and result["segment_index"] == 2 and not result["draft"]
+                        activity_url = "/arisu/workbench/logs?job=" + pending["id"]
+                        assert (await client.get(activity_url)).status == 404
+                        assert (await (await client.get(activity_url, headers=headers)).json())["lines"]
+                        review = result["review"]
+                        choice = {"revision": review["revision"], "maximum_calls": review["calls"]["maximum"]}
+                        assert (await client.post(path + "/retry", json=choice)).status == 404
+                        assert (await client.post(path + "/retry", headers=headers, json=choice)).status == 200
                     if result["state"] in ("complete", "failed", "cancelled") and not owner.agents.guard.locked():
                         return result
                     await asyncio.sleep(0.04)
@@ -412,11 +491,17 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     "/arisu/workbench/generate", json={"node_id": "w", "workflow": "tab", "prompt": graph, "options": stale_options}
                 )
                 assert invalid_clip.status == 400 and "context length" in (await invalid_clip.json())["error"]
+                document["film"]["director_skill"] = "custom:story"
+                assert "error" in await director_job("plan", "", expected_status=400)
+                document["film"]["director_skill"] = "custom:handwritten"
                 plan["coverage"]["Keep the morning light"] = ["missing"]
                 invalid = await director_job("plan", "")
                 assert invalid["state"] == "failed" and "unknown segment in coverage" in invalid["error"] and not invalid["draft"]
                 plan["coverage"]["Keep the morning light"] = ["arrival", "opening"]
+                retry_once = True
                 result = await director_job("plan", "")
+                retry_once = False
+                assert writes == ["arrival", "opening", "opening"] and result["calls_completed"] == 3
                 assert result["state"] == "complete", result["error"]
                 draft = json.loads(result["draft"])
                 # The same runtime target admits both this short sequence and the longer film below.
@@ -428,17 +513,22 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 # can exceed 7000 characters in total without truncation or refusal.
                 long_prompt = "The camera crosses the quiet room. " * 170
                 plan["segments"] = [
-                    {**segments[i % 2], "id": segments[i]["id"] if i < 2 else f"scene-{i}", "prompt": long_prompt} for i in range(20)
+                    {
+                        **segments[i % 2],
+                        "id": segments[i]["id"] if i < 2 else f"scene-{i}",
+                        "prompt": h3_prompt(long_prompt, references=bool(i % 2)),
+                    }
+                    for i in range(20)
                 ]
                 long_result = await director_job("plan", "")
                 assert long_result["state"] == "complete", long_result["error"]
                 long_draft = json.loads(long_result["draft"])
                 assert [s["seconds"] for s in long_draft["segments"]] == [8, 6] * 10
-                assert all(s["prompt"] == long_prompt for s in long_draft["segments"])
+                assert [s["prompt"] for s in long_draft["segments"]] == [s["prompt"] for s in plan["segments"]]
                 # UTF-8 size, not the sum of prompt character counts, bounds the JSON.
                 # Each prompt remains below 7000 characters, but this film is too large.
                 for segment in plan["segments"]:
-                    segment["prompt"] = "镜头缓慢移动。" * 850
+                    segment["prompt"] = h3_prompt("镜头缓慢移动。" * 850, references=bool(segment["bindings"]))
                 oversized = await director_job("plan", "")
                 assert oversized["state"] == "failed" and "budget" in oversized["error"] and not oversized["draft"]
                 assert not document["segments"]
@@ -451,6 +541,8 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 assert result["director_tail_frames"] is False
                 with_footage = await director_job("refine", "use the footage", receipt)
                 assert with_footage["state"] == "complete" and with_footage["director_tail_frames"] is True, with_footage
+                cut = await director_job("refine", "hard cut", receipt)
+                assert json.loads(cut["draft"])["segment"]["transition"] == "cut"
                 legacy = await director_job("refine", "use the footage", {**receipt, "revision": "0" * 64})
                 assert legacy["state"] == "complete" and legacy["director_tail_frames"] is True, legacy
                 for task, wrong in (
@@ -501,7 +593,11 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 result = await director_job("refine", "replace source")
                 assert result["state"] == "failed" and "asset box" in result["error"] and not result["draft"]
                 assert document == submitted
-                assert calls == ["plan"] * 4 + ["refine"] * 12 and not queued
+                assert calls == ["plan"] * 4 + ["refine"] * 13 and not queued
+            with monkeypatch.context() as local:
+                local.setattr(owner, "execute", real_execute)
+                local.setattr(workbench_routes, "image_roots", lambda *args: {"input": str(root), "output": str(output)})
+                await _direct_profiles(client, owner, local, root)
             # Real operations still refuse concurrent generation immediately.
             owner.agents.guard.acquire()
             try:
@@ -582,3 +678,413 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
         assert any(job.workflow == "cancelled-tab" and job.cancelled.is_set() for job in owner.jobs.values())
 
     asyncio.run(scenario())
+
+
+async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.MonkeyPatch, root: Path):
+    """Exercise two saved connections through the HTTP boundary without a real provider."""
+    patch.setattr(owner.agents, "status", lambda: {"docker": False, "agents": {}})
+    patch.setattr(owner.agents, "require_current_image", lambda *args: pytest.fail("Docker admission on direct job"))
+    base = "/arisu/workbench"
+    token = uuid.uuid4().hex
+    headers = {"X-Arisu-Owner": token}
+    key = "synthetic-private-value"
+    credentials = (key + "-first", key + "-second")
+    received = []
+    cases = []
+    stream_open = asyncio.Event()
+    release_stream = asyncio.Event()
+    segment = {
+        "id": "s1",
+        "intent": "Arrival",
+        "opening": "Red box",
+        "closing": "Lid opens",
+        "transition": "cut",
+        "overlap_frames": 0,
+        "seconds": 10,
+        "bindings": [{"asset_id": "box", "role": "image"}],
+        "skill": "bundled:with-ref",
+        "skill_reason": "Show box.",
+    }
+    document = {
+        "version": 1,
+        "film": {
+            "brief": "Open the box",
+            "director_skill": "custom:handwritten",
+            "min_seconds": 10,
+            "max_seconds": 10,
+            "target_runtime": "1 min",
+        },
+        "assets": [{"id": "box", "kind": "image", "root": "input", "path": "prop.png", "note": "Red prop"}],
+        "segments": [],
+    }
+
+    async def endpoint(request: web.Request) -> web.StreamResponse:
+        streaming = request.path.startswith("/other/")
+        if streaming:
+            assert request.headers["X-Key"] == credentials[1] and "Authorization" not in request.headers
+        else:
+            assert request.headers["Authorization"] == "Bearer " + credentials[0] and "X-Key" not in request.headers
+        if request.method == "GET":
+            assert request.path == "/other/suggest"
+            return web.json_response({"data": [{"id": "fictional-choice"}]})
+        raw = await request.text()
+        assert key not in raw and "prop.png" not in raw and "/inputs/" not in raw
+        data = json.loads(raw)
+        assert request.path == ("/other/chat" if streaming else "/team/v3/respond")
+        assert data["stream"] is streaming and data["model"] == ("second" if streaming else "manual-id")
+        assert ("max_completion_tokens" in data) is streaming and ("max_tokens" in data) is not streaming
+        assert "tools" not in data and "temperature" not in data
+        content = data["messages"][1]["content"]
+        text = "A short test."
+        if len(content) > 1:
+            assert content[1]["image_url"]["url"].startswith("data:image/png;" if streaming else "data:image/webp;")
+            packet = json.loads(content[0]["text"])
+            context = packet["context"]
+            assert context["assets"][0]["attachment_index"] == 1 and context["assets"][0]["note"] == "Red prop"
+            assert all("file" not in row and "name" not in row and "path" not in row for row in context["assets"])
+            assert "get_context" not in content[0]["text"] and "read_skill" not in content[0]["text"]
+            task = context.get("director", {})
+            stage = task.get("task", "prompt")
+            label = task["selected"] if stage == "write" else stage
+            received.append(label)
+            if stage == "plan":
+                rows = [segment] + [{**segment, "id": f"s{i}", "transition": "continuation", "overlap_frames": 22} for i in range(2, 8)]
+                coverage = [{"requirement": "Open", "segment_ids": ["s1"]}] if streaming else {"Open": ["s1"]}
+                text = json.dumps({"version": 1, "outline": "Arrival", "continuity": "Same box", "coverage": coverage, "segments": rows})
+            elif stage == "refine":
+                text = json.dumps({"version": 1, "segment": segment, "suggestions": []})
+            else:
+                assert "response_format" not in data
+                assert all("sequence-director" not in guide["document"] for guide in packet["guides"])
+                action = "Close <Picture:box>." if task.get("original_prompt") else "Hold on the box. 雨"
+                text = "```markdown\n" + h3_prompt(action) + "\n```"
+                if label == "s4" and received.count("s4") == 1:
+                    text = "```text\n" + h3_prompt("An invented <Picture:missing>.") + "\n```"
+                elif label == "s4":
+                    assert context["retry_feedback"] and "missing" not in context["retry_feedback"]
+            if stage in ("plan", "refine"):
+                assert data["response_format"]["type"] == ("json_schema" if streaming else "json_object")
+        mode = cases.pop(0) if cases else ""
+        if mode == "redirect":
+            raise web.HTTPFound("https://forbidden.example.org")
+        if mode.isdigit():
+            return web.Response(status=int(mode), text=key)
+        if mode == "bad-utf8":
+            return web.Response(body=b'{"choices":"\xff"}')
+        if mode == "too-large":
+            return web.Response(body=b" " * (2 * 1024 * 1024 + 1))
+        if mode == "invalid":
+            return web.Response(body=b'{"choices":[],"choices":[]}')
+        usage = {"prompt_tokens": 100, "completion_tokens": 10}
+
+        def answer(finish: Optional[str], body: Dict[str, Any]) -> Dict[str, Any]:
+            return {"choices": [{"index": 0, "finish_reason": finish, "delta" if streaming else "message": body}], "usage": usage}
+
+        image_echo = " data:image/png;base64,ZmFrZQ=="
+        if not streaming:
+            thought = "private-reasoning 雪 " + credentials[0] + image_echo
+            packet = answer(
+                "length" if mode == "truncated" else "stop", {"role": "assistant", "content": text, "reasoning_content": thought}
+            )
+            if mode == "tool":
+                packet["choices"][0]["message"]["tool_calls"] = [{"id": "bad"}]
+            return web.json_response(packet)
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        chunks = (
+            answer(None, {"role": "assistant", "reasoning_content": "private-", "content": None}),
+            answer(None, {"reasoning_content": "reasoning 雪 " + key, "content": text[:6]}),
+            answer(None, {"reasoning_content": credentials[1][len(key) :] + image_echo}),
+            answer(None, {"content": text[6:]}),
+            answer("stop", {}),
+        )
+        for index, chunk in enumerate(chunks):
+            data = ("data: " + json.dumps(chunk, ensure_ascii=False) + "\r\n\r\n").encode()
+            await response.write(data[:23])
+            await response.write(data[23:])
+            if mode == "hold" and index == 1:
+                stream_open.set()
+                await release_stream.wait()
+                return response
+        if mode != "interrupted":
+            await response.write(b"data: [DONE]\n\n")
+        return response
+
+    service = web.Application()
+    service.router.add_route("*", "/{path:.*}", endpoint)
+    async with TestServer(service) as fixture:
+        original = aiohttp.ClientSession.request
+
+        def route(session: Any, method: str, url: Any, **kwargs: Any) -> Any:
+            # Replace only the final network hop. Both real protocol parsers consume socket responses.
+            if isinstance(url, str) and url.startswith("https://"):
+                assert kwargs["allow_redirects"] is False
+                path = url.split(".example.org", 1)[1]
+                assert url == ("https://two.example.org" if path.startswith("/other/") else "https://one.example.org") + path
+                url = fixture.make_url(path)
+            return original(session, method, url, **kwargs)
+
+        patch.setattr(aiohttp.ClientSession, "request", route)
+
+        async def post(path: str, value: Dict[str, Any], status: int = 200) -> Dict[str, Any]:
+            response = await client.post(base + path, json=value, headers=headers)
+            assert response.status == status, (path, await response.text())
+            assert key not in await response.text()
+            return await response.json()
+
+        async def poll(path: str, expected: str) -> Dict[str, Any]:
+            for _ in range(500):
+                response = await client.get(base + path, headers=headers)
+                state = await response.json()
+                assert key not in str(state) and "private-reasoning" not in str(state)
+                if state["state"] == expected:
+                    if expected in ("complete", "cancelled", "failed") and owner.agents.guard.locked():
+                        await asyncio.sleep(0.01)
+                        continue
+                    return state
+                assert state["state"] in ("preparing", "generating", "cancelling"), state
+                await asyncio.sleep(0.01)
+            raise AssertionError(state)
+
+        async def activity(path: str) -> Dict[str, Dict[str, str]]:
+            response = await client.get(base + "/logs", params={"job": path.split("/")[-1]}, headers=headers)
+            assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+            page = await response.json()
+            assert key not in str(page) and "ZmFrZQ" not in str(page)
+            records: Dict[str, Dict[str, str]] = {"analysis": {}, "agent": {}}
+            for line in page["lines"]:
+                if line.startswith("ARISU_ACTIVITY "):
+                    for entry in json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"]:
+                        items = records[entry["kind"]]
+                        identifier = entry["id"]
+                        assert identifier
+                        if entry.get("append"):
+                            items[identifier] += entry["text"]
+                        else:
+                            items[identifier] = entry["text"]
+            return records
+
+        async def approve(path: str, state: Dict[str, Any], action: str = "approve"):
+            review = state["review"]
+            assert not state["draft"] and review["documents"] and review["images"]
+            value = {"revision": review["revision"], "maximum_calls": review["calls"]["maximum"]}
+            response = await client.post(base + path + "/" + action, json=value)
+            assert response.status == 404
+            responses = await asyncio.gather(*(client.post(base + path + "/" + action, json=value, headers=headers) for _ in range(2)))
+            assert sorted(r.status for r in responses) == [200, 409]
+
+        async def start(profile: Dict[str, Any], kind: str = "prompt") -> str:
+            opts = {"agent": "api", "selection_id": profile["id"], "revision": profile["revision"]}
+            value = {"workflow": "direct", "node_id": "w", "options": opts, "submission_id": uuid.uuid4().hex, "owner": token}
+            if kind == "prompt":
+                resources = {
+                    "version": 1,
+                    "keyframes": {"first": None, "last": None},
+                    "references": [{"kind": "image", "id": "box", "root": "input", "path": "prop.png", "muted": False}],
+                }
+                value["prompt"] = {
+                    "w": {"class_type": "ArisuMiniMaxH3PromptWorkbench", "inputs": {"resources": ["r", 0], "finalized_prompt": "keep"}},
+                    "r": {
+                        "class_type": "ArisuMiniMaxH3ResourceStudio",
+                        "inputs": {"aspect_ratio": "16:9 (Widescreen)", "resources_json": json.dumps(resources)},
+                    },
+                }
+                opts.update(source_id="studio", reference_notes={"studio:box:input:prop.png": "Red prop"})
+            else:
+                value["director"] = {"task": kind, "request": "" if kind == "plan" else "Close it."}
+                value["prompt"] = {"w": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(document)}}}
+            await post("/generate", {**value, "options": {**opts, "base_url": "https://forbidden.example.org"}}, 400)
+            pending = await post("/generate", value, 202)
+            assert await post("/generate", value, 202) == pending
+            path = "/jobs/" + pending["id"]
+            assert (await client.get(base + path)).status == 404
+            return path
+
+        assert not (await (await client.get(base + "/status")).json())["profiles"]
+        ambiguous = await client.post(
+            base + "/profiles", data=b'{"secret":"first","secret":"second"}', headers={"Content-Type": "application/json"}
+        )
+        assert ambiguous.status == 400 and "secret" not in await ambiguous.text()
+        created = []
+        for stream in (False, True):
+            profile = {
+                "label": "Studio",
+                "model": "second" if stream else "manual-id",
+                "base_url": "https://two.example.org/other/" if stream else "https://one.example.org/team/v3",
+                "chat_path": "chat" if stream else "respond",
+                "models_path": "suggest" if stream else None,
+                "auth": {"mode": "header", "header": "X-Key"} if stream else {"mode": "bearer"},
+                "capabilities": {
+                    "vision": True,
+                    "max_images": 2 if stream else 10,
+                    "image_types": ["image/png" if stream else "image/webp"],
+                    "max_request_bytes": 1048576,
+                    "context_tokens": 64000,
+                    "max_output_tokens": 8192,
+                },
+                "generation": {
+                    "max_tokens_field": "max_completion_tokens" if stream else "max_tokens",
+                    "output_tokens": 4096,
+                    "stream": stream,
+                    "structured_output": "json_schema" if stream else "json_object",
+                    "timeout_seconds": 10,
+                },
+            }
+            if stream:
+                profile["pricing"] = {"currency": "USD", "input_per_million": "1.00", "output_per_million": "3.00"}
+            for bad in (
+                {"chat_path": "../escape"},
+                {"base_url": "https://127.0.0.1"},
+                {"base_url": "https://name@one.example.org"},
+                {"auth": {"mode": "header", "header": "Host"}},
+                {"auth": {"mode": "bearer", "credential_ref": "fake"}},
+            ):
+                await post("/profiles", {"action": "create", "kind": "api", "profile": {**profile, **bad}}, 400)
+            saved = (await post("/profiles", {"action": "create", "kind": "api", "profile": profile, "secret": credentials[int(stream)]}))[
+                "profile"
+            ]
+            created.append(saved)
+            assert saved["auth"]["configured"] and "credential_ref" not in str(saved)
+            assert key not in (owner.directory / CONFIG_NAME).read_text()
+            ref = {"id": saved["id"], "revision": saved["revision"]}
+            action = {"agent": "api", **ref}
+            if stream:
+                assert (await post("/action", {**action, "action": "models"}))["models"] == ["fictional-choice"]
+            else:
+                await post("/action", {**action, "action": "models"}, 400)
+            await post("/action", {**action, "action": "test"}, 400)
+            assert (await post("/action", {**action, "action": "test", "confirm": True}))["success"]
+            assert not received
+            path = await start(saved)
+            state = await poll(path, "awaiting_approval")
+            review = state["review"]
+            assert state["calls_started"] == 0
+            await post(path + "/approve", {"revision": review["revision"], "maximum_calls": 2}, 400)
+            assert saved["destination"] == review["destination"] and bool(review["estimate"]) == stream
+            preview = base + path + "/preview/" + review["images"][0]["id"]
+            assert (await client.get(preview)).status == 404
+            assert (await client.get(preview, headers={**headers, "Origin": "https://unrelated.example.org"})).status == 403
+            image = await client.get(preview, headers=headers)
+            assert image.status == 200 and image.headers["Cache-Control"] == "no-store"
+            await post(path + "/approve", {"revision": "stale", "maximum_calls": 1}, 409)
+            assert not received
+            await approve(path, state)
+            result = await poll(path, "complete")
+            assert result["draft"] == h3_prompt("Hold on the box. 雨") and received == ["prompt"]
+            records = await activity(path)
+            assert len(records["analysis"]) == 1 and "private-reasoning 雪" in next(iter(records["analysis"].values()))
+            assert list(records["agent"].values()) == ["```markdown\n" + h3_prompt("Hold on the box. 雨") + "\n```"]
+            # Polling shared settings or knowing the job ID must not expose an API transcript.
+            assert not (await (await client.get(base + "/logs")).json())["lines"]
+            for unauthorized in ({}, {"X-Arisu-Owner": uuid.uuid4().hex}):
+                assert (await client.get(base + "/logs", params={"job": result["id"]}, headers=unauthorized)).status == 404
+            assert (
+                await client.get(base + "/logs", params={"job": result["id"]}, headers={**headers, "Origin": "https://foreign.invalid"})
+            ).status == 403
+            assert (await client.get(preview, headers=headers)).status == 404
+            assert result["usage"]["prompt_tokens"] == 100 and ("cost" in result["usage"]) == stream
+
+            path = await start(saved, "plan")
+            planning = await poll(path, "awaiting_approval")
+            assert planning["review"]["calls"]["expected"] == 8
+            assert set(planning["review"]["documents"]) == {"custom:handwritten / SKILL.md", "custom:handwritten / arc.md"}
+            await approve(path, planning)
+            writers = await poll(path, "awaiting_revised_approval")
+            assert all(doc.startswith("bundled:with-ref / ") for doc in writers["review"]["documents"])
+            assert writers["review"]["calls"]["maximum"] == 8 and writers["calls_started"] == 1
+            await approve(path, writers)
+            retry = await poll(path, "retry_available")
+            assert (retry["segment_index"], retry["calls_started"], retry["calls_completed"]) == (4, 5, 4)
+            assert retry["review"]["calls"]["maximum"] == 9
+            await approve(path, retry, "retry")
+            result = await poll(path, "complete")
+            assert result["calls_started"] == 9 and result["calls_completed"] == 8
+            records = await activity(path)
+            assert len(records["analysis"]) == len(records["agent"]) == 9
+            assert received == ["prompt", "plan", "s1", "s2", "s3", "s4", "s4", "s5", "s6", "s7"]
+            draft = json.loads(result["draft"])
+            assert len(draft["segments"]) == 7 and draft["coverage"] == {"Open": ["s1"]}
+            document.update(segments=draft["segments"], selected="s1")
+            path = await start(saved, "refine")
+            await approve(path, await poll(path, "awaiting_approval"))
+            await approve(path, await poll(path, "awaiting_revised_approval"))
+            result = await poll(path, "complete")
+            assert json.loads(result["draft"])["segment"]["prompt"] == h3_prompt("Close <Picture:box>.")
+            assert received[-2:] == ["refine", "s1"]
+            document.update(segments=[], selected="")
+            received.clear()
+
+            for mode in (
+                ("interrupted", "hold")
+                if stream
+                else ("truncated", "invalid", "bad-utf8", "too-large", "redirect", "401", "403", "413", "429", "503", "tool")
+            ):
+                cases.append(mode)
+                path = await start(saved)
+                await approve(path, await poll(path, "awaiting_approval"))
+                try:
+                    if mode == "hold":
+                        await asyncio.wait_for(stream_open.wait(), 5)
+                        for _ in range(100):
+                            records = await activity(path)
+                            if records["agent"]:
+                                break
+                            await asyncio.sleep(0.02)
+                        assert list(records["analysis"].values()) == ["private-reasoning 雪 "]
+                        assert list(records["agent"].values()) == ["```mar"]
+                        assert not (await (await client.get(base + path, headers=headers)).json())["draft"]
+                    else:
+                        retry = await poll(path, "retry_available")
+                        assert retry["uncertain"] and not retry["draft"] and retry["calls_started"] == 1
+                        if mode.isdigit():
+                            assert mode in retry["review"]["reason"]
+                        if mode in ("truncated", "interrupted"):
+                            assert retry["usage"]["completion_tokens"] == 10
+                finally:
+                    await post("/release", {"id": path.rsplit("/", 1)[1]})
+                    if mode == "hold":
+                        release_stream.set()
+                assert not (await poll(path, "cancelled"))["draft"]
+            received.clear()
+
+        # Review expiry and a replaced file both block an unused approval and thumbnail.
+        path = await start(saved)
+        state = await poll(path, "awaiting_approval")
+        review = owner.get(state["id"]).generation
+        with review.lock:
+            review.expires = 0
+            review.lock.notify_all()
+        # The worker observes expiry asynchronously, just like the real five-minute timeout.
+        assert await asyncio.to_thread(owner.agents.guard.acquire, timeout=5)
+        owner.agents.guard.release()
+        expired = await poll(path, "failed")
+        assert not expired["draft"] and expired["calls_started"] == 0
+        path = await start(saved)
+        state = await poll(path, "awaiting_approval")
+        Image.new("RGB", (21, 17), "orange").save(root / "prop.png")
+        preview = base + path + "/preview/" + state["review"]["images"][0]["id"]
+        assert (await client.get(preview, headers=headers)).status == 404
+        await post(path + "/approve", {"revision": state["review"]["revision"], "maximum_calls": 1}, 409)
+        await post("/release", {"id": state["id"]})
+        await poll(path, "cancelled")
+        assert not received
+
+        # Rebinding cannot move an existing key or consume a stale approval.
+        change = {"kind": "api", **ref}
+        duplicate = (await post("/profiles", {**change, "action": "duplicate"}))["profile"]
+        assert duplicate["id"] != saved["id"] and not duplicate["auth"]["configured"]
+        path = await start(saved)
+        state = await poll(path, "awaiting_approval")
+        rebound = (
+            await post("/profiles", {**change, "action": "edit", "profile": {**profile, "base_url": "https://elsewhere.example.org"}})
+        )["profile"]
+        assert not rebound["ready"] and not rebound["auth"]["configured"]
+        await post(path + "/approve", {"revision": state["review"]["revision"], "maximum_calls": 1}, 409)
+        await post("/release", {"id": state["id"]})
+        await poll(path, "cancelled")
+        await post("/profiles", {**change, "action": "delete", "confirm": True}, 409)
+        assert not received
+        for row in (created[0], duplicate, rebound):
+            await post("/profiles", {"kind": "api", "action": "delete", "id": row["id"], "revision": row["revision"], "confirm": True})
+        assert not list(owner.directory.glob(".workbench-key-*"))
+        assert "grok" in read_configuration(owner.directory)["workbench"] and not owner.profiles.public({"models": []})

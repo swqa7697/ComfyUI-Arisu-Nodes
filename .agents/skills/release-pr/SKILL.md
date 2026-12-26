@@ -1,6 +1,6 @@
 ---
 name: release-pr
-description: "Prepare or resume a ComfyUI-Arisu-Nodes release PR from dev or a prepared release branch into main. Review the version plan, verify and repair hosted CI, publish approved metadata and update release notes."
+description: "Prepare or resume a ComfyUI-Arisu-Nodes release PR from dev into main. Review the version plan, verify and repair hosted CI, publish approved metadata and update release notes."
 ---
 
 # Prepare the pack's release PR
@@ -13,28 +13,24 @@ Run from the development checkout with Git and authenticated `gh`. Codex invokes
 including CI repairs. Preserve unrelated changes, including anything already staged.
 Merge, tag, Registry publication and live-install E2E are subsequent maintainer actions.
 
-## Select the source and review the plan
+## Verify the branches and review the plan
 
 1. Follow the [PR procedure](../topic-pr/references/pr.md) for identity, scope
-   and read-only lookup. Target `main` from `dev` for normal release preparation.
-   Honor a requested release source or use the current prepared `release/X.Y.Z`
-   branch for the flow documented in AGENTS.md, starting from up-to-date `main`.
-   Never use an arbitrary checkout or commit on `main`. Verify the head repository
-   and the exact open PR if any.
-2. Fetch the refs, inspect the complete candidate and record both SHAs. For a
-   pushed source set `release_branch` to its verified name.
+   and read-only lookup. The only valid pair is `dev` into `main`. Verify the
+   head repository and the exact open PR if any. Never create a separate
+   release branch or commit on `main`.
+2. Fetch both refs, inspect the complete candidate and record both SHAs.
 
    ```bash
    git fetch origin --prune
    base_sha=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
-   head_sha=$(git rev-parse --verify "refs/remotes/origin/${release_branch}^{commit}")
+   head_sha=$(git rev-parse --verify 'refs/remotes/origin/dev^{commit}')
    git log "${base_sha}..${head_sha}" --no-merges --format='%h %s'
    git diff --stat "${base_sha}...${head_sha}"
    ```
 
-   For a prepared local release branch inspect its starting point, pending files
-   and commits before any push. Keep a missing integration branch visible. Stop
-   on an empty proposal. Only open a PR with a published, nonempty range.
+   Stop if either remote branch is missing or the published range is empty.
+   Before any write, verify the `dev` checkout, pending files and local commits.
 3. Follow the [version review](references/versions.md). **Obtain the user's
    decision on the exact version plan before modifying release files, publishing
    or creating or updating the PR.** Include already prepared and no-bump plans.
@@ -67,8 +63,8 @@ Check current branch rules. The `release` label disables automatic Greptile revi
 where the tracked configuration applies. Verify the actual exclusion and check
 CodeRabbit independently. Process existing feedback even when a review is skipped.
 
-- Diagnose failed steps from the job logs. Reproduce and fix confirmed CI failures
-  on the selected source, preserving assertions and coverage. Use the
+- Diagnose failed steps from the job logs. Reproduce and fix confirmed release
+  CI failures on `dev`, preserving assertions and coverage. Use the
   [project checks and scoped commit procedure](../review-comments-fix/references/engineering.md)
   and a normal repair commit. Do not push ordinary reviewer fixes directly to
   `dev`. When authorized, announce `topic-pr` before using
@@ -88,7 +84,11 @@ CodeRabbit independently. Process existing feedback even when a review is skippe
 Use the exact verified `release arisu_nodes: X.Y.Z` subject for a versioned PR.
 Update the same PR with an English body based on the published diff.
 
-- Version table for `arisu_nodes` on `main` and the release branch, followed by the rationale.
+- Under `## Release overview`, use the table header
+  `| Package | Previous version | New version |`. For `arisu_nodes`, read
+  the previous version from `pyproject.toml` at the verified base SHA and
+  the new version at the verified head SHA. Bold the new version and explain
+  the version choice below the table.
 - Highlights for ComfyUI users and the populated sections from the dated changelog.
 - Affected node IDs and help pages, workflow compatibility and runtime dependency changes.
   Identify any human-only live environment steps from AGENTS.md.
