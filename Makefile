@@ -38,8 +38,8 @@ uninstall: ## Remove .venv, caches, and build outputs (keeps uv.lock)
 clean: ## Remove caches and build outputs (keeps .venv)
 	@bash scripts/clean.sh
 
-build: ## Build wheel + sdist into dist/
-	@uv build
+build: ## Build wheel + sdist into .build/dist/
+	@uv build --out-dir .build/dist
 
 # The web lane: Node's built-in runner, no package.json or node_modules. --import needs
 # the ./ prefix or the path is read as a bare specifier; the glob is quoted so Node,

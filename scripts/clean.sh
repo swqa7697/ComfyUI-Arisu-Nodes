@@ -7,7 +7,7 @@ source scripts/logger.sh
 
 log_info "removing caches and build outputs (keeping .venv)..."
 
-rm -rf dist build .ruff_cache .pytest_cache
+rm -rf dist build .build .ruff_cache .pytest_cache
 find . -type d \( -path './.venv' -o -path './.misc' -o -path './.tmp' \) -prune -o \
     -type d \( -name __pycache__ -o -name '*.egg-info' \) -prune -exec rm -rf {} +
 
