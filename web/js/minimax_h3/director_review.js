@@ -14,14 +14,14 @@ export function applyDraft(doc, draft, submission) {
       const asset = assets.get(asset_id);
       const submitted = submission?.assets?.get(asset_id);
       const needed = `Segment ${segment.id} needs ${submitted?.path ?? asset?.path ?? asset_id}.`;
-      if (!asset) throw new Error(needed + ' Reselect the missing asset in Asset Library or undo its removal.');
-      if (asset.muted) throw new Error(needed + ' Unmute the asset in Asset Library to apply this draft.');
+      if (!asset) throw new Error(`${needed} Reselect the missing asset in Asset Library or undo its removal.`);
+      if (asset.muted) throw new Error(`${needed} Unmute the asset in Asset Library to apply this draft.`);
       if (asset.kind !== bindingKind(role))
         throw new Error(
-          needed + ` The ${role} role requires a file of type ${bindingKind(role)}. Restore the source or generate a new draft.`,
+          `${needed} The ${role} role requires a file of type ${bindingKind(role)}. Restore the source or generate a new draft.`,
         );
       if (submitted && (asset.root !== submitted.root || asset.path !== submitted.path))
-        throw new Error(needed + ' Its source has changed. Restore the submitted source or generate a new draft.');
+        throw new Error(`${needed} Its source has changed. Restore the submitted source or generate a new draft.`);
     }
     if (!segment.prompt.includes('<')) continue;
     const tags = orderedTags(doc, segment, assets);
@@ -126,7 +126,7 @@ export function openDirectorReview(run, read, apply) {
             grid(
               section('Film Outline', data.outline),
               section('Continuity', data.continuity),
-              section('Estimated Runtime', runtime + (doc.film.target_runtime ? ' · Target ' + doc.film.target_runtime : '')),
+              section('Estimated Runtime', doc.film.target_runtime ? `${runtime} · Target ${doc.film.target_runtime}` : runtime),
             ),
           );
           if (run.directorSubmission?.brief)
@@ -137,7 +137,7 @@ export function openDirectorReview(run, read, apply) {
               ]),
             );
           const coverage = Object.entries(data.coverage).map(([req, ids]) =>
-            section(req, ids.length ? ids.map((id) => 'Segment ' + (segments.findIndex((s) => s.id === id) + 1)).join(', ') : 'Uncovered'),
+            section(req, ids.length ? ids.map((id) => `Segment ${segments.findIndex((s) => s.id === id) + 1}`).join(', ') : 'Uncovered'),
           );
           if (coverage.length) children.push(el('section', {}, [el('h3', { textContent: 'Story Coverage' }), grid(...coverage)]));
         } else if (run.directorSubmission?.request) {
@@ -148,16 +148,11 @@ export function openDirectorReview(run, read, apply) {
         for (const segment of segments) {
           const old = doc.segments.find((item) => item.id === segment.id);
           const position = (data.segments ?? doc.segments).findIndex((item) => item.id === segment.id);
+          const prefix = position >= 0 ? `${position + 1}. ` : '';
+          const duration = secondsLabel(timing(doc.film, segment.seconds) ?? 0);
           children.push(
             el('details', { open: segments.length === 1 }, [
-              el('summary', {
-                textContent:
-                  (position >= 0 ? position + 1 + '. ' : '') +
-                  segment.intent +
-                  ' · ' +
-                  secondsLabel(timing(doc.film, segment.seconds) ?? 0) +
-                  ' generated',
-              }),
+              el('summary', { textContent: `${prefix}${segment.intent} · ${duration} generated` }),
               el('div', { className: 'review-grid prompts' }, [
                 ...(old ? [section('Current Prompt', old.prompt)] : []),
                 section('Proposed Prompt', segment.prompt),
@@ -165,12 +160,12 @@ export function openDirectorReview(run, read, apply) {
               el('div', { className: 'review-grid shot-info' }, [
                 section(
                   'Transition',
-                  segment.transition === 'cut' ? 'Hard cut' : 'Continuation · ' + segment.overlap_frames + ' overlap frames',
+                  segment.transition === 'cut' ? 'Hard cut' : `Continuation · ${segment.overlap_frames} overlap frames`,
                 ),
                 section('Opening', segment.opening),
                 section('Closing', segment.closing),
-                section('Bindings', segment.bindings.map((b) => b.role + ' · ' + b.asset_id).join('\n') || 'None'),
-                section('Writing Skill', segment.skill + ' · ' + segment.skill_reason),
+                section('Bindings', segment.bindings.map((b) => `${b.role} · ${b.asset_id}`).join('\n') || 'None'),
+                section('Writing Skill', `${segment.skill} · ${segment.skill_reason}`),
               ]),
             ]),
           );

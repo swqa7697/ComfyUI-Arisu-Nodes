@@ -8,6 +8,7 @@ import shutil
 import threading
 import uuid
 from copy import deepcopy
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
@@ -76,7 +77,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 ({"Content-Type": "text/plain"}, "{}", 415),
                 ({"Content-Type": "application/json", "Origin": "https://foreign.invalid"}, "{}", 403),
                 ({"Content-Type": "application/json"}, "{", 400),
-                ({"Content-Type": "application/json"}, " " * (1024 * 1024 + 1), 413),
+                ({"Content-Type": "application/json"}, BytesIO(b" " * (1024 * 1024 + 1)), 413),
             ):
                 response = await client.post("/arisu/workbench/action", data=data, headers=headers)
                 assert response.status == code

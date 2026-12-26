@@ -64,9 +64,9 @@ export function readDocument(text) {
   // Match the host migration. Keep the original text and strip legacy keys so subsequent reads are idempotent.
   film.brief = [
     film.brief,
-    requirements.length && 'Required story elements:\n' + requirements.join('\n'),
-    triggers && 'Trigger words:\n' + triggers,
-    continuity && 'Continuity:\n' + continuity,
+    requirements.length && `Required story elements:\n${requirements.join('\n')}`,
+    triggers && `Trigger words:\n${triggers}`,
+    continuity && `Continuity:\n${continuity}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -158,10 +158,10 @@ export function stableTags(doc, segment, prompt) {
   const ordered = orderedTags(doc, segment);
   return prompt.replace(/<(Picture|Video|Audio)\s+(\d+)>/g, (tag, kind, n) => {
     const binding = ordered[kind][Number(n) - 1];
-    return binding ? '<' + kind + ':' + binding.asset_id + '>' : tag;
+    return binding ? `<${kind}:${binding.asset_id}>` : tag;
   });
 }
 
 export function secondsLabel(frames) {
-  return Number((frames / 24).toFixed(2)) + ' s';
+  return `${Number((frames / 24).toFixed(2))} s`;
 }

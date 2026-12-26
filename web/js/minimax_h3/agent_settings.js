@@ -449,7 +449,7 @@ export function agentPicker(status, kind, id, nativeChoice, selectAgent) {
     choices.push({
       ...model,
       kind: 'native',
-      label: 'Installed · ' + model.label,
+      label: `Installed · ${model.label}`,
       direct: true,
       ready: !status.native.reason,
       error: status.native.reason,
@@ -457,7 +457,7 @@ export function agentPicker(status, kind, id, nativeChoice, selectAgent) {
   const current = choices.find((item) => item.kind === kind && item.id === id) ?? {
     kind,
     id,
-    label: 'Unavailable · ' + (id || kind),
+    label: `Unavailable · ${id || kind}`,
     ready: false,
     error: kind === 'api' && !id ? 'Choose an API profile.' : 'Select an available agent or model.',
   };
@@ -466,7 +466,7 @@ export function agentPicker(status, kind, id, nativeChoice, selectAgent) {
     current.ready = false;
     current.error = 'Installed model changed. Choose it again in Local Models.';
   }
-  const key = (item) => (item.id ? item.kind + ':' + item.id : item.kind);
+  const key = (item) => (item.id ? `${item.kind}:${item.id}` : item.kind);
   const picker = el('select', { ariaLabel: 'Agent', title: current.label }, [
     ...choices.map((item) => el('option', { value: key(item), textContent: item.label })),
     el('option', { value: 'manage-api', textContent: 'API Profiles…' }),

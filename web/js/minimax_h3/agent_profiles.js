@@ -61,7 +61,7 @@ function readNumber(control) {
 }
 function priceText(pricing) {
   return pricing
-    ? `${pricing.currency} per million tokens · input ${pricing.input_per_million} · output ${pricing.output_per_million}${pricing.effective_date ? ' · ' + pricing.effective_date : ''}`
+    ? `${pricing.currency} per million tokens · input ${pricing.input_per_million} · output ${pricing.output_per_million}${pricing.effective_date ? ` · ${pricing.effective_date}` : ''}`
     : 'Cost unavailable';
 }
 
@@ -103,10 +103,10 @@ function connectionForm(saved, fetchModels) {
         fetch.disabled = false;
       }
     });
-    discovery.append(actions(fetch, note('Saved URL · ' + joinPath(saved.base_url, saved.models_path))), choices);
+    discovery.append(actions(fetch, note(`Saved URL · ${joinPath(saved.base_url, saved.models_path)}`)), choices);
   }
   function update() {
-    destination.textContent = base.value ? 'Chat destination · ' + joinPath(base.value, chat.value) : 'Enter an HTTPS base URL.';
+    destination.textContent = base.value ? `Chat destination · ${joinPath(base.value, chat.value)}` : 'Enter an HTTPS base URL.';
     const changed =
       base.value !== saved.base_url ||
       chat.value !== saved.chat_path ||
@@ -236,7 +236,7 @@ function connectionForm(saved, fetchModels) {
 }
 
 function joinPath(base, path) {
-  return base.replace(/\/$/, '') + '/' + path;
+  return `${base.replace(/\/$/, '')}/${path}`;
 }
 
 function nativeForm(saved, native) {
@@ -278,8 +278,8 @@ function nativeForm(saved, native) {
 }
 
 export function profilesPanel(kind, status, { request, refresh, choose, selection }) {
-  const panel = el('section', { id: 'arisu-agent-' + kind, role: 'tabpanel', className: 'catalog' });
-  panel.setAttribute('aria-labelledby', 'arisu-tab-' + kind);
+  const panel = el('section', { id: `arisu-agent-${kind}`, role: 'tabpanel', className: 'catalog' });
+  panel.setAttribute('aria-labelledby', `arisu-tab-${kind}`);
   const api = kind === 'api';
   const rows = (status.profiles ?? []).filter((item) => item.kind === kind);
   const message = note('');
@@ -314,7 +314,7 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
   function confirm(saved, remove) {
     const id = saved.id;
     show(
-      title((remove ? 'Delete ' : 'Test ') + saved.label + '?'),
+      title(`${remove ? 'Delete' : 'Test'} ${saved.label}?`),
       note(
         remove
           ? 'Workflows that use this profile will require a new selection. ' +
@@ -326,7 +326,7 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
               saved.model +
               '? This call may incur charges. ' +
               priceText(saved.pricing)
-            : 'Queue a synthetic text request on this ComfyUI server using ' + saved.model + '?',
+            : `Queue a synthetic text request on this ComfyUI server using ${saved.model}?`,
       ),
       actions(
         button('Cancel', list),
@@ -446,12 +446,12 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
         return el('article', {}, [note(saved.error || 'Profile unavailable.', 'error')]);
       return el('article', {}, [
         el('div', {}, [
-          el('strong', { textContent: saved.label + ' · ' + saved.model }),
+          el('strong', { textContent: `${saved.label} · ${saved.model}` }),
           ...(api
             ? [
                 note(saved.destination, 'address'),
                 note(
-                  `${limits.context_tokens} context · ${limits.max_output_tokens} output · ${limits.max_request_bytes} bytes · ${limits.vision ? limits.max_images + ' images' : 'Text only'}`,
+                  `${limits.context_tokens} context · ${limits.max_output_tokens} output · ${limits.max_request_bytes} bytes · ${limits.vision ? `${limits.max_images} images` : 'Text only'}`,
                 ),
                 note(
                   priceText(saved.pricing) +

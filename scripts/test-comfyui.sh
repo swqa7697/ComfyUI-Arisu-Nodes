@@ -22,6 +22,10 @@ fi
 # __pycache__ files behind under the ComfyUI install.
 export COMFYUI_PATH PYTHONDONTWRITEBYTECODE=1
 
+# Use pytest's built-ins and our conftests. Plugins from the host environment
+# can depend on pytest internals that differ from the ephemeral runner's.
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+
 # --no-project: leave this project's .venv alone. --python plus --with layer an
 # ephemeral pytest on top of ComfyUI's site-packages without installing into it.
 exec uv run --no-project --python "$COMFY_PY" --with pytest pytest -m comfyui "$@"

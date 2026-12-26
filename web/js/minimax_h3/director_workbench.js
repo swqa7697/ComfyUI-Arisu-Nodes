@@ -186,7 +186,7 @@ function skillChoices(state, current) {
   return [
     ['', 'Automatic'],
     ...catalog.map((s) => [s.id, s.name]),
-    ...(current && !catalog.some((s) => s.id === current) ? [[current, current + ' (unavailable)']] : []),
+    ...(current && !catalog.some((s) => s.id === current) ? [[current, `${current} (unavailable)`]] : []),
   ];
 }
 function hasInstructions(input, message) {
@@ -250,7 +250,7 @@ function generationRange(ui, film) {
     const input = el('input', { type: 'range', min: '5', max: '15', step: '0.1', value, ariaLabel: name });
     const display = label('');
     const show = () => {
-      display.textContent = input.value + ' s';
+      display.textContent = `${input.value} s`;
       input.setAttribute('aria-valuetext', display.textContent);
     };
     show();
@@ -292,10 +292,10 @@ function filmView(ui, doc) {
   const minutes = runtimeMinutes(f.target_runtime);
   const legacyTarget =
     f.target_runtime && minutes === ''
-      ? row([meta('Saved target: ' + f.target_runtime), ui.button('Clear target', () => saveTarget(null))])
+      ? row([meta(`Saved target: ${f.target_runtime}`), ui.button('Clear target', () => saveTarget(null))])
       : null;
   const saveTarget = (value) => {
-    update('target_runtime')(value === null ? '' : value + ' min');
+    update('target_runtime')(value === null ? '' : `${value} min`);
     legacyTarget?.remove();
   };
   return [
@@ -341,7 +341,8 @@ function filmView(ui, doc) {
             el('p', { textContent: doc.continuity }),
             ...Object.entries(doc.coverage).map(([requirement, ids]) => {
               const segments = doc.segments.flatMap((segment, i) => (ids.includes(segment.id) ? [i + 1] : []));
-              return el('p', { textContent: requirement + ' — ' + (segments.length ? 'Segment ' + segments.join(', ') : 'Uncovered') });
+              const coverage = segments.length ? `Segment ${segments.join(', ')}` : 'Uncovered';
+              return el('p', { textContent: `${requirement} — ${coverage}` });
             }),
           ]),
         ]
@@ -865,12 +866,8 @@ function sequenceView(ui, doc, times) {
     button.append(
       text('span', number, 'index'),
       text('span', intent, 'intent'),
-      text('small', secondsLabel(t.start) + ' – ' + secondsLabel(t.end), 'card-time'),
-      text(
-        'small',
-        (seg.transition === 'continuation' ? 'Continuation' : 'Hard cut') + ' · ' + seg.bindings.length + ' assets',
-        'card-detail',
-      ),
+      text('small', `${secondsLabel(t.start)} – ${secondsLabel(t.end)}`, 'card-time'),
+      text('small', `${seg.transition === 'continuation' ? 'Continuation' : 'Hard cut'} · ${seg.bindings.length} assets`, 'card-detail'),
     );
     const edit = ui.button('Edit', () => {
       selectSegment();
@@ -973,14 +970,14 @@ function render(node) {
   const listTop = body.querySelector('.timeline')?.scrollTop ?? 0;
   const timelinePane = sequenceView(ui, doc, times);
   const status = label(run.status ?? '');
-  const elapsed = label(run.elapsedMs != null ? ' · ' + generationTime(run) : '');
+  const elapsed = label(run.elapsedMs != null ? ` · ${generationTime(run)}` : '');
   state.statusElement = status;
   state.timeElement = elapsed;
   const summary = [
     String(doc.film.aspect_ratio).split(' ')[0],
     doc.segments.length + (doc.segments.length === 1 ? ' segment' : ' segments'),
-    ...(times.length ? [secondsLabel(times.at(-1).end) + ' estimated'] : []),
-    ...(doc.film.target_runtime ? ['Target ' + doc.film.target_runtime] : []),
+    ...(times.length ? [`${secondsLabel(times.at(-1).end)} estimated`] : []),
+    ...(doc.film.target_runtime ? [`Target ${doc.film.target_runtime}`] : []),
   ];
   const library = launcher(ui, LIBRARY);
   library.ariaLabel = LIBRARY;
@@ -995,7 +992,7 @@ function render(node) {
         : []),
     status,
     elapsed,
-    ...(message ? [label(' ' + message)] : []),
+    ...(message ? [label(` ${message}`)] : []),
   ]);
   const reviewButton = ui.button('Review Draft', () => review(ui), !run.started && !run.running && !run.hasOutput);
   if (run.hasOutput) reviewButton.className = 'review';

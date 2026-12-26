@@ -1,5 +1,6 @@
 SHELL := /bin/bash
-.SHELLFLAGS := -euo pipefail -c
+# SSH can make noninteractive Bash read startup files that assume PS1 is set.
+.SHELLFLAGS := --norc -euo pipefail -c
 .DEFAULT_GOAL := help
 .PHONY: browser-install test-browser inspect-browser help install uninstall clean build test test-unit test-web test-comfyui test-count comfyui-path lint format tidy upgrade bump-major bump-minor bump-patch release-commit tag
 

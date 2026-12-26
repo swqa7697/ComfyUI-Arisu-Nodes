@@ -16,6 +16,7 @@ imports ``comfy.model_management``.
 from __future__ import annotations
 
 import importlib.util
+import warnings
 
 # fnmatch "*" spans "/", so the second pattern covers per-family subdirectories.
 collect_ignore_glob = [] if importlib.util.find_spec("comfy_api") else ["test_*.py", "*/test_*.py"]
@@ -24,7 +25,17 @@ collect_ignore_glob = [] if importlib.util.find_spec("comfy_api") else ["test_*.
 # importable with neither ComfyUI nor torch installed.
 if importlib.util.find_spec("comfy_api"):
     import comfy.cli_args
-    import torch
+
+    # The host's deprecated pynvml redirector warns even when torch imports
+    # the module supplied by nvidia-ml-py. Keep all other warnings visible.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"The pynvml package is deprecated\. Please install nvidia-ml-py instead\.",
+            category=FutureWarning,
+            module=r"^torch\.cuda$",
+        )
+        import torch
 
     # ComfyUI reads CPU mode only from ``--cpu``, and ``comfy.options.args_parsing``
     # is False outside ``main.py``, so ``cli_args`` parses an empty argv and ``args.cpu``

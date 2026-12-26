@@ -53,9 +53,9 @@ function estimateText(estimate, local) {
   if (local) return 'Local generation · No remote inference fee';
   if (!estimate) return 'Cost unavailable';
   const { currency, amount, pricing, lower_amount } = estimate;
-  const range = lower_amount != null && lower_amount !== amount ? lower_amount + '–' + amount : amount;
+  const range = lower_amount != null && lower_amount !== amount ? `${lower_amount}–${amount}` : amount;
   const rates = pricing
-    ? `Rates per million tokens · ${pricing.input_per_million} input · ${pricing.output_per_million} output${pricing.effective_date ? ' · ' + pricing.effective_date : ''}`
+    ? `Rates per million tokens · ${pricing.input_per_million} input · ${pricing.output_per_million} output${pricing.effective_date ? ` · ${pricing.effective_date}` : ''}`
     : '';
   return [`Estimated cost · ${currency} ${range}`, rates, 'Estimates are approximate. The call limit does not guarantee a price.']
     .filter(Boolean)
@@ -70,7 +70,7 @@ function previews(images, job, owner, dialog) {
     const label = [
       `${index + 1}. ${image.role.replaceAll('_', ' ')}`,
       image.resource_id !== image.role && image.resource_id,
-      Number.isFinite(image.timestamp) && Number(image.timestamp.toFixed(3)) + ' s',
+      Number.isFinite(image.timestamp) && `${Number(image.timestamp.toFixed(3))} s`,
     ]
       .filter(Boolean)
       .join(' · ');
@@ -165,10 +165,8 @@ export function reviewDelivery(run, cancel) {
   const positions = new Map(images.map((item, index) => [item.id, index + 1]));
   const segments = (review.segments ?? []).map((item) => {
     const delivery = (item.images ?? []).map((id) => positions.get(id)).join(', ');
-    return text(
-      'li',
-      `${item.id} · ${item.skill} · ${item.selected} of ${item.prepared} images` + (delivery ? ' · Order ' + delivery : ''),
-    );
+    const summary = `${item.id} · ${item.skill} · ${item.selected} of ${item.prepared} images`;
+    return text('li', delivery ? `${summary} · Order ${delivery}` : summary);
   });
   const omitted = review.prepared - images.length;
   const count = `${images.length} of ${review.prepared} images · ${review.max_images} slots per call`;
