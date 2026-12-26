@@ -33,6 +33,14 @@ _STAGES = {
     "refine": "Revise only the selected segment, preserving its ID and neighbors. Give any neighboring suggestions separately.",
     "write": "Write only the selected segment's full H3 prompt, using its fixed bindings, previous ending and next opening. Never change the approved design.",
 }
+_API_WRITER_FORMAT = """For a permitted request, return the entire prompt in exactly one nonempty code block.
+The first line must contain exactly three backticks immediately followed by the literal word text.
+The last line must contain exactly three backticks. Do not nest blocks or add anything outside the block.
+Follow the selected writer's format inside the block. Keep both delimiter lines even if the guide omits them.
+Example of the wrapping only. Replace the sample sentence with the full prompt for this clip.
+```text
+The camera slowly follows a paper boat as it drifts under a bridge.
+```"""
 _TOOL = re.compile(r"\b(?:get_context|read_skill|MCP|shell|browse the web)\b", re.IGNORECASE)
 _DOCUMENT_PATH = r"[\w./-]+\.(?:md|txt)"
 _REFERENCE = re.compile(
@@ -247,7 +255,9 @@ def compile_request(job: Any, stage: str, context: Dict[str, Any], schema: Optio
     system = _POLICY + "\n" + _STAGES[stage]
     if stage != "prompt":
         system += " Use stable library IDs in Director tags. Respect all locks and use only supplied writer IDs."
-    if schema is None:
+    if schema is None and job.options["agent"] == "api":
+        system += "\n" + _API_WRITER_FORMAT
+    elif schema is None:
         system += " Return one nonempty markdown, text or unlabeled fence. No nested fences."
     else:
         mode = profile["generation"].get("structured_output", "fenced_json")
