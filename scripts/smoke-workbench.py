@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from PIL import Image
 
@@ -114,6 +114,13 @@ class SmokeAgents(DockerAgents):
 
     def volume(self, agent: str) -> str:
         return self.borrowed.get(agent, super().volume(agent))
+
+    def log(self, text: str, *, namespace: Optional[str] = None) -> int:
+        """Show progress while preserving the activity namespace and byte charge."""
+        size = super().log(text, namespace=namespace)
+        if not text.startswith("ARISU_AUDIT"):
+            print(text, flush=True)
+        return size
 
 
 def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
@@ -222,15 +229,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix="smoke-", dir=scratch) as temporary:
         directory = Path(temporary)
         agents = SmokeAgents(directory / "user", borrowed)
-        original_log = agents.log
-
-        def progress(value: str) -> int:
-            size = original_log(value)
-            if not str(value).startswith("ARISU_AUDIT"):
-                print(str(value), flush=True)
-            return size
-
-        agents.log = progress
         try:
             for agent in providers:
                 volume = agents.volume(agent)
