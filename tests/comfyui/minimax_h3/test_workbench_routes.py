@@ -851,6 +851,11 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             return web.json_response(packet)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
+        if mode == "keepalives":
+            # The connection stays live past the test timeout before the first model output.
+            for _ in range(4):
+                await response.write(b": keepalive\n\n")
+                await asyncio.sleep(0.3)
         if stage == "plan":
             # Repeated event metadata alone can exceed 2 MiB before the outline arrives.
             delta = {"object": "chat.completion.chunk", "model": data["model"], **answer(None, {"reasoning_content": "…"})}
@@ -1058,6 +1063,8 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             await post("/action", {**action, "action": "test"}, 400)
             test = {**action, "action": "test", "confirm": True}
             if stream:
+                cases.append("keepalives")
+                await post("/action", test, 400)
                 cases.append("slow")
             result = await post("/action", test)
             assert result["success"] and not result.get("truncated")
