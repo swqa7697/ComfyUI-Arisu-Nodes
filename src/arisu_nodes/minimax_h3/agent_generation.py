@@ -9,6 +9,7 @@ import re
 import threading
 import time
 import uuid
+from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional
 
 from PIL import Image
@@ -76,14 +77,15 @@ class GenerationJob:
     def __init__(self, owner: Any, job: Any):
         self.owner = owner
         self.job = job
-        self.cli = job.options["agent"] in AGENT_IDS
-        self.remote = job.options["agent"] == "api"
+        self.backend = job.options["agent"]
+        self.cross_backend = bool(job.writer and job.writer[0]["agent"] != self.backend)
         self.lock = threading.Condition()
         self.review: Optional[Dict[str, Any]] = None
         self.expires = 0.0
         self.deadline = float("inf")
         self.started = self.completed = self.maximum = self.retries = 0
         self.usage: Dict[str, Any] = {}
+        self.costs: Dict[str, Decimal] = {}
         self.uncertain = False
         self.index = self.count = 0
         self.writers: List[Any] = []
@@ -92,10 +94,37 @@ class GenerationJob:
         self.preview_bytes = 0
         self.preview_cache: Dict[str, bytes] = {}
 
+    @property
+    def cli(self) -> bool:
+        """Whether the active assignment uses a Docker CLI."""
+        return self.backend in AGENT_IDS
+
+    @property
+    def remote(self) -> bool:
+        """Whether the active assignment calls a remote profile."""
+        return self.backend == "api"
+
+    def _effort(self) -> Optional[str]:
+        selection = self.job.selection
+        if self.cli:
+            return selection.get("effort") or None
+        if self.remote:
+            return selection["generation"].get("reasoning_effort")
+        thinking = selection["options"].get("thinking")
+        return None if thinking is None else "on" if thinking else "off"
+
     def public(self) -> Dict[str, Any]:
         """Expose counts and a current proposal, never intermediate drafts."""
         with self.lock:
+            usage = dict(self.usage)
+            if len(self.costs) == 1:
+                currency, cost = next(iter(self.costs.items()))
+                usage.update(currency=currency, cost=format(cost, "f"))
+            elif self.costs:
+                usage["costs"] = {currency: format(cost, "f") for currency, cost in self.costs.items()}
             value = {
+                "backend": self.backend,
+                "cross_backend": self.cross_backend,
                 "phase": self.job.phase,
                 "state": self.job.state,
                 "segment_index": self.index,
@@ -103,7 +132,7 @@ class GenerationJob:
                 "calls_started": self.started,
                 "calls_completed": self.completed,
                 "maximum_calls": self.maximum,
-                "usage": dict(self.usage),
+                "usage": usage,
                 "uncertain": self.uncertain,
             }
             if self.job.cancelled.is_set() and self.job.finished_at is None:
@@ -228,6 +257,7 @@ class GenerationJob:
                 "revision": uuid.uuid4().hex,
                 "destination": destination,
                 "model": selection["model"],
+                "effort": self._effort(),
                 "stage": delivery.request.stage,
                 "documents": list(delivery.documents),
                 "images": delivery.images,
@@ -254,8 +284,17 @@ class GenerationJob:
 
     def prepare_writers(self, contexts: List[Dict[str, Any]]):
         """Disclose the exact approved documents and retained images after outline selection."""
-        self.count = len(contexts)
-        self.job.phase = "write"
+        # The validated outline is final. Keep the original job identity, deadline,
+        # cancellation and owner while switching all later calls to the frozen writer.
+        with self.lock:
+            if self.job.writer:
+                self.job.options, self.job.selection = self.job.writer
+                self.backend = self.job.options["agent"]
+            self.count = len(contexts)
+            self.job.phase = "write"
+        if self.cli and not self.cross_backend:
+            return
+        self._current()
         images = {}
         documents = {}
         segments = []
@@ -265,7 +304,7 @@ class GenerationJob:
         total = 0
         for context in contexts:
             self._check()
-            delivery = compile_request(self.job, "write", context, None)
+            delivery = compile_request(self.job, "write", context, None, cli=self.cli)
             self._body(delivery)
             self.writers.append(delivery.scope())
             self.writer_tokens.append(delivery.tokens)
@@ -291,21 +330,23 @@ class GenerationJob:
         self._wait(
             combined,
             self.started + self.count,
-            "Review the validated sequence and its writers. Token estimates exclude future prose.",
+            "Review the validated sequence and its writers." + ("" if self.cli else " Token estimates exclude future prose."),
             segments=segments,
         )
 
     def _record(self, usage: Optional[Dict[str, int]]):
-        if usage is None:
-            return
         prices = self.job.selection.get("pricing")
         with self.lock:
+            if self.remote and (not prices or usage is None):
+                self.usage["incomplete_cost"] = True
+            if usage is None:
+                return
             for key, value in usage.items():
                 self.usage[key] = self.usage.get(key, 0) + value
             if prices:
-                self.usage.update(
-                    currency=prices["currency"], cost=amount(prices, self.usage["prompt_tokens"], self.usage["completion_tokens"])
-                )
+                currency = prices["currency"]
+                charge = Decimal(amount(prices, usage["prompt_tokens"], usage["completion_tokens"]))
+                self.costs[currency] = self.costs.get(currency, Decimal(0)) + charge
 
     def invoke(
         self,
@@ -328,10 +369,13 @@ class GenerationJob:
             if self.cli:
                 self.maximum = 1
                 job.state = "generating"
+            elif job.writer:
+                # The writer has separate limits and may have a different price or destination.
+                self._wait(delivery, 1, "Review the director call. Writer requests will be reviewed separately.")
             else:
                 self._wait(delivery, _expected(context) if stage == "plan" else 2 if stage == "refine" else 1)
         elif stage == "write":
-            if self.cli:
+            if self.cli and not self.writers:
                 if self.index == 1:
                     self.maximum = self.started + self.count
             elif self.writers[self.index - 1] != delivery.scope():
@@ -349,7 +393,9 @@ class GenerationJob:
                     job.generation_started = time.monotonic()
                     self.deadline = job.generation_started + self.owner.generation_timeout
                 self.started += 1
-            self.owner.agents.log(f"[progress] {stage} · {unit} {self.started} of {self.maximum} · {len(delivery.images)} images")
+            effort = self._effort()
+            role = self.backend + (f" · {effort}" if effort else "")
+            self.owner.agents.log(f"[progress] {stage} · {role} · {unit} {self.started} of {self.maximum} · {len(delivery.images)} images")
             result = None
             try:
                 if self.cli:
@@ -395,7 +441,8 @@ class GenerationJob:
     def generate(self, context: Dict[str, Any]) -> str:
         """Publish only a complete validated result for the submitted snapshot."""
         if self.job.director:
-            draft = director_generation.generate(self.job, context, self.invoke, prepare_writers=None if self.cli else self.prepare_writers)
+            prepare = self.prepare_writers if self.job.writer or not self.cli else None
+            draft = director_generation.generate(self.job, context, self.invoke, prepare_writers=prepare)
         else:
 
             def standalone(text: str, _images: List[Dict[str, Any]]) -> str:

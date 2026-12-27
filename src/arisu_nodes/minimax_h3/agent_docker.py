@@ -69,6 +69,43 @@ def _supports_context_window(agent: str, model: Dict[str, Any], size: Any) -> bo
     return agent == "grok" and type(size) is int and size > 0 and size in model.get("context_windows", [])
 
 
+def _selection(agent: str, model: Dict[str, Any], choice: Dict[str, Any]) -> Dict[str, Any]:
+    """Inherit compatible settings only. Grok context windows belong to a specific model."""
+    efforts = model.get("efforts", [])
+    effort = choice.get("effort")
+    selection = {
+        "model": model["id"],
+        "effort": effort if effort in efforts else "medium" if "medium" in efforts else next(iter(efforts), ""),
+    }
+    window = choice.get("context_window")
+    if choice.get("model") == model["id"] and _supports_context_window(agent, model, window):
+        selection["context_window"] = window
+    return selection
+
+
+def cli_selection(status: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, Any]:
+    """Freeze a ready CLI selection and validate explicit overrides against its discovery result."""
+    agent = options["agent"]
+    provider = status.get("agents", {}).get(agent, {})
+    if not status.get("docker") or not provider.get("ready"):
+        if provider.get("update_required"):
+            raise ValueError(provider["error"])
+        raise ValueError("complete agent setup before generating")
+    choice = provider["selection"].copy()
+    if "model" not in options and "effort" not in options:
+        return choice
+    identifier = options.get("model", choice["model"])
+    model = next((item for item in provider.get("models", []) if item["id"] == identifier), None)
+    if model is None:
+        raise ValueError("Choose an available CLI model.")
+    if "effort" in options:
+        effort = options["effort"]
+        if effort not in BASIC_EFFORTS or effort not in model.get("efforts", []):
+            raise ValueError("Choose a supported reasoning effort for this CLI model.")
+        choice["effort"] = effort
+    return _selection(agent, model, choice)
+
+
 def image_source_digest(agent: str) -> str:
     """Fingerprint the build recipe and the local files it uses for this provider."""
     if agent not in AGENT_IDS:
@@ -255,15 +292,7 @@ class DockerAgents(Operations):
                 model = next((m for m in models if m["id"] == choice.get("model")), None)
                 model = model or next((m for m in models if m.get("default")), None) or next(iter(models), None)
                 if model:
-                    efforts = model.get("efforts", [])
-                    effort = choice.get("effort")
-                    info["selection"] = {
-                        "model": model["id"],
-                        "effort": effort if effort in efforts else "medium" if "medium" in efforts else next(iter(efforts), ""),
-                    }
-                    window = choice.get("context_window")
-                    if choice.get("model") == model["id"] and _supports_context_window(agent, model, window):
-                        info["selection"]["context_window"] = window
+                    info["selection"] = _selection(agent, model, choice)
                 result["agents"][agent] = info
         except (OSError, ValueError, subprocess.SubprocessError):
             result["error"] = "Docker is unavailable to the ComfyUI server."

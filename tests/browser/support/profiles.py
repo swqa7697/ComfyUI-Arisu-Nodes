@@ -25,6 +25,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
         native: Dict[str, Any] = {
             "models": [{"label": "local/writer", "id": "a" * 64, "revision": "a1"}],
             "controls": {
+                "thinking": {"default": False},
                 "type": {"options": ["first", "second"], "default": "first"},
                 "output_tokens": {"min": 1, "max": 8192, "default": 1024, "step": 1},
             },
@@ -33,6 +34,17 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
         operations = Operations()
         approved = 0
         cancelled = False
+
+        def target(options: Dict[str, Any]) -> Dict[str, Any]:
+            if options["agent"] == "api":
+                selected = profiles.resolve(options)
+                return {
+                    "destination": selected["base_url"] + "/" + selected["chat_path"],
+                    "model": selected["model"],
+                    "effort": selected["generation"].get("reasoning_effort"),
+                }
+            model = next(m["label"] for m in native["models"] if m["id"] == options["selection_id"])
+            return {"destination": "Local ComfyUI", "model": model, "effort": options.get("effort", "off")}
 
         def handle(route: Route):
             nonlocal approved, cancelled
@@ -63,21 +75,15 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 server.generation_requests.append(data)
                 options = data["options"]
                 operations.begin_logs(options["agent"], "generate", "synthetic")
-                if options["agent"] == "api":
-                    selected = profiles.resolve(options)
-                    destination = selected["base_url"] + "/" + selected["chat_path"]
-                    model = selected["model"]
-                else:
-                    destination = "Local ComfyUI"
-                    model = next(m["label"] for m in native["models"] if m["id"] == options["selection_id"])
                 stage = data.get("director", {}).get("task", "prompt")
                 count = {"plan": 3, "refine": 2, "prompt": 1}[stage]
+                if options.get("writer"):
+                    count = 1
                 review.update(
                     revision="first",
                     expires_in=300,
                     stage=stage,
-                    destination=destination,
-                    model=model,
+                    **target(options),
                     input_tokens=2300,
                     output_tokens=3000,
                     context_tokens=64000,
@@ -95,6 +101,12 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 route.fulfill(json={"id": "synthetic"})
             elif action.startswith("jobs/synthetic"):
                 assert request.headers["x-arisu-owner"] == server.generation_requests[-1]["owner"]
+                options = server.generation_requests[-1]["options"]
+                writer = options.get("writer", {})
+                if "agent" not in writer:
+                    writer = {**{k: v for k, v in options.items() if k not in ("effort", "writer")}, **writer}
+                backend = writer["agent"] if approved else options["agent"]
+                status = {"backend": backend, "cross_backend": writer["agent"] != options["agent"]}
                 if action.endswith("/approve"):
                     assert data["revision"] == ("writers" if approved else "first")
                     approved += 1
@@ -112,6 +124,8 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         writers = writers[:1]
                     revised = {
                         **review,
+                        **target(writer),
+                        "calls": {"expected": 1 + len(writers), "maximum": 1 + len(writers)},
                         "revision": "writers",
                         "stage": "write",
                         "segments": writers,
@@ -120,6 +134,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     route.fulfill(
                         json={
                             "state": "awaiting_revised_approval",
+                            **status,
                             "review": revised,
                             "phase": "write",
                             "calls_started": 1,
@@ -127,10 +142,10 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         }
                     )
                 elif not approved:
-                    route.fulfill(json={"state": "awaiting_approval", "review": review, "phase": review["stage"]})
+                    route.fulfill(json={**status, "state": "awaiting_approval", "review": review, "phase": review["stage"]})
                 else:
-                    calls = review["calls"]["maximum"]
-                    if server.generation_requests[-1]["options"]["agent"] == "api" and not operations.logs:
+                    calls = {"plan": 3, "refine": 2, "prompt": 1}[review["stage"]]
+                    if backend == "api" and not operations.logs:
                         activity = ApiActivity(operations, "", calls)
                         activity.add("analysis", "Check the boat's direction.")
                         activity.add("agent", server.draft())
@@ -138,6 +153,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     route.fulfill(
                         json={
                             "state": "complete",
+                            **status,
                             "draft": server.draft(),
                             "calls_started": calls,
                             "calls_completed": calls,
@@ -288,17 +304,48 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             assert server.generation_requests[-1]["options"]["native_options"]["type"] == "second"
             delivery.get_by_role("button", name="Cancel job").click()
             expect(panel.locator(".status")).to_contain_text("Generation cancelled")
-            add_node(page, "ArisuMiniMaxH3DirectorWorkbench")
+            film_id = add_node(page, "ArisuMiniMaxH3DirectorWorkbench")
             director = page.locator(".arisu-director")
             director.get_by_role("button", name="Film Setup").click()
-            picker = page.get_by_label("Agent", exact=True)
+            picker = page.get_by_label("Director Agent", exact=True)
             picker.select_option(label="API · Studio 2")
+            writer = page.get_by_label("Writer Agent", exact=True)
+            expect(writer).to_have_value("")
+            plan = page.get_by_role("button", name="Plan the film")
+            writer.select_option("codex")
+            expect(plan).to_be_disabled()
+            writer.select_option(label="API · Studio 1")
+            director_effort = page.get_by_label("Director Reasoning effort")
+            writer_effort = page.get_by_label("Writer Reasoning effort")
+            director_effort.select_option("max")
+            writer_effort.press("End")
+            writer_effort.press("ArrowUp")
+            writer_effort.press("ArrowUp")
+            expect(writer_effort).to_be_focused()
+            expect(writer_effort).to_have_value("high")
+            expect(director_effort).to_have_value("max")
             page.get_by_label("Film Requirements", exact=True).fill("Follow the floating paper boat.")
-            page.get_by_role("button", name="Plan the film").click()
+            screenshot(page, name, "director-dual")
+            viewport = page.viewport_size
+            page.set_viewport_size({"width": 390, "height": 620})
+            page.locator(".arisu-director-dialog .columns + .columns").evaluate("e => e.scrollIntoView({block:'start'})")
+            contained(page, "dialog.arisu-director-dialog")
+            expect(plan).to_be_in_viewport()
+            screenshot(page, name, "director-dual-mobile")
+            page.set_viewport_size(viewport)
+            plan.click()
             expect(delivery).to_contain_text("https://api2.example.org/studio/v2/run")
-            expect(delivery).to_contain_text("3 expected calls")
+            expect(delivery).to_contain_text("Reasoning effort · max")
+            expect(delivery.get_by_label("Call limit")).to_have_value("1")
+            options = server.generation_requests[-1]["options"]
+            assert options["effort"] == "max" and options["writer"]["effort"] == "high"
+            serialized = page.evaluate("id=>JSON.stringify(window.comfyAPI.app.app.graph.getNodeById(id).serialize())", film_id)
+            assert server.generation_requests[-1]["owner"] not in serialized and "example.org" not in serialized
             delivery.get_by_role("button", name="Approve and generate").click()
             expect(delivery).to_contain_text("Order 2, 1")
+            expect(delivery).to_contain_text("https://api1.example.org/studio/v1/chat/completions")
+            expect(delivery).to_contain_text("Reasoning effort · high")
+            expect(delivery).to_contain_text("3 expected calls")
             screenshot(page, name, "revised-approval")
             delivery.get_by_role("button", name="Approve and generate").click()
             expect(director.locator(".status")).to_contain_text("Output ready")
@@ -312,12 +359,18 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             page.keyboard.press("Escape")
             edit_segment(page, "Revise Prompt")
             picker.select_option(label="Installed · new/shared")
+            page.get_by_label("Director Thinking").select_option("on")
+            expect(writer_effort).to_have_value("high")
             page.get_by_label("What should change in segment 1?").fill("Move slowly")
+            screenshot(page, name, "director-dual-revision")
             page.get_by_role("button", name="Refine current segment").click()
             expect(delivery).to_contain_text("new/shared")
-            expect(delivery).to_contain_text("2 expected calls")
+            expect(delivery).to_contain_text("Thinking · on")
+            expect(delivery.get_by_label("Total step limit")).to_have_value("1")
             delivery.get_by_role("button", name="Approve and generate").click()
             expect(delivery).to_contain_text("Segment writers (1)")
+            expect(delivery).to_contain_text("Remote API · manual-1")
+            expect(delivery.get_by_label("Total step limit")).to_have_value("2")
             delivery.get_by_role("button", name="Approve and generate").click()
             expect(director.locator(".status")).to_contain_text("Output ready")
             # Finish the owner's release before tearing down the isolated request handlers.

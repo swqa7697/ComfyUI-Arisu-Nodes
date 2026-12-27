@@ -84,8 +84,7 @@ dialog.arisu-director-dialog[open]{display:flex;flex-direction:column}
 .arisu-director-dialog .field>span,.arisu-director-dialog button{font-weight:400}
 .arisu-director-dialog .film-requirements{align-self:stretch;grid-template-rows:auto 1fr}
 .arisu-director-dialog .film-requirements>span{font-size:13px;font-weight:650;color:var(--fg-color,#eee)}
-.arisu-director-dialog .dialog-foot .field{display:flex;align-items:center;gap:6px}
-.arisu-director-dialog .dialog-foot .field>select{width:auto;max-width:min(250px,58vw)}
+.arisu-director-dialog .columns+.columns{border-top:1px solid var(--edge);padding-top:10px}
 .arisu-director-dialog .library{display:grid;gap:8px}
 .arisu-director-dialog .card{
  --kind:var(--edge);display:grid;gap:10px;padding:10px 12px;background:var(--panel);border:1px solid var(--edge);
@@ -135,7 +134,9 @@ dialog.arisu-director-dialog[open]{display:flex;flex-direction:column}
 .arisu-director-dialog .editor-tabs button{background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:12px 10px;font-weight:550}
 .arisu-director-dialog .editor-tabs button[aria-selected=true]{border-bottom-color:var(--accent);color:var(--accent)}
 .arisu-director-dialog .prompt textarea{height:250px;min-height:150px}
-.arisu-director-dialog .revision-request textarea{height:160px;min-height:100px}
+.arisu-director-dialog .revision-request textarea{height:106px;min-height:100px}
+.arisu-director-dialog.segment-dialog .dialog-body:has(.revision-request){gap:10px;padding-block:14px}
+.arisu-director-dialog .role-options{grid-template-columns:repeat(auto-fit,minmax(min(166px,100%),1fr))}
 .arisu-director-dialog .prompt>span{font-size:13px;font-weight:600;color:var(--ink)}
 .arisu-director-dialog.segment-dialog .columns{gap:24px}
 .arisu-director-dialog.segment-dialog .columns>:nth-child(2){padding-inline-start:24px}

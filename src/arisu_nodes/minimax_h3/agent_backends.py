@@ -22,6 +22,7 @@ from .agent_activity import AgentBusy
 MAX_REQUEST = 64 * 1024 * 1024
 MAX_IMAGES = 2048
 API_FIELDS = {"label", "model", "base_url", "chat_path", "models_path", "auth", "generation", "capabilities", "pricing"}
+API_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 @dataclass(frozen=True)
@@ -180,15 +181,7 @@ def api_profile(value: Any) -> Dict[str, Any]:
         or type(generation.get("stream")) is not bool
     ):
         raise ValueError("Check the token field, streaming and structured output mode.")
-    if "reasoning_effort" in generation and generation["reasoning_effort"] not in (
-        "none",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ):
+    if "reasoning_effort" in generation and generation["reasoning_effort"] not in API_EFFORTS:
         raise ValueError("Choose a supported reasoning effort or use the model default.")
     for key, high in (("temperature", 2), ("top_p", 1)):
         if key in generation and (type(generation[key]) not in (float, int) or not 0 <= generation[key] <= high):
@@ -376,6 +369,21 @@ class Profiles:
 
     def resolve(self, options: Dict[str, Any]) -> Dict[str, Any]:
         """Freeze one exact selection. Never substitute a different model or destination."""
+        selection = self._resolve_profile(options)
+        if "effort" in options:
+            effort = options["effort"]
+            if options["agent"] == "api":
+                if effort not in API_EFFORTS:
+                    raise ValueError("Choose a supported API reasoning effort.")
+                selection["generation"] = {**selection["generation"], "reasoning_effort": effort}
+            else:
+                if effort not in ("on", "off") or type(selection["options"].get("thinking")) is not bool:
+                    raise ValueError("Choose a supported local Thinking setting.")
+                selection["options"] = {**selection["options"], "thinking": effort == "on"}
+        return selection
+
+    def _resolve_profile(self, options: Dict[str, Any]) -> Dict[str, Any]:
+        """Check the submitted revision and settings before applying any role override."""
         kind, identifier, revision = options["agent"], options["selection_id"], options["revision"]
         with self.lock:
             if kind == "native" and re.fullmatch(r"[0-9a-f]{64}", identifier):

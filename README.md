@@ -88,7 +88,9 @@ Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft.
 
 Connect **Director Workbench** to the `prompt`, `video_settings`, and `resources` inputs on **MiniMax H3 Hybrid to Video**. In **Film Setup**, enter the film requirements and choose a duration range for individual segments.
 
-Choose a director and either let the director assign writers or choose a film-wide writing skill. Add reference material to the asset library and click **Plan the film**. The director plans the sequence, then an independent writer drafts each segment in order. For API and local models, approve the outline request, then review the proposed calls for individual segments. Review and apply the completed plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
+Choose an agent for **Director** and **Writer** in [Film Setup](web/docs/ArisuMiniMaxH3DirectorWorkbench/en.md#choose-an-agent-and-review-calls). The writer uses **Same as Director** by default. You can set reasoning effort separately, even with one model. Choose a **Director Skill** and let the director assign writing skills or choose one for the film.
+
+Add reference material to the asset library and click **Plan the film**. The director plans the sequence, then an independent writer drafts each segment in order. For API and local models, approve the outline request, then review the proposed calls for individual segments. Review and apply the completed plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
 
 ### Save and assemble takes
 

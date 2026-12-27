@@ -271,6 +271,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         if (!response.ok) throw new Error('Generation job is unavailable.');
         const job = await response.json();
         if (!current()) return;
+        run.backend = job.backend ?? run.backend;
         run.timingUnavailable = false;
         if (Number.isFinite(job.generation_elapsed_ms) && job.generation_elapsed_ms >= 0) run.elapsedMs = job.generation_elapsed_ms;
         terminal = ['complete', 'failed', 'cancelled'].includes(job.state);

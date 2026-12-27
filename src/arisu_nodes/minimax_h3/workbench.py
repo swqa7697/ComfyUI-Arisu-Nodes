@@ -16,7 +16,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image
 
@@ -25,9 +25,10 @@ from ..worker import worker_command, worker_environment
 from .agent_activity import AgentBusy
 from .agent_backends import Profiles
 from .agent_context import Delivery, hybrid_tags
-from .agent_docker import ASSETS, DockerAgents
+from .agent_docker import ASSETS, DockerAgents, cli_selection
 from .agent_generation import GenerationJob
 from .core import (
+    AGENT_IDS,
     CLIP_FRAME_STEP,
     FPS,
     MOTION_SAMPLE_LIMIT,
@@ -51,6 +52,36 @@ CACHE_LIMIT = 2 * 1024 * 1024 * 1024
 CACHE_TTL = 1800
 PREPARATION_TIMEOUT = 10 * 60
 GENERATION_TIMEOUT = 60 * 60
+
+
+def _role_options(value: Dict[str, Any], skill: str) -> Dict[str, Any]:
+    """Accept only agent selection fields. The film owns all creative inputs."""
+    selection = {"model"} if value.get("agent", "codex") in AGENT_IDS else {"selection_id", "revision", "native_options"}
+    if value.keys() - {"agent", "effort", *selection}:
+        raise ValueError("Unsupported Director option.")
+    base = dict(value)
+    overrides = {key: base.pop(key) for key in ("effort", "model") if key in base}
+    return {**workbench_options({**base, "skill": skill}), **overrides}
+
+
+def _director_roles(value: Any, skill: str) -> List[Dict[str, Any]]:
+    """Share the Director model by default, with independent effort inheritance."""
+    if not isinstance(value, dict):
+        raise TypeError("Invalid Director options.")
+    director = dict(value)
+    writer = director.pop("writer", {})
+    if not isinstance(writer, dict):
+        raise TypeError("Invalid Writer options.")
+    roles = [_role_options(director, skill)]
+    if "agent" not in writer:
+        if writer.keys() - {"effort"}:
+            raise ValueError("Select a Writer agent before choosing a different model.")
+        if not writer and "effort" not in director:
+            return roles
+        director.pop("effort", None)
+        writer = {**director, **writer}
+    roles.append(_role_options(writer, skill))
+    return roles
 
 
 def skill_catalog(directory: Path, *, directors: bool = False) -> Dict[str, Path]:
@@ -101,6 +132,7 @@ class Generation:
     prepared: threading.Event = field(default_factory=threading.Event)
     preparation_done: threading.Event = field(default_factory=threading.Event)
     director: Optional[DirectorTask] = None
+    writer: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
     cpu_context: bool = False
     context_graph: Dict[str, Any] = field(default_factory=dict)
     vae_revision: str = ""
@@ -288,36 +320,23 @@ class Workbench:
         self, node_id: str, workflow: str, options: Any, graph: Dict[str, Any], director: Optional[DirectorTask] = None
     ) -> Generation:
         """Reserve the shared agent guard and issue a fresh preparation capability."""
-        if director and isinstance(options, dict):
-            # All creative inputs, including timing and writing skills, come from the film snapshot.
-            options = {
-                **{k: v for k, v in options.items() if k in ("agent", "selection_id", "revision", "native_options")},
-                "skill": director.document["film"]["director_skill"],
-            }
-        options = workbench_options(options)
+        roles = _director_roles(options, director.document["film"]["director_skill"]) if director else [workbench_options(options)]
+        options = roles[0]
         if options["skill"] not in skill_catalog(self.directory, directors=director is not None):
             if director:
                 raise ValueError("Select an available Director skill in Film Setup.")
             raise ValueError("selected skill is unavailable")
-        direct = options["agent"] in ("native", "api")
-        if direct:
-            selection = self.profiles.resolve(options)
+        cli_agents = {role["agent"] for role in roles if role["agent"] in AGENT_IDS}
         with self.agents.discovery:
-            if not direct:
-                status = self.agents.status()
-                provider = status.get("agents", {}).get(options["agent"], {})
-                if not status.get("docker") or not provider.get("ready"):
-                    if provider.get("update_required"):
-                        raise ValueError(provider["error"])
-                    raise ValueError("complete agent setup before generating")
-                selection = provider["selection"].copy()
+            status = self.agents.status() if cli_agents else {}
+            selections = [cli_selection(status, role) if role["agent"] in AGENT_IDS else self.profiles.resolve(role) for role in roles]
             if not self.agents.guard.acquire(blocking=False):
                 raise AgentBusy("Workbench is busy")
         destination: Optional[Path] = None
         try:
             # A cached Ready response can outlive the image or its local build inputs.
-            if not direct:
-                self.agents.require_current_image(options["agent"])
+            for agent in cli_agents:
+                self.agents.require_current_image(agent)
             self.temp.mkdir(parents=True, exist_ok=True)
             if self.temp.is_symlink():
                 raise ValueError("invalid cache destination")
@@ -333,10 +352,11 @@ class Workbench:
                 node_id,
                 workflow,
                 options,
-                selection,
+                selections[0],
                 destination,
                 graph,
                 director=director,
+                writer=(roles[1], selections[1]) if len(roles) > 1 and roles[1] != options else None,
             )
             job.generation = GenerationJob(self, job)
             if not director:
@@ -628,7 +648,9 @@ class Workbench:
                 # Keep only owner-scoped progress and the validated draft for browser recovery.
                 if job.director and job.director.task == "refine":
                     job.director_tail_frames = bool(job.motion)
-                job.director = job.resources = job.settings = job.motion_source = job.previous_prompt = job.queue_finished = None
+                job.director = job.writer = job.resources = job.settings = job.motion_source = job.previous_prompt = job.queue_finished = (
+                    None
+                )
                 job.motion = []
                 job.graph, job.context_graph, job.roots, job.selection, job.options = {}, {}, {}, {}, {}
             job.finished_at = time.monotonic()

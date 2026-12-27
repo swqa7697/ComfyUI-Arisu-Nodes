@@ -1,6 +1,8 @@
 // Shared connection editor. Only settings actions can send a credential or a destination.
 import { el } from '../common/dom.js';
 
+export const API_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
 export const PROFILE_STYLE = `
 .arisu-agents .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));}
 .arisu-agents .tabs button{min-width:0;overflow-wrap:anywhere;}
@@ -148,11 +150,7 @@ function connectionForm(saved, fetchModels) {
   updateVision();
   const output = numeric('Requested tokens', generation.output_tokens, 1, 262144);
   const tokenField = select('Token parameter', ['max_tokens', 'max_completion_tokens'], generation.max_tokens_field ?? 'max_tokens');
-  const effort = select(
-    'Reasoning effort',
-    [{ id: '', label: 'Model default' }, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-    generation.reasoning_effort ?? '',
-  );
+  const effort = select('Reasoning effort', [{ id: '', label: 'Model default' }, ...API_EFFORTS], generation.reasoning_effort ?? '');
   const structured = select(
     'Structured output',
     [

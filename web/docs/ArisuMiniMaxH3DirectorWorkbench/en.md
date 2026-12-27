@@ -8,11 +8,11 @@ To use a single setting elsewhere, also connect `video_settings` to **MiniMax H3
 
 1. Open **Film Setup** (or **Set up the film** on an empty sequence) to write the **Film Requirements**. Use your own format, including Markdown, for the story, required events, exact words, or continuity instructions. Set the canvas size in megapixels and use the two sliders to choose a generation range within 5–15 seconds per segment. Enter an optional runtime target in minutes, including fractional minutes. The plan can run shorter or longer to give the action and dialogue the time they need.
 2. Open **Asset Library** to add images, videos, or audio and give each asset a note. Mute an asset to keep it in the library and exclude it from planning. Drag an asset by its handle to reorder the library, or focus the handle and press the up or down arrow key. Each asset keeps its notes and segment bindings when moved. Select its thumbnail to edit the default crop or clip. For video, choose whether to include its soundtrack.
-3. In **Film Setup**, choose a **Director Skill** and optionally a **Writing Skill for the Film**. Choose **Plan the film**. The director designs the sequence, continuity, requirement coverage, transitions, bindings and writer assignments. Workbench validates the design and runs a fresh writer for each segment in order. For API or local generation, review the inputs and approve each proposed stage. Planning and refinement each have up to 60 minutes from the first call.
+3. In **Film Setup**, [choose the agents](#choose-an-agent-and-review-calls) for **Director** and **Writer**. Select a **Director Skill** and optionally a **Writing Skill for the Film**. Choose **Plan the film**. The director designs the sequence, continuity, requirement coverage, transitions, bindings and writer assignments. Workbench validates the design and runs a fresh writer for each segment in order. For API or local generation, review the inputs and approve each proposed stage. Planning and refinement each have up to 60 minutes from the first call.
 4. Compare the submitted requirements with the coverage the Director identified, the segments that cover each item, and the estimated runtime. Apply the plan in one edit. To change the whole sequence, edit **Film Requirements** and choose **Replan the film**. Undo restores the previous plan. If a plan exceeds the agent budget, reduce the brief or the requested scope and try again.
 5. A film-wide writing skill applies to all segments except those with a locked choice. Automatic selection records the skill and its reason for each segment.
 
-Each writer uses the selected backend and its own guide. It receives the film brief, outline and continuity, its assigned requirements and media, the previous ending and accepted prompt, and the next opening when available. A writer cannot modify the design or another writer's prompt.
+Each segment uses the film’s **Writer** agent and its assigned writing skill. It receives the film brief, outline and continuity, its assigned requirements and media, the previous ending and accepted prompt, and the next opening when available. A writer cannot modify the design or another writer's prompt.
 
 Administrators can add a director at `user/__arisu_nodes/skills/director/<name>/SKILL.md`. Give instructions for both `director.task` values, `plan` and `refine`. The host supplies the design schema and a catalog of eligible writers. Choose from their IDs and bind prepared assets by `asset_id` and `role`. The host preserves existing crop, clip and soundtrack overrides on retained bindings during revision. Leave the H3 text to the [assigned writer](../ArisuMiniMaxH3PromptWorkbench/en.md#writing-skills).
 
@@ -24,27 +24,35 @@ A film can contain up to 128 segments and 256 library assets. The saved film doc
 
 ## Choose an agent and review calls
 
-Open **Agent settings** to configure a Chat Completions profile, choose an installed local generator or set up Codex or Grok. Both Workbenches share [agent setup and recovery instructions](../ArisuMiniMaxH3PromptWorkbench/en.md#agent-setup). A normal Run uses the selected finalized segment without contacting an agent.
+In **Film Setup**, choose the **Director** agent for planning and revision. Choose the **Writer** agent for the segment prompts. Open **Settings** beside either role to manage [shared agents and profiles](../ArisuMiniMaxH3PromptWorkbench/en.md#agent-setup). A normal Run uses the selected finalized segment without contacting an agent.
+
+- **Same as Director** follows the director’s agent and model. This is the default for new and existing workflows.
+- **Inherit** uses the selected agent’s saved setting for that role. A director override leaves the writer’s effort unchanged. For example, select one API profile for both roles and choose `max` for the director and `high` for the writer if the model supports both.
+- **API** uses the model in the selected profile. Choose a **Reasoning effort** the provider supports. With **Inherit** and a profile set to **Model default**, Workbench omits `reasoning_effort`. The explicit `none` option requests no reasoning.
+- **Codex** and **Grok Build** offer the models and effort levels available to your account. Select the same CLI explicitly in both roles to pick different models. If the saved effort is unavailable for the chosen model, **Inherit** shows the compatible default.
+- **Local Models** offer **Thinking** when the installed text generator exposes that control. Choose **Inherit**, **on** or **off**.
+
+Save the workflow to keep these choices. The same controls in **Revise Prompt** apply to the whole film. Edits affect future jobs and leave shared settings unchanged. Reselect API profiles after importing or duplicating a node.
 
 For API and local generation, check **Review inputs** before approving. An API receives the film context and the listed director documents and media. A local model runs on this ComfyUI server and waits its turn on the queue. Inspect any reduced frame sampling. Render settings and source media stay unchanged.
 
-Planning starts with one outline call. Once Director validates the outline, **Review changes** shows the writers, skills and images for the proposed sequence. Allow one further call per segment. For example, seven segments need eight calls in total on the first attempt. A segment revision takes two calls, one to revise the design and one to rewrite the selected prompt. The **Call limit** covers the whole job. Costs are approximate and depend on the configured rates.
+Planning starts with one outline call. Once Director validates the outline, **Review changes** shows the writers, skills and images for the proposed sequence. Allow one further call per segment. For example, seven segments need eight calls in total on the first attempt. A segment revision takes two calls, one to revise the design and one to rewrite the selected prompt. The **Call limit** counts attempts across the whole job. With separate role settings, the first approval covers the director alone. Check the writer’s model, destination, effort and images before approving the next stage. Each API call uses its profile’s rates. Workbench totals reported costs separately for each currency. Estimates can differ from the final charge.
 
-Codex and Grok start automatically. Workbench launches a separate Docker task for each stage. A CLI task may make multiple model calls. Only a retry or an increase beyond an approved limit requires another decision.
+A Codex or Grok director starts automatically. Writers using the same CLI also start automatically. When the backend changes, review the writer before its first request. **Total step limit** counts each API or local call and each Docker task as one step. A CLI task can make several model calls.
 
 Open **Review Draft → Activity** to follow each API call and retry. Activity shows any reasoning the provider shares. Expand **Agent response** to read the reply. Only validated replies contribute to the film draft.
 
 A review expires after five minutes. **Cancel job** discards work in progress. If a writer fails, **Review retry** lets you authorize an additional attempt at that segment and resume in order. Earlier successful steps stay with the active job. An interrupted remote request may still incur a charge. If the job expires, the selected profile changes or an input file is replaced, generate again. Only a complete, validated draft can be applied. Your current film remains editable throughout.
 
-If Director reports an outdated agent image, open **Agent settings**, select the named provider, and click **Update CLI** before planning or refining a segment.
+If Director reports an outdated agent image, open **Settings** beside the affected role, select the named provider, and click **Update CLI** before planning or refining a segment.
 
 If Grok fails during planning or refinement, open **Generation Results → Activity** and expand **Grok result details**. Check the failure category, HTTP status and recognized error code when available. Workbench hides raw error messages to protect private inputs.
 
 For HTTP 403, check `reason`. A value of `permission` means Workbench could not identify why Grok denied the request. If Grok reports `content_policy`, review the film brief, segment instructions, assets and writing skill. For `subscription` or `model_access`, check whether your plan includes the selected model.
 
-For longer briefs and plans, open **Agent settings → Grok Build → Context window (tokens)**.
+For longer briefs and plans, open **Settings → Grok Build → Context window (tokens)**.
 Keep **Model default** or choose a larger window offered by the selected model.
-This setting applies to both film planning and segment refinement.
+This window applies to roles using the configured Grok model. Other Grok models use their own default window.
 
 ## Review a Segment
 

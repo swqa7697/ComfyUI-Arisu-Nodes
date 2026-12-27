@@ -543,10 +543,17 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     setup = panel.get_by_role("button", name="Film Setup", exact=True)
     # Agent and director choices belong to the workflow, including refresh and undo/redo.
     setup.click()
-    agent = page.get_by_role("combobox", name="Agent", exact=True)
+    agent = page.get_by_role("combobox", name="Director Agent", exact=True)
     director = page.get_by_role("combobox", name="Director Skill", exact=True)
     writer = page.get_by_role("combobox", name="Writing Skill for the Film", exact=True)
+    writer_agent = page.get_by_role("combobox", name="Writer Agent", exact=True)
+    writer_model = page.get_by_role("combobox", name="Writer Model", exact=True)
+    writer_effort = page.get_by_role("combobox", name="Writer Reasoning effort", exact=True)
     expect(agent).to_have_value("codex")
+    expect(writer_agent).to_have_value("")
+    writer_agent.select_option("codex")
+    writer_model.select_option("prose")
+    writer_effort.select_option("high")
     director.select_option("custom:pond")
     expect(writer.locator('option[value="custom:pond"]')).to_have_count(0)
     writer.select_option("custom:boat")
@@ -556,6 +563,9 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     page.reload()
     setup.click()
     expect(agent).to_have_value("grok")
+    expect(writer_agent).to_have_value("codex")
+    expect(writer_model).to_have_value("prose")
+    expect(writer_effort).to_have_value("high")
     expect(director).to_have_value("custom:pond")
     expect(writer).to_have_value("custom:boat")
     page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
@@ -576,6 +586,9 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     setup.click()
     expect(agent).to_have_value("codex")
     agent.select_option("grok")
+    writer_agent.select_option("")
+    expect(writer_model).to_have_count(0)
+    expect(writer_effort).to_have_value("")
     page.keyboard.press("Escape")
     # Manual writing is available before the first plan.
     screenshot(page, name, "director-empty")
@@ -673,12 +686,14 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     expect(film.get_by_role("status")).to_be_hidden()
     brief.click()
     screenshot(page, name, "director-setup")
+    writer_effort.select_option("medium")
     before = len(server.generation_requests)
     plan.click()
     expect(page.locator(".arisu-director .status")).to_contain_text("Output ready to apply")
     assert len(server.generation_requests) == before + 1
     planned = server.generation_requests[-1]
     assert planned["options"]["agent"] == "grok"
+    assert planned["options"]["writer"] == {"effort": "medium"} and "effort" not in planned["options"]
     assert not planned["director"].get("request") and "predecessor" not in planned["director"]
     submitted = json.loads(planned["prompt"][planned["node_id"]]["inputs"]["film_json"])["film"]
     assert submitted["brief"] == requirements and submitted["target_runtime"] == "0.2 min"

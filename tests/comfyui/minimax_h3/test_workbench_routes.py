@@ -9,6 +9,7 @@ import shutil
 import threading
 import uuid
 from copy import deepcopy
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -313,9 +314,12 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             monkeypatch.syspath_prepend(str(ASSETS))
             cli_context = importlib.import_module("contract").context
 
-            def generate_director(agent: str, directory: Path, skill: Path, *_args: Any) -> str:
+            def generate_director(agent: str, directory: Path, skill: Path, selection: Dict[str, Any], *_args: Any) -> str:
                 context = cli_context(directory)
                 task = context["director"]
+                if retry_once:
+                    expected = ("grok", "writer", "low") if task["task"] == "write" else ("codex", "planner", "high")
+                    assert (agent, selection["model"], selection["effort"]) == expected
                 assert context["workbench"] == "director" and "previous_prompt" not in context["motion"]
                 assert context["motion"]["notes"] == context["motion"]["audio_notes"] == ""
                 assert {path.name for path in directory.iterdir()} == {"context.json", *(a["file"] for a in context["assets"])}
@@ -456,7 +460,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     value["director"]["predecessor"] = predecessor
                 headers = {}
                 if retry_once:
-                    value.update(owner=uuid.uuid4().hex, submission_id=uuid.uuid4().hex, options={"agent": "codex"})
+                    value.update(owner=uuid.uuid4().hex, submission_id=uuid.uuid4().hex)
                     headers = {"X-Arisu-Owner": value["owner"]}
                 accepted = await client.post("/arisu/workbench/generate", json=value)
                 assert accepted.status == expected_status, await accepted.text()
@@ -464,11 +468,19 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     return await accepted.json()
                 pending = await accepted.json()
                 assert pending["prompt_id"] is None
+                approved = False
                 for _ in range(250):
                     path = "/arisu/workbench/jobs/" + pending["id"]
                     result = await (await client.get(path, headers=headers)).json()
+                    if result["state"] == "awaiting_revised_approval":
+                        assert retry_once and not writes and result["backend"] == "grok"
+                        review = result["review"]
+                        assert review["model"] == "writer" and review["effort"] == "low"
+                        choice = {"revision": review["revision"], "maximum_calls": 3}
+                        assert (await client.post(path + "/approve", headers=headers, json=choice)).status == 200
+                        approved = True
                     if result["state"] == "retry_available":
-                        assert retry_once and result["segment_index"] == 2 and not result["draft"]
+                        assert retry_once and approved and result["segment_index"] == 2 and not result["draft"]
                         activity_url = "/arisu/workbench/logs?job=" + pending["id"]
                         assert (await client.get(activity_url)).status == 404
                         assert (await (await client.get(activity_url, headers=headers)).json())["lines"]
@@ -498,8 +510,28 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 invalid = await director_job("plan", "")
                 assert invalid["state"] == "failed" and "unknown segment in coverage" in invalid["error"] and not invalid["draft"]
                 plan["coverage"]["Keep the morning light"] = ["arrival", "opening"]
+                for agent, model_id, effort in (("codex", "planner", "high"), ("grok", "writer", "low")):
+                    local.setitem(
+                        status["agents"],
+                        agent,
+                        {
+                            "ready": True,
+                            "selection": {"model": "test", "effort": "medium"},
+                            "models": [{"id": "test", "efforts": ["medium"]}, {"id": model_id, "efforts": [effort]}],
+                        },
+                    )
+                roles = {
+                    "agent": "codex",
+                    "model": "planner",
+                    "effort": "high",
+                    "writer": {"agent": "grok", "model": "writer", "effort": "low"},
+                }
+                assert "error" in await director_job("plan", "", expected_status=400, options=roles)
                 retry_once = True
-                result = await director_job("plan", "")
+                for invalid in ({"model": "missing"}, {"effort": "medium"}):
+                    options = {**roles, "writer": {**roles["writer"], **invalid}}
+                    assert "error" in await director_job("plan", "", expected_status=400, options=options)
+                result = await director_job("plan", "", options=roles)
                 retry_once = False
                 assert writes == ["arrival", "opening", "opening"] and result["calls_completed"] == 3
                 assert result["state"] == "complete", result["error"]
@@ -690,6 +722,7 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
     key = "synthetic-private-value"
     credentials = (key + "-first", key + "-second")
     received = []
+    roles = {}
     cases = []
     stream_open = asyncio.Event()
     release_stream = asyncio.Event()
@@ -734,13 +767,10 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
         assert data["stream"] is streaming and data["model"] == ("second" if streaming else "manual-id")
         assert ("max_completion_tokens" in data) is streaming and ("max_tokens" in data) is not streaming
         assert data["max_completion_tokens" if streaming else "max_tokens"] == 4096
-        if streaming:
-            assert data["reasoning_effort"] == "low"
-        else:
-            assert "reasoning_effort" not in data
         assert "tools" not in data and "temperature" not in data
         content = data["messages"][1]["content"]
         text = "A short test."
+        stage = "test"
         if len(content) > 1:
             assert content[1]["image_url"]["url"].startswith("data:image/png;" if streaming else "data:image/webp;")
             packet = json.loads(content[0]["text"])
@@ -776,6 +806,12 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                     assert context["retry_feedback"] and "missing" not in context["retry_feedback"]
             if stage in ("plan", "refine"):
                 assert data["response_format"]["type"] == ("json_schema" if streaming else "json_object")
+        if stage in roles:
+            assert (data["model"], data["reasoning_effort"]) == roles[stage]
+        elif streaming:
+            assert data["reasoning_effort"] == "low"
+        else:
+            assert "reasoning_effort" not in data
         mode = cases.pop(0) if cases else ""
         if mode == "redirect":
             raise web.HTTPFound("https://forbidden.example.org")
@@ -891,8 +927,12 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             responses = await asyncio.gather(*(client.post(base + path + "/" + action, json=value, headers=headers) for _ in range(2)))
             assert sorted(r.status for r in responses) == [200, 409]
 
-        async def start(profile: Dict[str, Any], kind: str = "prompt") -> str:
-            opts = {"agent": "api", "selection_id": profile["id"], "revision": profile["revision"]}
+        def binding(profile: Dict[str, Any]) -> Dict[str, Any]:
+            return {"agent": "api", "selection_id": profile["id"], "revision": profile["revision"]}
+
+        async def start(profile: Optional[Dict[str, Any]], kind: str = "prompt", **overrides: Any) -> str:
+            opts = binding(profile) if profile else {"agent": "codex"}
+            opts.update(overrides)
             value = {"workflow": "direct", "node_id": "w", "options": opts, "submission_id": uuid.uuid4().hex, "owner": token}
             if kind == "prompt":
                 resources = {
@@ -912,6 +952,15 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 value["director"] = {"task": kind, "request": "" if kind == "plan" else "Close it."}
                 value["prompt"] = {"w": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(document)}}}
             await post("/generate", {**value, "options": {**opts, "base_url": "https://forbidden.example.org"}}, 400)
+            if profile is None:
+                await post("/generate", {k: v for k, v in value.items() if k not in ("owner", "submission_id")}, 400)
+                for bad, status in (
+                    ({"base_url": "https://forbidden.example.org"}, 400),
+                    ({"effort": "off"}, 400),
+                    ({"revision": "old"}, 409),
+                ):
+                    writer = {**opts["writer"], **bad}
+                    await post("/generate", {**value, "options": {**opts, "writer": writer}}, status)
             pending = await post("/generate", value, 202)
             assert await post("/generate", value, 202) == pending
             path = "/jobs/" + pending["id"]
@@ -951,6 +1000,8 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             if stream:
                 profile["generation"]["reasoning_effort"] = "low"
                 profile["pricing"] = {"currency": "USD", "input_per_million": "1.00", "output_per_million": "3.00"}
+            else:
+                manual = profile
             for bad in (
                 {"generation": {**profile["generation"], "reasoning_effort": "unknown"}},
                 {"chat_path": "../escape"},
@@ -1036,7 +1087,13 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             assert len(draft["segments"]) == 7 and draft["coverage"] == {"Open": ["s1"]}
             assert draft["segments"][0]["bindings"] == segment["bindings"]
             document.update(segments=draft["segments"], selected="s1")
-            path = await start(saved, "refine")
+            # The same model can use a writer override or retain its own default effort.
+            roles["refine"] = (saved["model"], "max")
+            if stream:
+                roles["write"] = (saved["model"], "high")
+                path = await start(saved, "refine", effort="max", writer={"effort": "high"})
+            else:
+                path = await start(saved, "refine", effort="max")
             await approve(path, await poll(path, "awaiting_approval"))
             if stream:
                 retry = await poll(path, "retry_available")
@@ -1046,6 +1103,7 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             result = await poll(path, "complete")
             assert json.loads(result["draft"])["segment"]["prompt"] == h3_prompt("Close <Picture:box>.")
             assert received[-2:] == ["refine", "s1"]
+            roles.clear()
             document.update(segments=[], selected="")
             received.clear()
 
@@ -1081,6 +1139,64 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                         release_stream.set()
                 assert not (await poll(path, "cancelled"))["draft"]
             received.clear()
+
+        # Bill each interaction using its own profile, including the rejected writer answer.
+        first = created[0]
+        pricing = {"currency": "USD", "input_per_million": "4", "output_per_million": "10"}
+        edit = {
+            "kind": "api",
+            "action": "edit",
+            "id": first["id"],
+            "revision": first["revision"],
+            "profile": {**manual, "pricing": pricing},
+        }
+        first = created[0] = (await post("/profiles", edit))["profile"]
+        stored = (owner.directory / CONFIG_NAME).read_bytes()
+        roles.update(plan=("manual-id", "max"), write=("second", "high"))
+        path = await start(first, "plan", effort="max", writer={**binding(saved), "effort": "high"})
+        planning = await poll(path, "awaiting_approval")
+        assert planning["review"]["calls"]["maximum"] == 1 and planning["review"]["destination"] == first["destination"]
+        await approve(path, planning)
+        writers = await poll(path, "awaiting_revised_approval")
+        assert received == ["plan"] and writers["review"]["destination"] == saved["destination"]
+        assert writers["review"]["max_images"] == 2 and writers["review"]["effort"] == "high"
+        await approve(path, writers)
+        retry = await poll(path, "retry_available")
+        assert retry["review"]["model"] == saved["model"] and retry["review"]["effort"] == "high"
+        await approve(path, retry, "retry")
+        result = await poll(path, "complete")
+        assert received == ["plan", "s1", "s2", "s3", "s4", "s4", "s5", "s6", "s7"]
+        assert Decimal(result["usage"]["cost"]) == Decimal("0.00154")
+        assert (owner.directory / CONFIG_NAME).read_bytes() == stored
+        document.update(segments=json.loads(result["draft"])["segments"], selected="s1")
+        roles.clear()
+        received.clear()
+
+        # A change of destination needs writer approval in both directions.
+        def cli(_agent: str, directory: Path, *_args: Any) -> str:
+            task = json.loads((directory / "context.json").read_text())["director"]["task"]
+            if task == "refine":
+                return "```json\n" + json.dumps({"version": 1, "segment": segment, "suggestions": []}) + "\n```"
+            assert task == "write"
+            return "```text\n" + h3_prompt("Close <Picture:box>.") + "\n```"
+
+        with patch.context() as mixed:
+            provider = {"ready": True, "selection": {"model": "test", "effort": "low"}}
+            mixed.setattr(owner.agents, "status", lambda: {"docker": True, "agents": {"codex": provider}})
+            mixed.setattr(owner.agents, "require_current_image", lambda _agent: None)
+            mixed.setattr(owner.agents, "generate", cli)
+            for director, writer in ((None, binding(saved)), (first, {"agent": "codex"})):
+                path = await start(director, "refine", writer=writer)
+                if director:
+                    await approve(path, await poll(path, "awaiting_approval"))
+                writers = await poll(path, "awaiting_revised_approval")
+                assert writers["backend"] == writer["agent"] and writers["calls_started"] == 1
+                assert received == (["refine"] if director else [])
+                await approve(path, writers)
+                result = await poll(path, "complete")
+                assert json.loads(result["draft"])["segment"]["prompt"] == h3_prompt("Close <Picture:box>.")
+                assert received == (["refine"] if director else ["s1"])
+                received.clear()
 
         # Review expiry and a replaced file both block an unused approval and thumbnail.
         path = await start(saved)

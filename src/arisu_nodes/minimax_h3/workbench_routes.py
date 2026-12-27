@@ -235,16 +235,19 @@ def register_routes(server: Any, owner: Workbench):
             if not isinstance(node_id, str) or not isinstance(workflow, str) or not 1 <= len(workflow) <= 160:
                 raise ValueError("invalid workflow identity")
             options = value.get("options")
-            direct = isinstance(options, dict) and options.get("agent") in ("native", "api")
-            owned_submission = direct or "owner" in value or "submission_id" in value
+            if not isinstance(options, dict):
+                raise TypeError("Invalid Workbench options.")
+            role_options = not options.keys().isdisjoint({"writer", "model", "effort"})
+            if role_options and "director" not in value:
+                raise ValueError("Role options require Director Workbench.")
+            direct = options.get("agent") in ("native", "api")
+            owned_submission = direct or role_options or "owner" in value or "submission_id" in value
             if owned_submission:
                 token, submission = value.get("owner"), value.get("submission_id")
                 if not all(isinstance(key, str) and re.fullmatch("[A-Za-z0-9_-]{24,160}", key) for key in (token, submission)):
                     raise ValueError("Missing owner or submission ID.")
                 if set(value) - {"owner", "submission_id", "workflow", "client_id", "options", "director", "prompt", "node_id"}:
                     raise ValueError("Unexpected generation field.")
-                if "director" in value and set(options) - {"agent", "selection_id", "native_options", "revision"}:
-                    raise ValueError("Unsupported Director option.")
                 await submissions.acquire()
                 locked = True
                 with owner.lock:
@@ -255,6 +258,9 @@ def register_routes(server: Any, owner: Workbench):
                             return web.json_response({"id": existing.id, "prompt_id": existing.prompt_id}, status=202)
             director = None
             if "director" in value:
+                if not owned_submission:
+                    # Older CLI clients also submitted unrelated single-clip settings.
+                    options = {"agent": options.get("agent", "codex")}
                 skills = await asyncio.to_thread(skill_catalog, owner.directory)
                 director = await asyncio.to_thread(DirectorTask.capture, value["director"], value.get("prompt"), node_id, skills)
                 graph = {}
