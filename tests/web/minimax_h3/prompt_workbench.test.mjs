@@ -746,7 +746,6 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     assert(find(panel(node), ' · Agent time 0:03'));
     assert(!find(panel(node), 'Generate Prompt').disabled);
-    // An API selection does not depend on Docker. Rebuilding a missing profile cannot redirect it.
     const chooseAgent = (value) => {
       const input = find(panel(node), 'Agent');
       input.value = value;
@@ -757,6 +756,21 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       node.arisuRefreshSources();
       await settle();
     };
+    // An installed model ID from a workflow must never select a profile for that model.
+    const installed = { id: 'a'.repeat(64), label: 'writer', revision: 'r1' };
+    const local = { kind: 'native', id: 'local', label: 'Film', model_id: installed.id, revision: 'v1', ready: true };
+    widget(node, 'agent').value = 'native';
+    widget(node, 'selection_id').value = installed.id;
+    currentStatus = { docker: false, native: { models: [installed] }, profiles: [local] };
+    await refresh();
+    assert(find(panel(node), 'Generate Prompt').disabled);
+    chooseAgent('native:local');
+    assert(!find(panel(node), 'Generate Prompt').disabled);
+    currentStatus = { ...currentStatus, profiles: [] };
+    await refresh();
+    assert(find(panel(node), 'Generate Prompt').disabled);
+    assert.equal(widget(node, 'selection_id').value, local.id);
+    // An API selection does not depend on Docker. Rebuilding a missing profile cannot redirect it.
     const profile = { kind: 'api', label: 'Studio', id: 'demo', revision: 'v1', ready: true };
     currentStatus = { docker: false, profiles: [profile] };
     await refresh();

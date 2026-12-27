@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,7 +18,7 @@ from tests.browser.support.harness import ARTIFACTS, DRAFT, WORKBENCH, FixtureSe
 
 
 def inspect_profiles(page: Page, server: FixtureServer, name: str):
-    """Create two independent profiles and exercise approval, revision and local cancellation without Docker."""
+    """Exercise shared API and local profiles, approval, revision and cancellation without Docker."""
     with tempfile.TemporaryDirectory(dir=ARTIFACTS) as scratch:
         directory = Path(scratch)
         (directory / CONFIG_NAME).write_text(CONFIG_TEMPLATE)
@@ -35,16 +36,25 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
         approved = 0
         cancelled = False
 
+        def local_model(identifier: str, options: Dict[str, Any]) -> Dict[str, Any]:
+            model = next(item for item in native["models"] if item["id"] == identifier)
+            return {**model, "model": model["label"], "options": options}
+
+        profiles.native = SimpleNamespace(resolve=local_model, catalog=lambda: native)
+
         def target(options: Dict[str, Any]) -> Dict[str, Any]:
+            selected = profiles.resolve(options)
             if options["agent"] == "api":
-                selected = profiles.resolve(options)
                 return {
                     "destination": selected["base_url"] + "/" + selected["chat_path"],
                     "model": selected["model"],
                     "effort": selected["generation"].get("reasoning_effort"),
                 }
-            model = next(m["label"] for m in native["models"] if m["id"] == options["selection_id"])
-            return {"destination": "Local ComfyUI", "model": model, "effort": options.get("effort", "off")}
+            return {
+                "destination": "Local ComfyUI",
+                "model": selected["model"],
+                "effort": "on" if selected["options"]["thinking"] else "off",
+            }
 
         def handle(route: Route):
             nonlocal approved, cancelled
@@ -59,6 +69,11 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             elif action == "action":
                 if data["action"] == "test":
                     assert data["confirm"]
+                    if data["agent"] == "native":
+                        model = local_model(data["id"], data["options"])
+                        assert data["revision"] == model["revision"]
+                        route.fulfill(json={"success": True, "usage": None})
+                        return
                     selected = profiles.resolve({"agent": "api", "selection_id": data["id"], "revision": data["revision"]})
                     generation = selected["generation"]
                     if generation.get("reasoning_effort") == "low":
@@ -291,17 +306,37 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             expect(panel.get_by_label("Finalized Prompt")).to_have_value(DRAFT)
             serialized = page.evaluate("id=>JSON.stringify(window.comfyAPI.app.app.graph.getNodeById(id).serialize())", node_id)
             assert server.generation_requests[-1]["owner"] not in serialized and "example.org" not in serialized
+            expect(agent.locator('option[value^="native:"]')).to_have_count(0)
             agent.select_option("manage-native")
             settings.get_by_role("button", name="Refresh").click()
             expect(settings).to_contain_text("2 installed models")
-            settings.get_by_role("button", name="Choose model").click()
+            settings.get_by_role("button", name="Add profile").click()
             settings.get_by_label("Installed model").select_option(label="new/shared")
             settings.get_by_label("Type", exact=True).select_option("second")
             screenshot(page, name, "native-options")
-            settings.get_by_role("button", name="Use this model").click()
+            settings.get_by_role("button", name="Save profile").click()
+            expect(settings.get_by_label("Display name")).to_be_focused()
+            settings.get_by_label("Display name").fill("Storyboard")
+            test = settings.get_by_role("button", name="Test model")
+            test.click()
+            settings.get_by_role("button", name="Cancel").click()
+            expect(test).to_be_focused()
+            test.press("Enter")
+            settings.get_by_role("button", name="Run test").click()
+            expect(settings.get_by_label("Display name")).to_have_value("Storyboard")
+            expect(settings.get_by_label("Type", exact=True)).to_have_value("second")
+            expect(agent.locator('option[value^="native:"]')).to_have_count(0)
+            settings.get_by_role("button", name="Save profile").click()
+            local = settings.get_by_role("article").filter(has_text="Storyboard")
+            expect(local).to_be_visible()
+            screenshot(page, name, "native-profiles")
+            local.get_by_role("button", name="Use profile").click()
+            expect(agent).to_be_focused()
+            expect(agent.locator('option[value^="native:"]')).to_have_count(1)
             generate.click()
             expect(delivery).to_contain_text("new/shared")
-            assert server.generation_requests[-1]["options"]["native_options"]["type"] == "second"
+            options = server.generation_requests[-1]["options"]
+            assert "native_options" not in options and profiles.resolve(options)["options"]["type"] == "second"
             delivery.get_by_role("button", name="Cancel job").click()
             expect(panel.locator(".status")).to_contain_text("Generation cancelled")
             film_id = add_node(page, "ArisuMiniMaxH3DirectorWorkbench")
@@ -311,6 +346,8 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             picker.select_option(label="API · Studio 2")
             writer = page.get_by_label("Writer Agent", exact=True)
             expect(writer).to_have_value("")
+            for role in (picker, writer):
+                expect(role.locator('option[value^="native:"]')).to_have_count(1)
             plan = page.get_by_role("button", name="Plan the film")
             writer.select_option("codex")
             expect(plan).to_be_disabled()
@@ -358,7 +395,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             page.get_by_role("button", name="Apply to Workbench").click()
             page.keyboard.press("Escape")
             edit_segment(page, "Revise Prompt")
-            picker.select_option(label="Installed · new/shared")
+            picker.select_option(label="Local · Storyboard")
             page.get_by_label("Director Thinking").select_option("on")
             expect(writer_effort).to_have_value("high")
             page.get_by_label("What should change in segment 1?").fill("Move slowly")

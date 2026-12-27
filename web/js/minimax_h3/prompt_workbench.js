@@ -5,7 +5,7 @@ import { el } from '../common/dom.js';
 import { installSelectionGuards, preservingSelections } from '../common/selection_context.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
 import { ACTIVITY_STYLE, openAgentActivity } from './agent_activity.js';
-import { agentPicker, agentStatus, saveNativeOptions } from './agent_settings.js';
+import { agentPicker, agentStatus } from './agent_settings.js';
 import { captureWorkbenchPrompt, effectiveBundles, inputSource } from './settings_broadcast.js';
 
 import { generationTime, workbenchSessions } from './workbench_sessions.js';
@@ -230,15 +230,13 @@ function render(node) {
     state.agents,
     value(node, 'agent') ?? 'codex',
     value(node, 'selection_id') ?? '',
-    node.properties?.arisuNative,
-    (kind, id, settings, status = state.agents) => {
+    (kind, id, status = state.agents) => {
       if (nodes.get(node) !== state) return;
       node.graph?.beforeChange?.();
       try {
         setWidget(node, widget(node, 'agent'), kind);
         const selection = widget(node, 'selection_id');
         if (selection) setWidget(node, selection, id);
-        saveNativeOptions(node, id, settings, status);
         state.agents = status;
       } finally {
         node.graph?.afterChange?.();

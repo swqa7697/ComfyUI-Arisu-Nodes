@@ -282,7 +282,7 @@ function nativeForm(saved, native) {
   };
 }
 
-export function profilesPanel(kind, status, { request, refresh, choose, selection }) {
+export function profilesPanel(kind, status, { request, refresh, choose }) {
   const panel = el('section', { id: `arisu-agent-${kind}`, role: 'tabpanel', className: 'catalog' });
   panel.setAttribute('aria-labelledby', `arisu-tab-${kind}`);
   const api = kind === 'api';
@@ -316,7 +316,7 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
       await refresh();
     });
   }
-  function confirm(saved, remove) {
+  function confirm(saved, remove, { options, back = list } = {}) {
     const id = saved.id;
     show(
       title(`${remove ? 'Delete' : 'Test'} ${saved.label}?`),
@@ -337,7 +337,7 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
           ]
         : []),
       actions(
-        button('Cancel', list),
+        button('Cancel', back),
         button(
           remove ? 'Delete profile' : 'Run test',
           () => {
@@ -349,9 +349,9 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
                 id,
                 revision: saved.revision,
                 confirm: true,
-                ...(saved.direct && { options: saved.options }),
+                options,
               });
-              list();
+              back();
               const usage = result.usage;
               const summary = result.truncated
                 ? 'Connected. The reply reached the token limit. Increase Requested tokens or lower Reasoning effort.'
@@ -371,7 +371,8 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
   function edit(saved = {}) {
     const name = input('Display name', saved.label, {
       maxLength: 128,
-      placeholder: api ? 'Name this connection' : 'Required only for saved profiles',
+      required: true,
+      placeholder: api ? 'Name this connection' : 'Name this local profile',
     });
     const form = api
       ? connectionForm(saved, async () => {
@@ -388,55 +389,42 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
     const save = button(
       'Save profile',
       () => {
-        name.required = true;
         try {
           if (!editor.reportValidity()) return;
           const { profile, secret } = form.read();
           return mutate(saved.id ? 'edit' : 'create', saved, { profile: { ...profile, label: name.value.trim() }, secret });
         } catch (error) {
           message.textContent = error.message;
-        } finally {
-          name.required = false;
         }
       },
       'primary',
-    );
-    const direct = button(
-      'Use this model',
-      () => {
-        try {
-          if (!editor.reportValidity()) return;
-          const { profile } = form.read();
-          choose(kind, profile.model_id, profile.options);
-        } catch (error) {
-          message.textContent = error.message;
-        }
-      },
-      'review',
     );
     const test = button('Test model', () => {
       try {
         const { profile } = form.read();
         const model = status.native.models.find((item) => item.id === profile.model_id);
-        confirm({ ...model, model: model.label, direct: true, options: profile.options });
+        confirm({ ...model, model: model.label }, false, {
+          options: profile.options,
+          back: () => {
+            show(editor);
+            test.focus();
+          },
+        });
       } catch (error) {
         message.textContent = error.message;
       }
     });
     editor.append(
-      title(saved.id ? 'Edit profile' : api ? 'Add API profile' : 'Local generation'),
+      title(saved.id ? 'Edit profile' : api ? 'Add API profile' : 'Add local profile'),
       field(name),
       ...form.content,
-      el('div', { className: 'editor-actions' }, [
-        button('Back', list),
-        actions(...(api ? [] : [test]), save, ...(!api && choose ? [direct] : [])),
-      ]),
+      el('div', { className: 'editor-actions' }, [button('Back', list), actions(...(api ? [] : [test]), save)]),
     );
     show(editor);
     name.focus();
   }
   function list() {
-    const add = button(api ? 'Add profile' : 'Choose model', () => edit(api ? {} : selection), 'primary');
+    const add = button('Add profile', () => edit(), 'primary');
     const refreshModels = button('Refresh', () =>
       execute(async () => {
         await request('/action', { agent: kind, action: 'refresh' });
@@ -483,7 +471,7 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
         api
           ? 'Configure an OpenAI-compatible Chat Completions endpoint. Nothing is sent until you fetch models, approve a test or approve generation.'
           : status.native?.reason ||
-              `${status.native?.models?.length ?? 0} installed models. Use a model directly in a Workbench or save your settings here.`,
+              `${status.native?.models?.length ?? 0} installed models. Save a profile to use a model in either Workbench.`,
       ),
       ...cards,
     );

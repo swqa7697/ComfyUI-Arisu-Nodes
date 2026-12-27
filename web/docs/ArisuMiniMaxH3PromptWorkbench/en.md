@@ -119,9 +119,14 @@ generation continues without further response previews.
 
 ### Local Models
 
-Choose **Local Models → Refresh** to update the installed list, then **Choose model**. Select an installed model and its loader type. Set the available generation options. From a Workbench, choose **Use this model** for a direct selection, or give the settings a name and choose **Save profile** to reuse them.
+Both Workbenches require a saved profile for local generation.
 
-**Test model** queues a synthetic text request after confirmation. Some installed encoders support only conditioning. A successful text test does not establish image support. If ComfyUI cannot generate the requested text or process the selected images, check the loader type or choose another installed generator. Workbench never downloads weights or switches models on failure.
+1. Open **Local Models**. Choose **Refresh** if you installed a new model.
+2. Choose **Add profile**. Enter a display name, select an installed model and its loader **Type**, and set the generation options.
+3. Optionally, choose **Test model** and confirm one synthetic text request. You can test before saving.
+4. Choose **Save profile**. Select **Local ·** followed by the profile name in either Workbench’s **Agent** menu. If you opened settings from a Workbench, you can also choose **Use profile** there.
+
+Some installed encoders support only conditioning. A successful text test does not establish image support. If ComfyUI cannot generate the requested text or process the selected images, check the loader type or choose another installed generator. Workbench never downloads weights or switches models on failure.
 
 ### Review inputs and recover a job
 

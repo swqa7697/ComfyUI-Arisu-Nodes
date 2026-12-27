@@ -30,7 +30,7 @@ In **Film Setup**, choose the **Director** agent for planning and revision. Choo
 - **Inherit** uses the selected agent’s saved setting for that role. A director override leaves the writer’s effort unchanged. For example, select one API profile for both roles and choose `max` for the director and `high` for the writer if the model supports both.
 - **API** uses the model in the selected profile. Choose a **Reasoning effort** the provider supports. With **Inherit** and a profile set to **Model default**, Workbench omits `reasoning_effort`. The explicit `none` option requests no reasoning.
 - **Codex** and **Grok Build** offer the models and effort levels available to your account. Select the same CLI explicitly in both roles to pick different models. If the saved effort is unavailable for the chosen model, **Inherit** shows the compatible default.
-- **Local Models** offer **Thinking** when the installed text generator exposes that control. Choose **Inherit**, **on** or **off**.
+- For local generation, [save a profile under **Local Models**](../ArisuMiniMaxH3PromptWorkbench/en.md#local-models). Select the saved profile for either role. If the generator supports **Thinking**, choose **Inherit**, **on** or **off**.
 
 Save the workflow to keep these choices. The same controls in **Revise Prompt** apply to the whole film. Edits affect future jobs and leave shared settings unchanged. Reselect API profiles after importing or duplicating a node.
 
