@@ -94,7 +94,8 @@ def register_routes(server: Any, owner: Workbench):
             )
             job = SimpleNamespace(id=uuid.uuid4().hex, node_id="1", phase="test", options=options, selection=selection, cancelled=cancelled)
             data = agent_api.payload(selection, request) if agent == "api" else None
-            deadline = time.monotonic() + selection["generation"].get("timeout_seconds", 120)
+            # API tests use the same per-request timeout policy as generation.
+            deadline = time.monotonic() + (owner.generation_timeout if agent == "api" else 120)
             try:
                 result = dispatch(owner, job, request, data, deadline)
             except agent_api.OutputTokenLimit as error:

@@ -107,6 +107,14 @@ You can always edit and run finalized text without an agent.
 5. For cost estimates, enter a currency code and input and output prices per million tokens. The effective date is optional. Choose **Save profile**. If you supplied a relative **Models path**, reopen **Edit** and choose **Fetch models** for suggestions. You can always type the model ID yourself.
 6. **Test** shows the saved token budget and reasoning effort before you confirm one synthetic text request. This request can incur charges up to the configured output budget plus input costs. Saving a profile alone sends nothing to the endpoint. Select the saved profile in either Workbench. If a selection is unavailable or cleared on import, choose it again.
 
+**Timeout (seconds)** defaults to 120 and applies to each API call, including **Test**. With **Stream responses** on,
+Workbench must send the request and receive the response headers within that time. Each block of incoming data then
+resets the timer. Reasoning and keepalive messages count. With streaming off, the timeout covers the entire request
+and reply. In both modes, Workbench allows up to 15 seconds of the timeout to connect.
+
+Each generation has a 60-minute limit from the first call, including later approvals and retries.
+An API profile test has its own 60-minute limit.
+
 If the test reports a connection but the reply reached the token limit, the provider accepted the request.
 It may have spent the entire budget on reasoning. Increase **Requested tokens** or lower **Reasoning effort** if supported.
 Save the profile and start a new generation to use the new settings. Neither Workbench accepts a truncated reply as a draft.

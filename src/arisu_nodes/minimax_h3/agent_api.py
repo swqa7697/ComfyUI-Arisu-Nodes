@@ -253,18 +253,29 @@ async def _send(profile: Dict[str, Any], key: str, data: Optional[bytes], deadli
         headers["Authorization"] = "Bearer " + key
     elif auth["mode"] == "header":
         headers[auth["header"]] = key
-    seconds = min(profile["generation"]["timeout_seconds"], deadline - time.monotonic())
-    if seconds <= 0:
+    stream = not listing and profile["generation"]["stream"]
+    seconds = profile["generation"]["timeout_seconds"]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         raise asyncio.TimeoutError
-    timeout = aiohttp.ClientTimeout(total=seconds, connect=min(15, seconds), sock_read=min(120, seconds))
+    # Each socket read renews the stream's idle timer, never the job deadline.
+    timeout = aiohttp.ClientTimeout(
+        total=remaining if stream else min(seconds, remaining),
+        connect=min(15, seconds, remaining),
+        sock_read=seconds if stream else None,
+    )
     connector = aiohttp.TCPConnector(resolver=_PublicResolver(), force_close=True)
     async with (
         aiohttp.ClientSession(connector=connector, timeout=timeout, auto_decompress=False, trust_env=False) as session,
-        session.request("GET" if listing else "POST", url, data=data, headers=headers, allow_redirects=False) as response,
+        # Bound the upload and wait for headers. The socket read timer starts after the upload.
+        await asyncio.wait_for(
+            session.request("GET" if listing else "POST", url, data=data, headers=headers, allow_redirects=False),
+            timeout=seconds,
+        ) as response,
     ):
         answer = _Answer(activity)
         try:
-            result = await _response(response, not listing and profile["generation"]["stream"], listing, answer)
+            result = await _response(response, stream, listing, answer)
         except InvalidResponse as error:
             # Report charges supplied with a refusal or a truncated reply, never its partial text.
             error.usage = answer.usage
@@ -302,7 +313,14 @@ async def exchange(
         if activity:
             activity.flush(final=True)
         return result
+    except aiohttp.ConnectionTimeoutError:
+        raise ValueError("The connection to the API timed out.") from None
+    except aiohttp.SocketTimeoutError:
+        seconds = profile["generation"]["timeout_seconds"]
+        raise ValueError(f"The API stream timed out after {seconds} s without data.") from None
     except asyncio.TimeoutError:
+        if data is not None and profile["generation"]["stream"] and time.monotonic() < deadline:
+            raise ValueError("The API request timed out before the stream started.") from None
         raise ValueError("The API request timed out.") from None
     except InvalidResponse:
         raise
