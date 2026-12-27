@@ -82,9 +82,6 @@ dialog.arisu-director-dialog[open]{display:flex;flex-direction:column}
 .arisu-director-dialog .stack>section+section{padding-top:12px;border-top:1px solid var(--edge)}
 .arisu-director-dialog .paired{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr));gap:8px}
 .arisu-director-dialog .field>span,.arisu-director-dialog button{font-weight:400}
-.arisu-director-dialog .film-requirements{align-self:stretch;grid-template-rows:auto 1fr}
-.arisu-director-dialog .film-requirements>span{font-size:13px;font-weight:650;color:var(--fg-color,#eee)}
-.arisu-director-dialog .columns+.columns{border-top:1px solid var(--edge);padding-top:10px}
 .arisu-director-dialog .library{display:grid;gap:8px}
 .arisu-director-dialog .card{
  --kind:var(--edge);display:grid;gap:10px;padding:10px 12px;background:var(--panel);border:1px solid var(--edge);
@@ -137,11 +134,36 @@ dialog.arisu-director-dialog[open]{display:flex;flex-direction:column}
 .arisu-director-dialog .revision-request textarea{height:106px;min-height:100px}
 .arisu-director-dialog.segment-dialog .dialog-body:has(.revision-request){gap:10px;padding-block:14px}
 .arisu-director-dialog .role-options{grid-template-columns:repeat(auto-fit,minmax(min(166px,100%),1fr))}
+dialog.arisu-director-dialog.film-setup{width:min(980px,calc(100vw - 24px))}
+.arisu-director-dialog .film-requirements{align-self:stretch;grid-template-rows:auto 1fr}
+.arisu-director-dialog .film-requirements>span,.arisu-director-dialog .film-role>.field:first-child>span{font-size:13px;font-weight:650;color:var(--fg-color,#eee)}
+.arisu-director-dialog.film-setup>.dialog-foot>.meta{flex:1 1 150px}
+.arisu-director-dialog.film-setup>.dialog-foot>.actions{margin-inline-start:auto}
+.arisu-director-dialog .film-agents{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(278px,100%),1fr));gap:10px;border-top:1px solid var(--edge);padding-top:10px}
+.arisu-director-dialog .film-role{display:grid;align-content:start;gap:8px}
+.arisu-director-dialog .film-role .role-options{display:flex;flex-wrap:wrap}
+.arisu-director-dialog .film-role .role-options>.field{flex:1 1 135px}
+.arisu-director-dialog .film-role .role-options>.field:first-child{flex-grow:4}
+.arisu-director-dialog .film-role select{padding-inline:6px;text-overflow:ellipsis}
+@media(min-width:820px){
+ .arisu-director-dialog.film-setup .columns{grid-template-columns:1fr 370px}
+ .arisu-director-dialog.film-setup .columns .stack{gap:18px}
+ .arisu-director-dialog.film-setup .columns .paired{grid-template-columns:1.65fr 1fr}
+ .arisu-director-dialog .film-agents{grid-template-columns:1fr;gap:14px;padding-top:14px}
+ .arisu-director-dialog .film-role{display:flex;align-items:end;flex-wrap:wrap;gap:10px}
+ .arisu-director-dialog .film-role>.field:first-child{flex:1.2}
+ .arisu-director-dialog .film-role .role-options{flex:2}
+ .arisu-director-dialog .film-role>.field{flex:1}
+ .arisu-director-dialog .film-role .update-required{flex-basis:100%}
+}
 .arisu-director-dialog .prompt>span{font-size:13px;font-weight:600;color:var(--ink)}
 .arisu-director-dialog.segment-dialog .columns{gap:24px}
 .arisu-director-dialog.segment-dialog .columns>:nth-child(2){padding-inline-start:24px}
 .arisu-director-dialog.segment-dialog .field{gap:6px}
 .arisu-director-dialog.segment-dialog .current-prompt{border:1px solid var(--edge);border-radius:6px}
+@media(min-width:370px) and (max-width:580px){
+ .arisu-director-dialog.film-setup>.dialog-foot>.meta{order:-1;flex-basis:100%}
+}
 @media(max-width:580px){
  .arisu-director-dialog .editor-tabs{padding:0 8px;gap:0}
  .arisu-director-dialog .editor-tabs button{flex:1;padding:10px 4px;font-size:11px}

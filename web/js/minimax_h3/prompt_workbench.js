@@ -426,7 +426,7 @@ function render(node) {
     el('div', { className: 'section-title', textContent: 'Prompt Direction' }),
     el('fieldset', { className: 'generation-fields', onwheel: keepScrollWheel }, [
       el('div', { className: 'selectors' }, [
-        el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Agent' }), choice.picker]),
+        el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Agent' }), choice.createPicker()]),
         el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Skill' }), combo('skill', skills, 'Skill')]),
       ]),
       textField('requirements', 'Requirements', true, 'Describe the shot, motion, pacing…'),

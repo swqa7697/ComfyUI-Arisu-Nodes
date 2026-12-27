@@ -124,7 +124,7 @@ Both Workbenches require a saved profile for local generation.
 1. Open **Local Models**. Choose **Refresh** if you installed a new model.
 2. Choose **Add profile**. Enter a display name, select an installed model and its loader **Type**, and set the generation options.
 3. Optionally, choose **Test model** and confirm one synthetic text request. You can test before saving.
-4. Choose **Save profile**. Select **Local ·** followed by the profile name in either Workbench’s **Agent** menu. If you opened settings from a Workbench, you can also choose **Use profile** there.
+4. Choose **Save profile**. Select **Local ·** followed by the profile name in either Workbench’s **Agent** menu. **Use profile** is also available when you open settings from Prompt Workbench or from a role in **Revise Prompt**.
 
 Some installed encoders support only conditioning. A successful text test does not establish image support. If ComfyUI cannot generate the requested text or process the selected images, check the loader type or choose another installed generator. Workbench never downloads weights or switches models on failure.
 

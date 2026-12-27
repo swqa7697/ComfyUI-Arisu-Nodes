@@ -22,7 +22,7 @@ function roleChoice(node, state, update, role) {
   const source = inherited ? 'director' : role;
   const kind = props[`${source}Agent`] ?? 'codex';
   const id = props[`${source}SelectionId`] ?? '';
-  const { current, picker, settings, options } = agentPicker(
+  const { current, createPicker, settings, options } = agentPicker(
     state.agents,
     kind,
     id,
@@ -40,7 +40,6 @@ function roleChoice(node, state, update, role) {
     { inheritLabel: writer ? 'Same as Director' : null, inherited },
   );
   const name = writer ? 'Writer' : 'Director';
-  picker.ariaLabel = `${name} Agent`;
   const modelId = props[`${source}Model`] || '';
   const models = current.models ?? [];
   const model = models.find((item) => item.id === (modelId || current.selection?.model));
@@ -59,11 +58,10 @@ function roleChoice(node, state, update, role) {
   if (modelId && !inherited) submitted.model = modelId;
   if (effort) submitted.effort = effort;
 
-  function panel(ui, skill) {
-    const manage = ui.button('Settings', () => settings());
-    manage.ariaLabel = `${name} Agent settings`;
-    const header = el('div', { className: 'bar' }, [el('h3', { textContent: name }), manage]);
-    const agent = el('label', { className: 'field' }, [el('span', { textContent: 'Agent' }), picker]);
+  function panel(ui, filmSkill) {
+    const picker = createPicker({ shortcuts: !filmSkill });
+    picker.ariaLabel = `${name} Agent`;
+    const agent = el('label', { className: 'field' }, [el('span', { textContent: filmSkill ? picker.ariaLabel : 'Agent' }), picker]);
     const fields = [];
     if (!inherited && (models.length || missingModel)) {
       const preferred = models.find((item) => item.id === current.selection?.model);
@@ -101,13 +99,18 @@ function roleChoice(node, state, update, role) {
         ),
       );
     }
-    return el('section', { className: 'stack' }, [
-      header,
-      agent,
-      ...(fields.length ? [el('div', { className: 'paired role-options' }, fields)] : []),
-      ...(skill ? [skill] : []),
-      ...(error ? [el('p', { className: 'update-required', textContent: error })] : []),
-    ]);
+    const section = el('section', { className: filmSkill ? 'film-role' : 'stack', ariaLabel: name });
+    if (!filmSkill) {
+      const manage = ui.button('Settings', () => settings());
+      manage.ariaLabel = `${name} Agent settings`;
+      manage.setAttribute('aria-haspopup', 'dialog');
+      section.append(el('div', { className: 'bar' }, [el('h3', { textContent: name }), manage]));
+    }
+    section.append(agent);
+    if (fields.length) section.append(el('div', { className: 'paired role-options' }, fields));
+    if (filmSkill) section.append(filmSkill);
+    if (error) section.append(el('p', { className: 'update-required', textContent: error }));
+    return section;
   }
   return { current, panel, submitted, error, inherited };
 }

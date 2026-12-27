@@ -118,7 +118,7 @@ async function confirmRemoval(agent, parent) {
 export function openAgentSettings(selected = 'codex', parent = document.body, choose) {
   if (active) {
     active.focus();
-    return;
+    return active;
   }
   const dialog = el('dialog', { className: 'arisu-agents management', ariaLabel: 'Prompt Workbench Agents' });
   active = dialog;
@@ -370,6 +370,7 @@ export function openAgentSettings(selected = 'codex', parent = document.body, ch
   timer = setInterval(() => {
     if (!direct()) void refresh();
   }, 2000);
+  return dialog;
 }
 
 app.registerExtension({
@@ -458,28 +459,37 @@ export function agentPicker(status, kind, id, selectAgent, { inheritLabel, inher
   };
   if (!choices.includes(current)) choices.push(current);
   const key = (item) => (item.id ? `${item.kind}:${item.id}` : item.kind);
-  const picker = el('select', { ariaLabel: 'Agent', title: current.label }, [
-    ...(inheritLabel ? [el('option', { value: '', textContent: inheritLabel })] : []),
-    ...choices.map((item) => el('option', { value: key(item), textContent: item.label, disabled: item.kind === 'native' && !item.ready })),
-    el('option', { value: 'manage-api', textContent: 'API Profiles…' }),
-    el('option', { value: 'manage-native', textContent: 'Local Models…' }),
-  ]);
   const settings = (selected = kind) => openAgentSettings(selected, document.body, selectAgent);
-  picker.value = inherited ? '' : key(current);
-  picker.onchange = () => {
-    if (inheritLabel && !picker.value) return selectAgent('', '');
-    const next = choices.find((item) => key(item) === picker.value);
-    if (next) selectAgent(next.kind, next.id);
-    else {
-      const selected = picker.value === 'manage-native' ? 'native' : 'api';
-      picker.value = inherited ? '' : key(current);
-      settings(selected);
+  function createPicker({ shortcuts = true } = {}) {
+    const picker = el('select', { ariaLabel: 'Agent', title: current.label }, [
+      ...(inheritLabel ? [el('option', { value: '', textContent: inheritLabel })] : []),
+      ...choices.map((item) =>
+        el('option', { value: key(item), textContent: item.label, disabled: item.kind === 'native' && !item.ready }),
+      ),
+    ]);
+    if (shortcuts) {
+      picker.append(
+        el('option', { value: 'manage-api', textContent: 'API Profiles…' }),
+        el('option', { value: 'manage-native', textContent: 'Local Models…' }),
+      );
     }
-  };
+    picker.value = inherited ? '' : key(current);
+    picker.onchange = () => {
+      if (inheritLabel && !picker.value) return selectAgent('', '');
+      const next = choices.find((item) => key(item) === picker.value);
+      if (next) selectAgent(next.kind, next.id);
+      else if (shortcuts) {
+        const selected = picker.value === 'manage-native' ? 'native' : 'api';
+        picker.value = inherited ? '' : key(current);
+        settings(selected);
+      }
+    };
+    return picker;
+  }
   const options = { agent: kind };
   if (kind === 'api' || kind === 'native') {
     options.selection_id = id;
     options.revision = current.revision;
   }
-  return { picker, settings, current, options };
+  return { createPicker, settings, current, options };
 }
