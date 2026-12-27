@@ -839,9 +839,23 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             if mode == "too-large":
                 # Valid JSON so only the byte limit can reject it.
                 return web.Response(body=json.dumps(packet).encode().ljust(2 * 1024 * 1024 + 1))
+            if mode == "slow":
+                # A non-streaming call still has to finish within the profile timeout.
+                response = web.StreamResponse()
+                await response.prepare(request)
+                await response.write(json.dumps(packet).encode())
+                for _ in range(4):
+                    await response.write(b" ")
+                    await asyncio.sleep(0.3)
+                return response
             return web.json_response(packet)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
+        if mode == "keepalives":
+            # The connection stays live past the test timeout before the first model output.
+            for _ in range(4):
+                await response.write(b": keepalive\n\n")
+                await asyncio.sleep(0.3)
         if stage == "plan":
             # Repeated event metadata alone can exceed 2 MiB before the outline arrives.
             delta = {"object": "chat.completion.chunk", "model": data["model"], **answer(None, {"reasoning_content": "…"})}
@@ -870,10 +884,13 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
         if finish == "length":
             chunks += ({"choices": [], "usage": usage},)
         for index, chunk in enumerate(chunks):
+            if mode == "slow" and index:
+                # Four short gaps exceed the one-second profile timeout in total.
+                await asyncio.sleep(0.3)
             data = ("data: " + json.dumps(chunk, ensure_ascii=False) + "\r\n\r\n").encode()
             await response.write(data[:23])
             await response.write(data[23:])
-            if mode == "hold" and index == 1:
+            if mode in ("hold", "idle") and index == 1:
                 stream_open.set()
                 await release_stream.wait()
                 return response
@@ -1014,7 +1031,7 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                     "output_tokens": 4096,
                     "stream": stream,
                     "structured_output": "json_schema" if stream else "json_object",
-                    "timeout_seconds": 10,
+                    "timeout_seconds": 1,
                 },
             }
             if stream:
@@ -1045,6 +1062,10 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 await post("/action", {**action, "action": "models"}, 400)
             await post("/action", {**action, "action": "test"}, 400)
             test = {**action, "action": "test", "confirm": True}
+            if stream:
+                cases.append("keepalives")
+                await post("/action", test, 400)
+                cases.append("slow")
             result = await post("/action", test)
             assert result["success"] and not result.get("truncated")
             for mode in ("reasoning-only", "truncated"):
@@ -1053,7 +1074,7 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 assert result["success"] and result["truncated"]
                 assert result["usage"]["completion_tokens"] == (4096 if mode == "reasoning-only" else 10)
                 assert "private-reasoning" not in str(result) and "A short test." not in str(result)
-            for mode in ("interrupted", "oversized-stream", "oversized-event", "oversized-answer") if stream else ("tool",):
+            for mode in ("interrupted", "oversized-stream", "oversized-event", "oversized-answer") if stream else ("tool", "slow"):
                 cases.append(mode)
                 await post("/action", test, 400)
             assert not received
@@ -1070,6 +1091,8 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             assert image.status == 200 and image.headers["Cache-Control"] == "no-store"
             await post(path + "/approve", {"revision": "stale", "maximum_calls": 1}, 409)
             assert not received
+            if stream:
+                cases.append("slow")
             await approve(path, state)
             result = await poll(path, "complete")
             assert result["draft"] == h3_prompt("Hold on the box. 雨") and received == ["prompt"]
@@ -1129,11 +1152,12 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             received.clear()
 
             for mode in (
-                ("truncated", "interrupted", "hold")
+                ("truncated", "interrupted", "hold", "idle")
                 if stream
                 else ("truncated", "invalid", "bad-utf8", "too-large", "redirect", "401", "403", "413", "429", "503", "tool")
             ):
                 cases.append(mode)
+                release_stream.clear()
                 path = await start(saved)
                 await approve(path, await poll(path, "awaiting_approval"))
                 try:
@@ -1156,9 +1180,18 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                             assert retry["usage"]["completion_tokens"] == 10
                 finally:
                     await post("/release", {"id": path.rsplit("/", 1)[1]})
-                    if mode == "hold":
+                    if mode in ("hold", "idle"):
                         release_stream.set()
                 assert not (await poll(path, "cancelled"))["draft"]
+            if stream:
+                # Incoming data cannot extend the overall generation deadline.
+                with patch.context() as short:
+                    short.setattr(owner, "generation_timeout", 0.7)
+                    cases.append("slow")
+                    path = await start(saved)
+                    await approve(path, await poll(path, "awaiting_approval"))
+                    failed = await poll(path, "failed")
+                    assert not failed["draft"] and failed["calls_completed"] == 0
             received.clear()
 
         # Bill each interaction using its own profile, including the rejected writer answer.

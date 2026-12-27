@@ -117,11 +117,18 @@ def _object(raw: bytes) -> Dict[str, Any]:
 class _Answer:
     """Keep one assistant answer separate from progress, reasoning and usage."""
 
-    def __init__(self, activity: Optional[ApiActivity] = None):
+    def __init__(self, activity: Optional[ApiActivity], test_timeout: Optional[int]):
         self.activity = activity
+        self.test_timeout = test_timeout
+        self.test_deadline = float("inf")
         self.content = bytearray()
         self.finish_reason: Optional[str] = None
         self.usage = None
+
+    def progress(self):
+        """Start the profile test timer at headers and renew it only on model output."""
+        if self.test_timeout is not None:
+            self.test_deadline = time.monotonic() + self.test_timeout
 
     def accept(self, value: Dict[str, Any], stream: bool):
         if "error" in value:
@@ -161,8 +168,11 @@ class _Answer:
         self.finish_reason = choice.get("finish_reason")
         if self.finish_reason not in (None, "stop", "length"):
             raise InvalidResponse("The API did not confirm normal completion.")
+        reasoning = message.get("reasoning_content")
+        if text or (isinstance(reasoning, str) and reasoning):
+            self.progress()
         if self.activity:
-            self.activity.add("analysis", message.get("reasoning_content"))
+            self.activity.add("analysis", reasoning)
             self.activity.add("agent", text)
 
     def result(self) -> GenerationResult:
@@ -239,7 +249,7 @@ async def _response(response: aiohttp.ClientResponse, stream: bool, listing: boo
     return answer.result()
 
 
-async def _send(profile: Dict[str, Any], key: str, data: Optional[bytes], deadline: float, activity: Optional[ApiActivity]) -> Any:
+async def _send(profile: Dict[str, Any], key: str, data: Optional[bytes], deadline: float, answer: _Answer) -> Any:
     listing = data is None
     path = profile["models_path" if listing else "chat_path"]
     if not path:
@@ -253,18 +263,29 @@ async def _send(profile: Dict[str, Any], key: str, data: Optional[bytes], deadli
         headers["Authorization"] = "Bearer " + key
     elif auth["mode"] == "header":
         headers[auth["header"]] = key
-    seconds = min(profile["generation"]["timeout_seconds"], deadline - time.monotonic())
-    if seconds <= 0:
+    stream = not listing and profile["generation"]["stream"]
+    seconds = profile["generation"]["timeout_seconds"]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         raise asyncio.TimeoutError
-    timeout = aiohttp.ClientTimeout(total=seconds, connect=min(15, seconds), sock_read=min(120, seconds))
+    # Each socket read renews the stream's idle timer, never the job deadline.
+    timeout = aiohttp.ClientTimeout(
+        total=remaining if stream else min(seconds, remaining),
+        connect=min(15, seconds, remaining),
+        sock_read=seconds if stream else None,
+    )
     connector = aiohttp.TCPConnector(resolver=_PublicResolver(), force_close=True)
     async with (
         aiohttp.ClientSession(connector=connector, timeout=timeout, auto_decompress=False, trust_env=False) as session,
-        session.request("GET" if listing else "POST", url, data=data, headers=headers, allow_redirects=False) as response,
+        # Bound the upload and wait for headers. The socket read timer starts after the upload.
+        await asyncio.wait_for(
+            session.request("GET" if listing else "POST", url, data=data, headers=headers, allow_redirects=False),
+            timeout=seconds,
+        ) as response,
     ):
-        answer = _Answer(activity)
+        answer.progress()
         try:
-            result = await _response(response, not listing and profile["generation"]["stream"], listing, answer)
+            result = await _response(response, stream, listing, answer)
         except InvalidResponse as error:
             # Report charges supplied with a refusal or a truncated reply, never its partial text.
             error.usage = answer.usage
@@ -282,18 +303,25 @@ async def exchange(
     deadline: float,
     cancelled: threading.Event,
     activity: Optional[ApiActivity] = None,
+    *,
+    profile_test: bool = False,
 ) -> Any:
     """Cancel only the active exchange and drain its connection before returning."""
     if cancelled.is_set():
         raise ValueError("Generation cancelled.")
-    task = asyncio.create_task(_send(profile, key, data, deadline, activity))
+    generation = profile["generation"]
+    answer = _Answer(activity, generation["timeout_seconds"] if profile_test and generation["stream"] else None)
+    task = asyncio.create_task(_send(profile, key, data, deadline, answer))
     try:
         while not task.done():
             if cancelled.is_set():
                 raise ValueError("Generation cancelled.")
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 raise asyncio.TimeoutError
-            await asyncio.wait((task,), timeout=0.1)
+            if now >= answer.test_deadline:
+                raise InvalidResponse("The API profile test timed out waiting for text or reasoning.")
+            await asyncio.wait((task,), timeout=min(0.1, deadline - now, answer.test_deadline - now))
             if activity and not task.done() and not cancelled.is_set():
                 activity.flush()
         result = task.result()
@@ -302,7 +330,14 @@ async def exchange(
         if activity:
             activity.flush(final=True)
         return result
+    except aiohttp.ConnectionTimeoutError:
+        raise ValueError("The connection to the API timed out.") from None
+    except aiohttp.SocketTimeoutError:
+        seconds = profile["generation"]["timeout_seconds"]
+        raise ValueError(f"The API stream timed out after {seconds} s without data.") from None
     except asyncio.TimeoutError:
+        if data is not None and profile["generation"]["stream"] and time.monotonic() < deadline:
+            raise ValueError("The API request timed out before the stream started.") from None
         raise ValueError("The API request timed out.") from None
     except InvalidResponse:
         raise

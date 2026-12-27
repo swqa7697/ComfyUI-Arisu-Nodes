@@ -67,8 +67,9 @@ def dispatch(owner: Any, job: Any, request: GenerationRequest, body: Optional[by
     if job.options["agent"] == "native":
         return GenerationResult(owner.profiles.native.generate(owner.server, job, job.selection, request, deadline))
     key = owner.profiles.credential(job.selection)
-    activity = None if request.stage == "test" else ApiActivity(owner.agents, key, job.generation.started)
-    return asyncio.run(agent_api.exchange(job.selection, key, body, deadline, job.cancelled, activity))
+    profile_test = request.stage == "test"
+    activity = None if profile_test else ApiActivity(owner.agents, key, job.generation.started)
+    return asyncio.run(agent_api.exchange(job.selection, key, body, deadline, job.cancelled, activity, profile_test=profile_test))
 
 
 class GenerationJob:
