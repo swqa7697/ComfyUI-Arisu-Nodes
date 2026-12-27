@@ -60,7 +60,7 @@ def payload(profile: Dict[str, Any], request: GenerationRequest) -> bytes:
         "model": profile["model"],
         "messages": [{"role": "system", "content": request.system}, {"role": "user", "content": content}],
         options["max_tokens_field"]: options["output_tokens"],
-        **{key: options[key] for key in ("temperature", "top_p", "seed", "stream") if key in options},
+        **{key: options[key] for key in ("reasoning_effort", "temperature", "top_p", "seed", "stream") if key in options},
     }
     mode = options["structured_output"]
     if request.schema is not None and mode != "fenced_json":
@@ -96,6 +96,10 @@ class InvalidResponse(ValueError):
     usage: Optional[Dict[str, int]] = None
 
 
+class OutputTokenLimit(InvalidResponse):
+    """The provider finished the request but ran out of tokens for the answer."""
+
+
 def _object(raw: bytes) -> Dict[str, Any]:
     try:
         value = h3_json(raw.decode("utf-8"))
@@ -113,7 +117,7 @@ class _Answer:
         self.activity = activity
         self.parts: List[str] = []
         self.size = 0
-        self.finished = False
+        self.finish_reason: Optional[str] = None
         self.usage = None
 
     def accept(self, value: Dict[str, Any], stream: bool):
@@ -125,9 +129,9 @@ class _Answer:
             if all(type(n) is int and 0 <= n <= 10**9 for n in counts.values()):
                 self.usage = counts
         choices = value.get("choices")
-        if stream and choices == [] and isinstance(usage, dict) and self.finished:
+        if stream and choices == [] and isinstance(usage, dict) and self.finish_reason:
             return
-        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict) or self.finished:
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict) or self.finish_reason:
             raise InvalidResponse("Expected exactly one assistant answer.")
         choice = choices[0]
         message = choice.get("delta" if stream else "message")
@@ -149,20 +153,22 @@ class _Answer:
             if self.size > OUTPUT_LIMIT:
                 raise InvalidResponse("The assistant answer exceeds the output byte limit.")
             self.parts.append(text)
-        reason = choice.get("finish_reason")
-        if reason == "length":
-            raise InvalidResponse("The API reached its output token limit.")
-        if reason == "stop":
-            self.finished = True
-        elif reason is not None:
+        self.finish_reason = choice.get("finish_reason")
+        if self.finish_reason not in (None, "stop", "length"):
             raise InvalidResponse("The API did not confirm normal completion.")
         if self.activity:
             self.activity.add("analysis", message.get("reasoning_content"))
             self.activity.add("agent", text)
 
     def result(self) -> GenerationResult:
+        # Wait for any trailing usage and the stream completion marker before reporting truncation.
+        if self.finish_reason == "length":
+            raise OutputTokenLimit(
+                "The API reached its output token limit. Reasoning can use this budget. "
+                "Increase Requested tokens or lower Reasoning effort in the profile, then start a new generation."
+            )
         text = "".join(self.parts)
-        if not self.finished or not text.strip():
+        if self.finish_reason != "stop" or not text.strip():
             raise InvalidResponse("The API did not finish a nonempty answer.")
         return GenerationResult(text, self.usage)
 

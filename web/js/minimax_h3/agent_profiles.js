@@ -1,6 +1,8 @@
 // Shared connection editor. Only settings actions can send a credential or a destination.
 import { el } from '../common/dom.js';
 
+export const API_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
 export const PROFILE_STYLE = `
 .arisu-agents .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));}
 .arisu-agents .tabs button{min-width:0;overflow-wrap:anywhere;}
@@ -148,6 +150,7 @@ function connectionForm(saved, fetchModels) {
   updateVision();
   const output = numeric('Requested tokens', generation.output_tokens, 1, 262144);
   const tokenField = select('Token parameter', ['max_tokens', 'max_completion_tokens'], generation.max_tokens_field ?? 'max_tokens');
+  const effort = select('Reasoning effort', [{ id: '', label: 'Model default' }, ...API_EFFORTS], generation.reasoning_effort ?? '');
   const structured = select(
     'Structured output',
     [
@@ -183,6 +186,7 @@ function connectionForm(saved, fetchModels) {
       fields(
         field(output),
         field(tokenField),
+        field(effort),
         field(structured),
         field(timeout),
         field(temperature),
@@ -213,6 +217,7 @@ function connectionForm(saved, fetchModels) {
         generation: {
           output_tokens: readNumber(output),
           max_tokens_field: tokenField.value,
+          reasoning_effort: effort.value || undefined,
           structured_output: structured.value,
           stream: stream.control.checked,
           timeout_seconds: readNumber(timeout),
@@ -320,14 +325,17 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
           ? 'Workflows that use this profile will require a new selection. ' +
               (api ? 'Deleting the profile removes its stored key.' : 'Deleting the profile keeps the installed model.')
           : api
-            ? 'Send one synthetic text request to ' +
-              saved.destination +
-              ' using ' +
-              saved.model +
-              '? This call may incur charges. ' +
-              priceText(saved.pricing)
+            ? `Send one synthetic text request to ${saved.destination} using ${saved.model}? ` +
+              `This call may incur charges. ${priceText(saved.pricing)}`
             : `Queue a synthetic text request on this ComfyUI server using ${saved.model}?`,
       ),
+      ...(api && !remove
+        ? [
+            note(
+              `Up to ${saved.generation.output_tokens} output tokens · Reasoning effort set to ${saved.generation.reasoning_effort ?? 'Model default'}`,
+            ),
+          ]
+        : []),
       actions(
         button('Cancel', list),
         button(
@@ -345,9 +353,13 @@ export function profilesPanel(kind, status, { request, refresh, choose, selectio
               });
               list();
               const usage = result.usage;
+              const summary = result.truncated
+                ? 'Connected. The reply reached the token limit. Increase Requested tokens or lower Reasoning effort.'
+                : 'Test complete.';
               message.textContent =
-                'Test complete.' +
+                `${saved.label} · ${summary}` +
                 (usage?.prompt_tokens != null ? ` Input ${usage.prompt_tokens} · Output ${usage.completion_tokens} tokens` : '');
+              message.scrollIntoView?.({ block: 'nearest' });
             });
           },
           remove ? 'danger' : 'primary',

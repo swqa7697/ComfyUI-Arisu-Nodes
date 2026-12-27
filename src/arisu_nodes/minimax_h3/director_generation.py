@@ -14,6 +14,10 @@ if TYPE_CHECKING:
     from .workbench import Generation
 
 
+class InvalidBinding(ValueError):
+    """A director binding needs correction before a writer can use it."""
+
+
 def _object(**properties: Dict[str, Any]) -> Dict[str, Any]:
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
@@ -80,7 +84,7 @@ def _decode(text: str, task: str, mode: str) -> Dict[str, Any]:
     return result
 
 
-def _check_designs(result: Dict[str, Any], task: DirectorTask, scope: Dict[str, Any], resolve: Optional[Callable[[str], str]]):
+def _check_designs(result: Dict[str, Any], task: DirectorTask, scope: Dict[str, Any], resolve: Callable[[str], str], *, cli: bool):
     """Reject forged host fields and sources outside the prepared inventory before normalization."""
     refining = task.task == "refine"
     rows = [result.get("segment")] if refining else result.get("segments")
@@ -100,23 +104,24 @@ def _check_designs(result: Dict[str, Any], task: DirectorTask, scope: Dict[str, 
             raise ValueError(f"Segment {index} requires a valid ID.")
         if not isinstance(row["skill"], str) or row["skill"] not in writers:
             raise ValueError(f"Segment {index} requires an eligible writing skill from the supplied catalog.")
-        for binding in row["bindings"]:
+        for position, binding in enumerate(row["bindings"], 1):
             if not isinstance(binding, dict) or not isinstance(binding.get("asset_id"), str) or not binding["asset_id"]:
-                raise ValueError(f"Segment {index} requires a binding from the prepared library.")
-            if resolve:
-                try:
-                    binding["asset_id"] = resolve(binding["asset_id"])
-                except ValueError as error:
-                    raise ValueError(f"Segment {row['id']}: {error}") from error
-            if set(binding) != {"asset_id", "role"} or binding["asset_id"] not in sources:
-                if resolve:
-                    raise ValueError(f"Segment {row['id']}: asset {binding['asset_id']} must use its prepared selection.")
-                raise ValueError(f"Segment {index} requires a binding from the prepared library.")
+                raise InvalidBinding(f"Segment {index}, binding {position} requires a library asset ID.")
+            try:
+                source = resolve(binding["asset_id"])
+                if set(binding) != {"asset_id", "role"} or source not in sources:
+                    raise ValueError(f"asset {source} must use its prepared selection.")
+            except ValueError as error:
+                if cli:
+                    raise InvalidBinding(f"Segment {row['id']}: {error}") from error
+                # Resolver diagnostics can include a filename or untrusted provider text.
+                raise InvalidBinding(f"Segment {index}, binding {position} must specify only a prepared library ID and role.") from None
+            binding["asset_id"] = source
             # A revision may change roles. It cannot widen a submitted crop or clip.
-            original = overrides.get(binding["asset_id"], {})
+            original = overrides.get(source, {})
             binding.update({k: v for k, v in original.items() if k in director.BINDING_FIELDS})
             if "include_audio" in binding:
-                binding["include_audio"] = sources[binding["asset_id"]].get("include_audio", False)
+                binding["include_audio"] = sources[source].get("include_audio", False)
 
 
 def _writer_context(context: Dict[str, Any], plan: Dict[str, Any], index: int, budget: int) -> Dict[str, Any]:
@@ -195,13 +200,12 @@ def _writer_context(context: Dict[str, Any], plan: Dict[str, Any], index: int, b
 
 
 def _writer_result(
-    text: str, prepared: Dict[str, Any], segment: Dict[str, Any], budget: int, resolve: Optional[Callable[[str], str]]
+    text: str, prepared: Dict[str, Any], segment: Dict[str, Any], budget: int, resolve: Callable[[str], str]
 ) -> Tuple[str, int]:
     """Validate a writer before its text can influence the next segment."""
     prompt = writer_prompt(text, segment["skill"])
     try:
-        if resolve:
-            prompt = director.TAG.sub(lambda m: f"<{m[1]}:{resolve(m[3])}>" if m[3] else m[0], prompt)
+        prompt = director.TAG.sub(lambda m: f"<{m[1]}:{resolve(m[3])}>" if m[3] else m[0], prompt)
         bindings = director.segment_bindings(prepared, segment)
         normalized = director.prompt_tags(prompt, segment["id"], bindings, prepared["film"]["frame_picture_tags"], stable=True)
     except ValueError:
@@ -243,16 +247,14 @@ def generate(
         scope = {**scope, "library": [a for a in scope["library"] if a["id"] in active]}
         context = {**context, "director": scope}
 
-    def resolver(inputs: Dict[str, Any]) -> Optional[Callable[[str], str]]:
-        # Preserve the shipped CLI's job-local attachment aliases. Never use a predecessor as a binding.
-        if not cli:
-            return None
-        aliases = {a["id"]: a["resource_id"] for a in inputs["assets"] if a["role"] != "motion"}
+    def resolver(images: List[Dict[str, Any]]) -> Callable[[str], str]:
+        # Only attachments sent in this call can identify a source. Predecessor stills are context only.
+        aliases = {a["id"]: a["resource_id"] for a in images if a["role"] != "motion"}
         return director.draft_asset_resolver(prepared["assets"], aliases)
 
-    def design(text: str) -> Tuple[Dict[str, Any], int]:
+    def design(text: str, images: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:
         result = _decode(text, task.task, mode)
-        _check_designs(result, task, scope, resolver(context))
+        _check_designs(result, task, scope, resolver(images), cli=cli)
         try:
             proposal, remaining = director.validate_outline(task.document, task.task, result, prepared["assets"])
             task.validate_writers([proposal["segment"]] if refining else proposal["segments"])
@@ -278,12 +280,9 @@ def generate(
         segment = plan["segments"][i]
         budget = remaining - (count - position)
         inputs = _writer_context(context, plan, i, budget)
-        resolve = resolver(inputs)
 
-        def accept(
-            text: str, segment: Dict[str, Any] = segment, budget: int = budget, resolve: Optional[Callable[[str], str]] = resolve
-        ) -> Tuple[str, int]:
-            return _writer_result(text, prepared, segment, budget, resolve)
+        def accept(text: str, images: List[Dict[str, Any]], segment: Dict[str, Any] = segment, budget: int = budget) -> Tuple[str, int]:
+            return _writer_result(text, prepared, segment, budget, resolver(images))
 
         prompt, size = invoke("write", inputs, accept, segment_index=position, segment_count=count)
         segment["prompt"] = prompt

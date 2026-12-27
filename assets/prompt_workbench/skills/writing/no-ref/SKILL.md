@@ -13,6 +13,8 @@ Write one complete clip in English. Preserve exact dialogue, lyrics, visible tex
 
 **Director Workbench (`director.task` = `write`).** Write only `director.segments[0]`. Its intent, opening, closing, timing, transition and ordered bindings are fixed. Cover `director.coverage` for this segment. Follow `director.film.brief`, the outline and continuity for the film's style and exact words. Match `director.previous.closing` and `director.previous.prompt` where relevant and stage the ending for `director.next_opening` when present. On revision, apply `director.request` to `director.original_prompt` within the revised design. Keep the result independently usable and within `director.limits.max_prompt_json_bytes` UTF-8 bytes after JSON escaping. Return only the finished H3 text.
 
+For Director media tags, copy the library ID exactly from `director.segments[0].bindings[].asset_id`. Match each non-motion attachment to its binding by `assets[].resource_id`. Never use `assets[].id` in media tags. Use motion stills only for continuity.
+
 ## Choose the opening and endpoint
 
 Match attachments by one-based `attachment_index` and asset ID. Use `keyframes.first` and `keyframes.last` as anchors. Prompt uses the numbered Picture slots in `hybrid_tags`. Director uses stable library IDs such as `<Picture:door>` when `director.film.frame_picture_tags` is `before_refs` or `after_refs`. Describe a keyframe by role when it has no Picture tag.

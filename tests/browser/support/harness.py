@@ -135,7 +135,10 @@ class FixtureServer:
         return {
             "docker": True,
             "agents": {
-                "codex": info,
+                "codex": {
+                    **info,
+                    "models": [*info["models"], {"id": "prose", "name": "Prose model", "efforts": ["low", "high"]}],
+                },
                 "grok": {**info, "models": [{**info["models"][0], "context_windows": [256000, 500000], "default_context_window": 256000}]},
             },
             "skills": writers,

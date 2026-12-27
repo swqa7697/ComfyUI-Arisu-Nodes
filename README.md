@@ -80,7 +80,7 @@ In **Settings → Arisu Nodes → Workflow**, enable **Save Node Layer Order** t
 
 Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft. Prompt and Director Workbench share the same agent settings.
 
-1. Open **Settings → Arisu Nodes → Prompt Workbench → Agents**. Under **API Profiles**, add a compatible Chat Completions endpoint and model. For generation on the ComfyUI host, choose an installed text generator under **Local Models**. For Codex or Grok, set up Docker with Linux container support on the host, build the agent image, sign in, and select a model.
+1. Open **Settings → Arisu Nodes → Prompt Workbench → Agents**. Under **API Profiles**, add a compatible Chat Completions endpoint and model. For reasoning models, [set the token budget and optional reasoning effort](web/docs/ArisuMiniMaxH3PromptWorkbench/en.md#api-profiles). For generation on the ComfyUI host, choose an installed text generator under **Local Models**. For Codex or Grok, set up Docker with Linux container support on the host, build the agent image, sign in, and select a model.
 2. In **Prompt Workbench**, choose your agent and writing skill. Enter your **Requirements**. Connect **Video Settings** and **Resource Studio** to supply clip settings and references. For a continuation, the agent uses the previous clip’s final frames and its saved prompt when available. Describe what happens next in **Requirements**.
 3. Click **Generate prompt**. For API and local models, review the destination, images and call limit, then approve generation. Review the **Output Prompt** in **Generation results**, then select **Apply to Workbench** to use it.
 
@@ -88,7 +88,9 @@ Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft.
 
 Connect **Director Workbench** to the `prompt`, `video_settings`, and `resources` inputs on **MiniMax H3 Hybrid to Video**. In **Film Setup**, enter the film requirements and choose a duration range for individual segments.
 
-Choose a director and either let the director assign writers or choose a film-wide writing skill. Add reference material to the asset library and click **Plan the film**. The director plans the sequence, then an independent writer drafts each segment in order. For API and local models, approve the outline request, then review the proposed calls for individual segments. Review and apply the completed plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
+Choose an agent for **Director** and **Writer** in [Film Setup](web/docs/ArisuMiniMaxH3DirectorWorkbench/en.md#choose-an-agent-and-review-calls). The writer uses **Same as Director** by default. You can set reasoning effort separately, even with one model. Choose a **Director Skill** and let the director assign writing skills or choose one for the film.
+
+Add reference material to the asset library and click **Plan the film**. The director plans the sequence, then an independent writer drafts each segment in order. For API and local models, approve the outline request, then review the proposed calls for individual segments. Review and apply the completed plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
 
 ### Save and assemble takes
 

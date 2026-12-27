@@ -38,11 +38,14 @@ export function usageSummary(job, backend) {
   const reported = job.usage;
   const details = [];
   if (job.calls_started) {
-    const unit = usesCLI(backend) ? 'CLI task' : 'call';
+    const unit = job.cross_backend ? 'step' : usesCLI(backend) ? 'CLI task' : 'call';
     details.push(`${job.calls_completed} of ${job.calls_started} ${unit}${job.calls_started === 1 ? '' : 's'} completed`);
   }
   if (reported?.prompt_tokens != null) details.push(`${reported.prompt_tokens} input · ${reported.completion_tokens} output tokens`);
-  if (reported?.cost != null) details.push(`${reported.currency} ${reported.cost} from reported usage`);
+  const costs = reported?.costs ?? (reported?.cost != null ? { [reported.currency]: reported.cost } : {});
+  for (const [currency, cost] of Object.entries(costs)) {
+    details.push(`${currency} ${cost} from ${reported.incomplete_cost ? 'priced calls only' : 'reported usage'}`);
+  }
   if (job.uncertain) details.push('The service may have charged this attempt.');
   return details.join(' · ');
 }
@@ -123,9 +126,11 @@ export function reviewDelivery(run, cancel) {
   const dialog = el('dialog', { className: 'arisu-agents delivery', ariaLabel: heading });
   run.preview = dialog;
   const { calls, images, documents } = review;
+  const proposed = calls.maximum - (job.calls_started || 0);
+  const unit = cli ? 'CLI task' : 'call';
   const limit = el('input', {
     type: 'number',
-    ariaLabel: cli ? 'CLI task limit' : 'Call limit',
+    ariaLabel: job.cross_backend ? 'Total step limit' : cli ? 'CLI task limit' : 'Call limit',
     min: (job.calls_started || 0) + 1,
     max: calls.maximum,
     value: calls.maximum,
@@ -212,14 +217,17 @@ export function reviewDelivery(run, cancel) {
         text('h3', `${where} · ${review.model}`),
         text('p', review.destination, 'location'),
         text('p', phase(job) || stages[review.stage]),
+        ...(review.effort ? [text('p', `${local ? 'Thinking' : 'Reasoning effort'} · ${review.effort}`)] : []),
         text('p', review.reason || job.error || '', 'warning'),
       ]),
       el('section', {}, [
         text(
           'h3',
-          cli
-            ? `${calls.maximum} CLI tasks maximum`
-            : `${calls.expected} expected ${calls.expected === 1 ? 'call' : 'calls'} · ${calls.maximum} maximum`,
+          job.cross_backend
+            ? `${proposed} ${unit}${proposed === 1 ? '' : 's'} in this approval · ${calls.maximum} total step${calls.maximum === 1 ? '' : 's'}`
+            : cli
+              ? `${calls.maximum} CLI tasks maximum`
+              : `${calls.expected} expected ${calls.expected === 1 ? 'call' : 'calls'} · ${calls.maximum} maximum`,
         ),
         text('p', usageSummary(job, run.backend)),
         text(

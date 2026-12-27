@@ -436,7 +436,7 @@ app.registerExtension({
 });
 
 /** Use one opaque selection in both Workbenches. Labels never participate in routing. */
-export function agentPicker(status, kind, id, nativeChoice, selectAgent) {
+export function agentPicker(status, kind, id, nativeChoice, selectAgent, { inheritLabel, inherited } = {}) {
   const choices = ['codex', 'grok'].map((key) => ({
     ...status?.agents?.[key],
     id: '',
@@ -468,6 +468,7 @@ export function agentPicker(status, kind, id, nativeChoice, selectAgent) {
   }
   const key = (item) => (item.id ? `${item.kind}:${item.id}` : item.kind);
   const picker = el('select', { ariaLabel: 'Agent', title: current.label }, [
+    ...(inheritLabel ? [el('option', { value: '', textContent: inheritLabel })] : []),
     ...choices.map((item) => el('option', { value: key(item), textContent: item.label })),
     el('option', { value: 'manage-api', textContent: 'API Profiles…' }),
     el('option', { value: 'manage-native', textContent: 'Local Models…' }),
@@ -477,13 +478,14 @@ export function agentPicker(status, kind, id, nativeChoice, selectAgent) {
       selection: current.direct ? { model_id: id, options: nativeChoice?.options } : undefined,
       choose: selectAgent,
     });
-  picker.value = key(current);
+  picker.value = inherited ? '' : key(current);
   picker.onchange = () => {
+    if (inheritLabel && !picker.value) return selectAgent('', '');
     const next = choices.find((item) => key(item) === picker.value);
     if (next) selectAgent(next.kind, next.id);
     else {
       const selected = picker.value === 'manage-native' ? 'native' : 'api';
-      picker.value = key(current);
+      picker.value = inherited ? '' : key(current);
       settings(selected);
     }
   };
@@ -496,10 +498,10 @@ export function agentPicker(status, kind, id, nativeChoice, selectAgent) {
   return { picker, settings, current, options };
 }
 
-export function saveNativeOptions(node, id, settings, status) {
+export function saveNativeOptions(node, id, settings, status, property = 'arisuNative') {
   const model = status?.native?.models?.find((item) => item.id === id);
   if (model) {
     node.properties ??= {};
-    node.properties.arisuNative = { revision: model.revision, options: settings ?? {} };
-  } else if (node.properties) delete node.properties.arisuNative;
+    node.properties[property] = { revision: model.revision, options: settings ?? {} };
+  } else if (node.properties) delete node.properties[property];
 }
