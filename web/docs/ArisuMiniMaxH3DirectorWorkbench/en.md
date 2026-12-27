@@ -42,6 +42,8 @@ A Codex or Grok director starts automatically. Writers using the same CLI also s
 
 Open **Review Draft → Activity** to follow each API call and retry. Activity shows any reasoning the provider shares. Expand **Agent response** to read the reply. Only validated replies contribute to the film draft.
 
+Workbench accepts up to 64 MiB per API stream, including repeated event metadata. The 2 MiB reasoning preview limit only stops further updates to that preview. See [API Profiles](../ArisuMiniMaxH3PromptWorkbench/en.md#api-profiles) for the other response limits. If a stream exceeds 64 MiB, turn off **Stream responses** or lower **Reasoning effort** and start a new plan or revision. **Approve retry** uses the original settings.
+
 A review expires after five minutes. **Cancel job** discards work in progress. If a writer fails, **Review retry** lets you authorize an additional attempt at that segment and resume in order. Earlier successful steps stay with the active job. An interrupted remote request may still incur a charge. If the job expires, the selected profile changes or an input file is replaced, generate again. Only a complete, validated draft can be applied. Your current film remains editable throughout.
 
 If Director reports an outdated agent image, open **Film Setup → Settings**, select the named provider, and click **Update CLI** before planning or refining a segment.

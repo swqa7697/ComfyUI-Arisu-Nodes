@@ -21,9 +21,13 @@ from .core import h3_json
 from .proxy_worker import LimitedOutput
 from .workbench_images import IMAGE_LIMIT
 
-RESPONSE_LIMIT = 2 * 1024 * 1024
+JSON_LIMIT = 2 * 1024 * 1024
+# SSE repeats completion metadata per delta. This allows 131,072 events
+# averaging 512 bytes, without buffering the stream or enlarging answers.
+STREAM_LIMIT = 64 * 1024 * 1024
 EVENT_LIMIT = 512 * 1024
 OUTPUT_LIMIT = 512 * 1024
+EVENT_TOO_LARGE = f"An API stream event exceeds the Workbench limit of {EVENT_LIMIT // 1024} KiB."
 HTTP_ERRORS = {
     400: "The endpoint rejected the model or request settings.",
     401: "Authentication failed. Check the configured API key.",
@@ -115,8 +119,7 @@ class _Answer:
 
     def __init__(self, activity: Optional[ApiActivity] = None):
         self.activity = activity
-        self.parts: List[str] = []
-        self.size = 0
+        self.content = bytearray()
         self.finish_reason: Optional[str] = None
         self.usage = None
 
@@ -149,10 +152,12 @@ class _Answer:
         if text is not None:
             if not isinstance(text, str):
                 raise InvalidResponse("Expected assistant text.")
-            self.size += len(text.encode("utf-8"))
-            if self.size > OUTPUT_LIMIT:
-                raise InvalidResponse("The assistant answer exceeds the output byte limit.")
-            self.parts.append(text)
+            encoded = text.encode("utf-8")
+            if len(self.content) + len(encoded) > OUTPUT_LIMIT:
+                raise InvalidResponse(
+                    f"The assistant answer exceeds the Workbench limit of {OUTPUT_LIMIT // 1024} KiB. Request a shorter answer."
+                )
+            self.content.extend(encoded)
         self.finish_reason = choice.get("finish_reason")
         if self.finish_reason not in (None, "stop", "length"):
             raise InvalidResponse("The API did not confirm normal completion.")
@@ -167,7 +172,7 @@ class _Answer:
                 "The API reached its output token limit. Reasoning can use this budget. "
                 "Increase Requested tokens or lower Reasoning effort in the profile, then start a new generation."
             )
-        text = "".join(self.parts)
+        text = self.content.decode("utf-8")
         if self.finish_reason != "stop" or not text.strip():
             raise InvalidResponse("The API did not finish a nonempty answer.")
         return GenerationResult(text, self.usage)
@@ -182,29 +187,42 @@ async def _response(response: aiohttp.ClientResponse, stream: bool, listing: boo
         raise InvalidResponse(f"HTTP {response.status}. {message}")
     buffer = bytearray()
     event = bytearray()
+    limit = STREAM_LIMIT if stream else JSON_LIMIT
     size = 0
     async for chunk in response.content.iter_chunked(16384):
         size += len(chunk)
-        if size > RESPONSE_LIMIT:
-            raise InvalidResponse("The API response exceeds 2 MiB.")
+        if size > limit:
+            maximum = f"the Workbench limit of {limit // (1024 * 1024)} MiB"
+            if listing:
+                raise InvalidResponse(f"The model list exceeds {maximum}. Enter the model ID manually.")
+            if stream:
+                raise InvalidResponse(
+                    f"The API stream exceeds {maximum} including event metadata. "
+                    "Turn off Stream responses or lower Reasoning effort, then start a new generation."
+                )
+            raise InvalidResponse(
+                f"The API JSON response exceeds {maximum}. Lower Reasoning effort or request a shorter answer, then start a new generation."
+            )
         buffer.extend(chunk)
         if not stream:
             continue
-        while b"\n" in buffer:
-            line, _, rest = buffer.partition(b"\n")
-            buffer = rest
-            line = line.removesuffix(b"\r")
+        # Consume each complete line once, retaining just the unfinished tail.
+        start = 0
+        while (end := buffer.find(b"\n", start)) >= 0:
+            line = buffer[start:end].removesuffix(b"\r")
+            start = end + 1
             if line.startswith(b"data:"):
                 event.extend(line[5:].lstrip(b" ") + b"\n")
+                if len(event) > EVENT_LIMIT:
+                    raise InvalidResponse(EVENT_TOO_LARGE)
             elif not line and event:
                 if event.strip() == b"[DONE]":
                     return answer.result()
                 answer.accept(_object(bytes(event)), True)
                 event.clear()
-            if len(event) > EVENT_LIMIT:
-                raise InvalidResponse("API event exceeds the size limit.")
+        del buffer[:start]
         if len(buffer) > EVENT_LIMIT:
-            raise InvalidResponse("API event exceeds the size limit.")
+            raise InvalidResponse(EVENT_TOO_LARGE)
     if stream:
         raise InvalidResponse("The API stream ended without a completion marker.")
     value = _object(bytes(buffer))

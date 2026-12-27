@@ -114,8 +114,15 @@ Save the profile and start a new generation to use the new settings. Neither Wor
 During generation, open **Generation Results → Activity**. In Director Workbench, open **Review Draft → Activity**.
 Each API call shows any reasoning the provider shares in `reasoning_content`. Expand **Agent response** to read the reply.
 With **Stream responses** enabled, the text updates as it arrives. Otherwise it appears when the call completes.
-Only the validated reply contributes to the draft. Reasoning stays in Activity. If Activity reaches its size limit,
-generation continues without further response previews.
+Only the validated reply contributes to the draft. Once a call exceeds 2 MiB of reasoning, Activity stops updating
+that reasoning preview and continues to show the answer. If Activity fills up, generation continues without further previews.
+
+Workbench accepts up to 64 MiB per API stream, including the metadata repeated in each event. Each event can contain
+up to 512 KiB of data. A non-streaming JSON response or model list can be up to 2 MiB. In either mode, the assistant
+answer can contain up to 512 KiB of UTF-8 text. Director also limits each structured result to 256 KiB.
+
+If a stream exceeds 64 MiB, try turning off **Stream responses** or lowering **Reasoning effort**. Save the profile
+and start a new generation. **Approve retry** repeats the failed call with the original settings and may incur another charge.
 
 ### Local Models
 
