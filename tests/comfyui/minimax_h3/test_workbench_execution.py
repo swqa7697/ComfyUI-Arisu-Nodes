@@ -16,11 +16,13 @@ import execution
 import folder_paths
 import nodes
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from comfy_extras.nodes_textgen import TextGenerateV2
 from PIL import Image
 
 from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE
-from src.arisu_nodes.minimax_h3 import agent_native, workbench_execution
+from src.arisu_nodes.minimax_h3 import agent_native, workbench_execution, workbench_routes
 from src.arisu_nodes.minimax_h3.agent_backends import GenerationRequest
 from src.arisu_nodes.minimax_h3.director_task import DirectorTask
 from src.arisu_nodes.minimax_h3.nodes import ArisuMiniMaxH3PromptWorkbench
@@ -403,15 +405,30 @@ def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serve
         assert not workbench_execution._native_pending and not workbench_execution._native_running
         assert queue.delete_queue_item(lambda entry: entry[1] == "other-render")
 
-        # Exercise both Workbenches with the newly installed model through actual staging,
-        # approval, scheduling and validation, including a reusable native configuration.
-        outcome = "workbench"
+        # Settings can test an unsaved model only with confirmation and its current revision.
         owner = Workbench(tmp_path / "user", tmp_path / "temp")
         owner.directory.mkdir()
         (owner.directory / CONFIG_NAME).write_text(CONFIG_TEMPLATE)
-        owner.profiles.native = agent_native
-        owner.server = server
-        native = {"agent": "native", "selection_id": second["id"], "revision": second["revision"]}
+        server.routes = web.RouteTableDef()
+        workbench_routes.register_routes(server, owner)
+
+        async def check_settings(item: Dict[str, Any], **fields: Any):
+            app = web.Application()
+            app.add_routes(server.routes)
+            async with TestClient(TestServer(app)) as client:
+                path = "/arisu/workbench/action"
+                test = {"agent": "native", "action": "test", "id": item["id"], "revision": item["revision"], **fields}
+                assert (await client.post(path, json=test)).status == 400
+                assert (await client.post(path, json={**test, "confirm": True, "revision": "old"})).status == 409
+                response = await client.post(path, json={**test, "confirm": True})
+                assert response.status == 200 and (await response.json())["success"]
+
+        outcome = "normal"
+        testing = worker.submit(asyncio.run, check_settings(second, options={"seed": 3}))
+        execute_one()
+        testing.result(timeout=3)
+        assert not owner.profiles.public(agent_native.catalog())
+
         saved = owner.profiles.change(
             {
                 "kind": "native",
@@ -419,6 +436,13 @@ def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serve
                 "profile": {"label": "Local", "model_id": second["id"], "model_revision": second["revision"], "options": {"seed": 3}},
             }
         )["profile"]
+        testing = worker.submit(asyncio.run, check_settings(saved))
+        execute_one()
+        testing.result(timeout=3)
+
+        # Both Workbenches must use saved profiles for actual writing.
+        outcome = "workbench"
+        native = {"agent": "native", "selection_id": second["id"], "revision": second["revision"]}
         profile = {"agent": "native", "selection_id": saved["id"], "revision": saved["revision"]}
         document = {
             "version": 1,
@@ -482,8 +506,17 @@ def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serve
         def answer(action: str) -> str:
             return "```text\n" + h3_prompt(action) + "\n```"
 
+        for task, options in (
+            ("prompt", native),
+            ("prompt", {**profile, "native_options": {}}),
+            ("plan", native),
+            ("plan", {**profile, "writer": native}),
+        ):
+            with pytest.raises(ValueError):
+                request(task, options)
+            assert not owner.jobs and not queue.get_tasks_remaining(), (task, options)
         answers.append(answer("private-standalone"))
-        assert request("prompt", native) == h3_prompt("private-standalone") and not observed[-1]
+        assert request("prompt", profile) == h3_prompt("private-standalone") and not observed[-1]
         answers.append(answer("private-motion"))
         assert request("prompt", profile, motion=True) == h3_prompt("private-motion")
         assert contexts[-1]["motion"]["previous_prompt"] == "private-previous" and observed[-1] == [(0, 0, 255)]
@@ -491,7 +524,7 @@ def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serve
         plan["segments"].append({**segment, "id": "end", "transition": "continuation", "overlap_frames": 22})
         answers.extend(["```json\n" + json.dumps(plan) + "\n```", answer("Hold on <Picture:box>."), answer("Pull back.")])
         before = len(loaded)
-        film = json.loads(request("plan", {**native, "effort": "on", "writer": {"effort": "off"}}))
+        film = json.loads(request("plan", {**profile, "effort": "on", "writer": {"effort": "off"}}))
         assert thinking[-3:] == [True, False, False]
         assert [row["director"]["task"] for row in contexts[-3:]] == ["plan", "write", "write"]
         assert contexts[-1]["director"]["previous"]["prompt"] == h3_prompt("Hold on <Picture:box>.")

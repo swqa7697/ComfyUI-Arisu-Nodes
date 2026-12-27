@@ -1364,12 +1364,8 @@ def workbench_options(value: Any) -> Dict[str, Any]:
         for key in ("selection_id", "revision"):
             item = value.get(key)
             if not isinstance(item, str) or not 1 <= len(item) <= 256 or "\x00" in item:
-                raise ValueError("Select the current model or profile in Workbench.")
+                raise ValueError("Select a saved profile in Workbench.")
             result[key] = item
-        if result["agent"] == "native" and "native_options" in value:
-            if not isinstance(value["native_options"], dict):
-                raise ValueError("Invalid native options.")
-            result["native_options"] = dict(value["native_options"])
         if set(value) - set(result) - {"context_length", "reference_notes", "frame_picture_tags"}:
             raise ValueError("Unknown Workbench option. Configure the connection in Settings.")
     elif result["agent"] not in AGENT_IDS:

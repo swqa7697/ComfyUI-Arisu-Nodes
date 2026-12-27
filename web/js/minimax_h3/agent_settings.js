@@ -115,10 +115,10 @@ async function confirmRemoval(agent, parent) {
 }
 
 /** Open the same management dialog from Settings or any Workbench node. */
-export function openAgentSettings(selected = 'codex', parent = document.body, options = {}) {
+export function openAgentSettings(selected = 'codex', parent = document.body, choose) {
   if (active) {
     active.focus();
-    return;
+    return active;
   }
   const dialog = el('dialog', { className: 'arisu-agents management', ariaLabel: 'Prompt Workbench Agents' });
   active = dialog;
@@ -202,12 +202,11 @@ export function openAgentSettings(selected = 'codex', parent = document.body, op
             tabButtons[categories.indexOf(selected)].focus();
           }
         },
-        selection: options.selection,
         choose:
-          options.choose &&
-          ((kind, id, settings) => {
+          choose &&
+          ((kind, id) => {
             dialog.close();
-            options.choose(kind, id, settings, latest);
+            choose(kind, id, latest);
           }),
       }),
     );
@@ -371,6 +370,7 @@ export function openAgentSettings(selected = 'codex', parent = document.body, op
   timer = setInterval(() => {
     if (!direct()) void refresh();
   }, 2000);
+  return dialog;
 }
 
 app.registerExtension({
@@ -436,7 +436,7 @@ app.registerExtension({
 });
 
 /** Use one opaque selection in both Workbenches. Labels never participate in routing. */
-export function agentPicker(status, kind, id, nativeChoice, selectAgent, { inheritLabel, inherited } = {}) {
+export function agentPicker(status, kind, id, selectAgent, { inheritLabel, inherited } = {}) {
   const choices = ['codex', 'grok'].map((key) => ({
     ...status?.agents?.[key],
     id: '',
@@ -445,63 +445,51 @@ export function agentPicker(status, kind, id, nativeChoice, selectAgent, { inher
     ready: !!status?.docker && !!status.agents?.[key]?.ready,
   }));
   for (const row of status?.profiles ?? []) choices.push({ ...row, label: (row.kind === 'api' ? 'API · ' : 'Local · ') + row.label });
-  for (const model of status?.native?.models ?? [])
-    choices.push({
-      ...model,
-      kind: 'native',
-      label: `Installed · ${model.label}`,
-      direct: true,
-      ready: !status.native.reason,
-      error: status.native.reason,
-    });
   const current = choices.find((item) => item.kind === kind && item.id === id) ?? {
     kind,
     id,
-    label: `Unavailable · ${id || kind}`,
+    label: kind === 'native' ? 'Choose a local profile' : `Unavailable · ${id || kind}`,
     ready: false,
-    error: kind === 'api' && !id ? 'Choose an API profile.' : 'Select an available agent or model.',
+    error:
+      kind === 'native'
+        ? 'Select a saved profile or create one in Local Models.'
+        : kind === 'api' && !id
+          ? 'Choose an API profile.'
+          : 'Select an available agent or model.',
   };
   if (!choices.includes(current)) choices.push(current);
-  if (current.direct && nativeChoice?.revision && current.revision !== nativeChoice.revision) {
-    current.ready = false;
-    current.error = 'Installed model changed. Choose it again in Local Models.';
-  }
   const key = (item) => (item.id ? `${item.kind}:${item.id}` : item.kind);
-  const picker = el('select', { ariaLabel: 'Agent', title: current.label }, [
-    ...(inheritLabel ? [el('option', { value: '', textContent: inheritLabel })] : []),
-    ...choices.map((item) => el('option', { value: key(item), textContent: item.label })),
-    el('option', { value: 'manage-api', textContent: 'API Profiles…' }),
-    el('option', { value: 'manage-native', textContent: 'Local Models…' }),
-  ]);
-  const settings = (selected = kind) =>
-    openAgentSettings(selected, document.body, {
-      selection: current.direct ? { model_id: id, options: nativeChoice?.options } : undefined,
-      choose: selectAgent,
-    });
-  picker.value = inherited ? '' : key(current);
-  picker.onchange = () => {
-    if (inheritLabel && !picker.value) return selectAgent('', '');
-    const next = choices.find((item) => key(item) === picker.value);
-    if (next) selectAgent(next.kind, next.id);
-    else {
-      const selected = picker.value === 'manage-native' ? 'native' : 'api';
-      picker.value = inherited ? '' : key(current);
-      settings(selected);
+  const settings = (selected = kind) => openAgentSettings(selected, document.body, selectAgent);
+  function createPicker({ shortcuts = true } = {}) {
+    const picker = el('select', { ariaLabel: 'Agent', title: current.label }, [
+      ...(inheritLabel ? [el('option', { value: '', textContent: inheritLabel })] : []),
+      ...choices.map((item) =>
+        el('option', { value: key(item), textContent: item.label, disabled: item.kind === 'native' && !item.ready }),
+      ),
+    ]);
+    if (shortcuts) {
+      picker.append(
+        el('option', { value: 'manage-api', textContent: 'API Profiles…' }),
+        el('option', { value: 'manage-native', textContent: 'Local Models…' }),
+      );
     }
-  };
+    picker.value = inherited ? '' : key(current);
+    picker.onchange = () => {
+      if (inheritLabel && !picker.value) return selectAgent('', '');
+      const next = choices.find((item) => key(item) === picker.value);
+      if (next) selectAgent(next.kind, next.id);
+      else if (shortcuts) {
+        const selected = picker.value === 'manage-native' ? 'native' : 'api';
+        picker.value = inherited ? '' : key(current);
+        settings(selected);
+      }
+    };
+    return picker;
+  }
   const options = { agent: kind };
   if (kind === 'api' || kind === 'native') {
     options.selection_id = id;
     options.revision = current.revision;
-    if (current.direct) options.native_options = { ...nativeChoice?.options };
   }
-  return { picker, settings, current, options };
-}
-
-export function saveNativeOptions(node, id, settings, status, property = 'arisuNative') {
-  const model = status?.native?.models?.find((item) => item.id === id);
-  if (model) {
-    node.properties ??= {};
-    node.properties[property] = { revision: model.revision, options: settings ?? {} };
-  } else if (node.properties) delete node.properties[property];
+  return { createPicker, settings, current, options };
 }

@@ -386,19 +386,12 @@ class Profiles:
         """Check the submitted revision and settings before applying any role override."""
         kind, identifier, revision = options["agent"], options["selection_id"], options["revision"]
         with self.lock:
-            if kind == "native" and re.fullmatch(r"[0-9a-f]{64}", identifier):
-                native = self.native.resolve(identifier, options.get("native_options", {}))
-                if native["revision"] != revision:
-                    raise AgentBusy("Local model changed. Refresh Settings.")
-                return native
             row = self._rows(kind).get(identifier)
             if not row:
                 raise ValueError("Profile unavailable. Select another profile.")
             if row["revision"] != revision:
                 raise AgentBusy("Profile changed. Refresh Settings and generate again.")
             if kind == "native":
-                if options.get("native_options"):
-                    raise ValueError("Edit saved loading options in Settings.")
                 native = self.native.resolve(row["model_id"], row["options"])
                 if native["revision"] != row["model_revision"]:
                     raise ValueError("Local model changed. Select it again.")

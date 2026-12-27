@@ -71,18 +71,17 @@ def register_routes(server: Any, owner: Workbench):
             raise ValueError("Confirm a test completion or choose model listing.")
         if set(value) - fields:
             raise ValueError("Unsupported settings action fields.")
-        options = workbench_options(
-            {
-                "agent": agent,
-                "selection_id": value.get("id"),
-                "revision": value.get("revision"),
-                **({"native_options": value["options"]} if "options" in value else {}),
-            }
-        )
+        options = workbench_options({"agent": agent, "selection_id": value.get("id"), "revision": value.get("revision")})
         if not owner.agents.guard.acquire(blocking=False):
             raise AgentBusy("Workbench is busy")
         try:
-            selection = owner.profiles.resolve(options)
+            if "options" in value:
+                # Only the confirmed synthetic test can use an unsaved local model.
+                selection = agent_native.resolve(options["selection_id"], value["options"])
+                if selection["revision"] != options["revision"]:
+                    raise AgentBusy("Local model changed. Refresh Settings.")
+            else:
+                selection = owner.profiles.resolve(options)
             if operation == "models":
                 key = owner.profiles.credential(selection)
                 return {"models": asyncio.run(agent_api.exchange(selection, key, None, time.monotonic() + 30, cancelled))}

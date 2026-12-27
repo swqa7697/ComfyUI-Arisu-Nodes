@@ -6,7 +6,7 @@ import { installSelectionGuards, preservingSelections, registerSelectionOwner } 
 import { moveItem, resourceId } from '../common/shared.js';
 import { registerTakeSource } from '../common/take_sources.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
-import { agentStatus } from './agent_settings.js';
+import { agentStatus, openAgentSettings } from './agent_settings.js';
 import { filmAgents } from './director_agents.js';
 import {
   ASPECTS,
@@ -146,6 +146,13 @@ function controls(node) {
       choices.map(([id, title]) => el('option', { value: id, textContent: title })),
     );
     input.value = value;
+    if (state.dialog?.classList.contains('film-setup')) {
+      const showSelection = () => {
+        input.title = input.selectedOptions[0]?.text ?? '';
+      };
+      showSelection();
+      input.addEventListener('change', showSelection);
+    }
     // The modal handles keyboard selection without a canvas mouseup to record the edit.
     input.onchange = () => {
       node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
@@ -211,7 +218,7 @@ function filmRequirements(ui, doc) {
   );
   field.classList.add('film-requirements');
   const input = field.querySelector('textarea');
-  input.rows = 11;
+  input.rows = 14;
   input.placeholder = 'Describe the film in your own words, or paste a Markdown brief.';
   return field;
 }
@@ -285,7 +292,7 @@ function generationRange(ui, film) {
         next.film.max_seconds = lastHigh;
       }, false);
   }
-  return [paired(low.field, high.field), warning];
+  return [low.field, high.field, warning];
 }
 
 function filmView(ui, doc, agents) {
@@ -333,7 +340,7 @@ function filmView(ui, doc, agents) {
         ),
       ]),
     ),
-    columns(
+    el('div', { className: 'film-agents' }, [
       agents.director.panel(
         ui,
         ui.select(
@@ -347,7 +354,7 @@ function filmView(ui, doc, agents) {
         ui,
         ui.select('Writing Skill for the Film', f.writing_skill, writerChoices(ui.state, f.writing_skill), update('writing_skill')),
       ),
-    ),
+    ]),
     ...(doc.outline
       ? [
           el('details', {}, [
@@ -713,8 +720,10 @@ function openEditor(ui, title, openerKey) {
   const { state, node } = ui;
   if (state.dialog?.open) return;
   const segmentEditor = title === SEGMENT;
+  const planning = title === FILM;
   let tab = PROMPT;
   const dialog = el('dialog', { className: 'arisu-director-dialog', ariaLabel: title });
+  dialog.classList.toggle('film-setup', planning);
   dialog.classList.toggle('segment-dialog', segmentEditor);
   dialog.classList.toggle('compact', title === LIBRARY);
   const close = ui.button('×', () => dialog.close());
@@ -725,7 +734,11 @@ function openEditor(ui, title, openerKey) {
   const heading = text('h2', title);
   const context = text('small', '');
   const browse = title === LIBRARY ? assetButton(ui, 'Browse assets', 'plus', () => browseAssets(ui)) : null;
-  const clearSegments = title === FILM ? ui.button('Clear all segments', () => confirmClearSegments(ui, dialog, clearSegments)) : null;
+  const settings = planning
+    ? ui.button('Settings', () => openAgentSettings().addEventListener('close', () => refresh(node), { once: true }))
+    : null;
+  settings?.setAttribute('aria-haspopup', 'dialog');
+  const clearSegments = planning ? ui.button('Clear all segments', () => confirmClearSegments(ui, dialog, clearSegments)) : null;
   clearSegments?.setAttribute('aria-haspopup', 'dialog');
   const headActions = row(browse ? [browse, close] : [close]);
   const head = el('header', { className: 'dialog-head bar' }, [el('div', { className: 'dialog-title' }, [heading, context]), headActions]);
@@ -787,7 +800,6 @@ function openEditor(ui, title, openerKey) {
     }
     const top = body.scrollTop;
     const planOpen = body.querySelector('details')?.open;
-    const planning = title === FILM;
     const revising = segmentEditor && tab === REVISION;
     const agents = planning || revising ? directorAgents(node, state) : null;
     if (planning) body.replaceChildren(...filmView(ui, doc, agents));
@@ -811,11 +823,12 @@ function openEditor(ui, title, openerKey) {
         clearSegments.disabled = !hasWork || !!state.rendering;
       }
       foot.replaceChildren(
+        ...(settings ? [settings] : []),
         meta(
           missingDirector
             ? 'Choose an available Director Skill in Film Setup.'
             : agents.error
-              ? 'Check the agent settings above.'
+              ? 'Check the agent settings.'
               : revising
                 ? 'Agent changes apply to the whole film.'
                 : 'Edits are saved as you work.',

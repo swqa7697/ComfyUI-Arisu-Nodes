@@ -5,7 +5,7 @@ import { el } from '../common/dom.js';
 import { installSelectionGuards, preservingSelections } from '../common/selection_context.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
 import { ACTIVITY_STYLE, openAgentActivity } from './agent_activity.js';
-import { agentPicker, agentStatus, saveNativeOptions } from './agent_settings.js';
+import { agentPicker, agentStatus } from './agent_settings.js';
 import { captureWorkbenchPrompt, effectiveBundles, inputSource } from './settings_broadcast.js';
 
 import { generationTime, workbenchSessions } from './workbench_sessions.js';
@@ -230,15 +230,13 @@ function render(node) {
     state.agents,
     value(node, 'agent') ?? 'codex',
     value(node, 'selection_id') ?? '',
-    node.properties?.arisuNative,
-    (kind, id, settings, status = state.agents) => {
+    (kind, id, status = state.agents) => {
       if (nodes.get(node) !== state) return;
       node.graph?.beforeChange?.();
       try {
         setWidget(node, widget(node, 'agent'), kind);
         const selection = widget(node, 'selection_id');
         if (selection) setWidget(node, selection, id);
-        saveNativeOptions(node, id, settings, status);
         state.agents = status;
       } finally {
         node.graph?.afterChange?.();
@@ -428,7 +426,7 @@ function render(node) {
     el('div', { className: 'section-title', textContent: 'Prompt Direction' }),
     el('fieldset', { className: 'generation-fields', onwheel: keepScrollWheel }, [
       el('div', { className: 'selectors' }, [
-        el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Agent' }), choice.picker]),
+        el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Agent' }), choice.createPicker()]),
         el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Skill' }), combo('skill', skills, 'Skill')]),
       ]),
       textField('requirements', 'Requirements', true, 'Describe the shot, motion, pacing…'),

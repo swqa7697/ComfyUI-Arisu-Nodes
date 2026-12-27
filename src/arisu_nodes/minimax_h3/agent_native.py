@@ -114,7 +114,7 @@ def _option(value: Any, spec: Dict[str, Any]) -> bool:
 
 
 def resolve(selection_id: str, options: Dict[str, Any]) -> Dict[str, Any]:
-    """Resolve a direct or saved choice against the same current installation snapshot."""
+    """Validate local profile settings against the current installation snapshot."""
     available = catalog()
     model = next((item for item in available["models"] if item["id"] == selection_id), None)
     if model is None:

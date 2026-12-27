@@ -24,13 +24,13 @@ A film can contain up to 128 segments and 256 library assets. The saved film doc
 
 ## Choose an agent and review calls
 
-In **Film Setup**, choose the **Director** agent for planning and revision. Choose the **Writer** agent for the segment prompts. Open **Settings** beside either role to manage [shared agents and profiles](../ArisuMiniMaxH3PromptWorkbench/en.md#agent-setup). A normal Run uses the selected finalized segment without contacting an agent.
+In **Film Setup**, choose **Director Agent** for planning and revision and **Writer Agent** for the segment prompts. Open **Settings** at the bottom left to manage [shared agents and profiles](../ArisuMiniMaxH3PromptWorkbench/en.md#agent-setup). After saving a profile, close Settings and select it in either agent menu. A normal Run uses the selected finalized segment without contacting an agent.
 
 - **Same as Director** follows the director’s agent and model. This is the default for new and existing workflows.
 - **Inherit** uses the selected agent’s saved setting for that role. A director override leaves the writer’s effort unchanged. For example, select one API profile for both roles and choose `max` for the director and `high` for the writer if the model supports both.
 - **API** uses the model in the selected profile. Choose a **Reasoning effort** the provider supports. With **Inherit** and a profile set to **Model default**, Workbench omits `reasoning_effort`. The explicit `none` option requests no reasoning.
 - **Codex** and **Grok Build** offer the models and effort levels available to your account. Select the same CLI explicitly in both roles to pick different models. If the saved effort is unavailable for the chosen model, **Inherit** shows the compatible default.
-- **Local Models** offer **Thinking** when the installed text generator exposes that control. Choose **Inherit**, **on** or **off**.
+- For local generation, [save a profile under **Local Models**](../ArisuMiniMaxH3PromptWorkbench/en.md#local-models). Select the saved profile for either role. If the generator supports **Thinking**, choose **Inherit**, **on** or **off**.
 
 Save the workflow to keep these choices. The same controls in **Revise Prompt** apply to the whole film. Edits affect future jobs and leave shared settings unchanged. Reselect API profiles after importing or duplicating a node.
 
@@ -44,7 +44,7 @@ Open **Review Draft → Activity** to follow each API call and retry. Activity s
 
 A review expires after five minutes. **Cancel job** discards work in progress. If a writer fails, **Review retry** lets you authorize an additional attempt at that segment and resume in order. Earlier successful steps stay with the active job. An interrupted remote request may still incur a charge. If the job expires, the selected profile changes or an input file is replaced, generate again. Only a complete, validated draft can be applied. Your current film remains editable throughout.
 
-If Director reports an outdated agent image, open **Settings** beside the affected role, select the named provider, and click **Update CLI** before planning or refining a segment.
+If Director reports an outdated agent image, open **Film Setup → Settings**, select the named provider, and click **Update CLI** before planning or refining a segment.
 
 If Grok fails during planning or refinement, open **Generation Results → Activity** and expand **Grok result details**. Check the failure category, HTTP status and recognized error code when available. Workbench hides raw error messages to protect private inputs.
 

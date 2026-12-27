@@ -56,7 +56,7 @@ GENERATION_TIMEOUT = 60 * 60
 
 def _role_options(value: Dict[str, Any], skill: str) -> Dict[str, Any]:
     """Accept only agent selection fields. The film owns all creative inputs."""
-    selection = {"model"} if value.get("agent", "codex") in AGENT_IDS else {"selection_id", "revision", "native_options"}
+    selection = {"model"} if value.get("agent", "codex") in AGENT_IDS else {"selection_id", "revision"}
     if value.keys() - {"agent", "effort", *selection}:
         raise ValueError("Unsupported Director option.")
     base = dict(value)
