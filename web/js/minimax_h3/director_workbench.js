@@ -332,7 +332,7 @@ function filmView(ui, doc, agents) {
           'Keyframe Picture Tags',
           f.frame_picture_tags,
           [
-            ['after_refs', 'After references'],
+            ['after_refs', 'After references (default)'],
             ['before_refs', 'Before references'],
             ['none', 'No keyframe tags'],
           ],

@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 MAX_LOG_LINE = 1024 * 1024
 MAX_OPERATION_LOG = 16 * 1024 * 1024
+MAX_REASONING_PREVIEW = 2 * 1024 * 1024
 
 
 def _redact(text: str, secret: str = "", final: bool = True) -> str:
@@ -184,13 +185,23 @@ class ApiActivity:
         self.operations = operations
         self.secret = secret
         self.call = call
-        self.parts: Dict[str, List[str]] = {"analysis": [], "agent": []}
+        self.parts = {"analysis": bytearray(), "agent": bytearray()}
         self.pending: Set[str] = set()
 
     def add(self, kind: str, text: Any):
-        if isinstance(text, str) and text and not self.operations.preview_full:
-            self.parts[kind].append(text)
-            self.pending.add(kind)
+        if not isinstance(text, str) or not text or self.operations.preview_full or kind not in self.parts:
+            return
+        # Bound stored reasoning even when many events arrive between flushes.
+        # Never finalize a partial snapshot that could end mid-credential.
+        part = self.parts[kind]
+        encoded = text.encode("utf-8", errors="ignore")
+        if kind == "analysis" and len(part) + len(encoded) > MAX_REASONING_PREVIEW:
+            del self.parts[kind]
+            self.pending.discard(kind)
+            self.operations.log(f"[progress] Reasoning preview reached {MAX_REASONING_PREVIEW // (1024 * 1024)} MiB. Generation continues.")
+            return
+        part.extend(encoded)
+        self.pending.add(kind)
 
     def flush(self, *, final: bool = False):
         """Publish redacted snapshots at the cancellation poll rate, not per token."""
@@ -199,7 +210,7 @@ class ApiActivity:
         entries = []
         for kind, parts in self.parts.items():
             if parts and (kind in self.pending or final):
-                text = _redact("".join(parts), self.secret, final)
+                text = _redact(parts.decode("utf-8"), self.secret, final)
                 if text:
                     entries.append({"kind": kind, "id": f"api:{self.call}:{kind}", "text": text, "details": ""})
         self.pending.clear()

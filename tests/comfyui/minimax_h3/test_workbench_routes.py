@@ -819,8 +819,6 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             return web.Response(status=int(mode), text=key)
         if mode == "bad-utf8":
             return web.Response(body=b'{"choices":"\xff"}')
-        if mode == "too-large":
-            return web.Response(body=b" " * (2 * 1024 * 1024 + 1))
         if mode == "invalid":
             return web.Response(body=b'{"choices":[],"choices":[]}')
         # Missing [DONE] must fail even if a test request already received a length event.
@@ -838,9 +836,28 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             packet = answer(finish, {"role": "assistant", "content": None if reasoning_only else text, "reasoning_content": thought})
             if mode == "tool":
                 packet["choices"][0]["message"]["tool_calls"] = [{"id": "bad"}]
+            if mode == "too-large":
+                # Valid JSON so only the byte limit can reject it.
+                return web.Response(body=json.dumps(packet).encode().ljust(2 * 1024 * 1024 + 1))
             return web.json_response(packet)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
+        if stage == "plan":
+            # Repeated event metadata alone can exceed 2 MiB before the outline arrives.
+            delta = {"object": "chat.completion.chunk", "model": data["model"], **answer(None, {"reasoning_content": "…"})}
+            frame = ("data: " + json.dumps(delta) + "\n\n").encode()
+            await response.write(frame * (2 * 1024 * 1024 // len(frame) + 1))
+        if mode == "oversized-stream":
+            # Even ignored SSE comments count toward the transfer limit.
+            comment = b":" + b" " * (64 * 1024 - 3) + b"\n\n"
+            for _ in range(1024):
+                await response.write(comment)
+        elif mode == "oversized-event":
+            thought = answer(None, {"reasoning_content": "x" * (512 * 1024)})
+            await response.write(("data: " + json.dumps(thought) + "\n\n").encode())
+        elif mode == "oversized-answer":
+            frame = ("data: " + json.dumps(answer(None, {"content": "x" * (256 * 1024)})) + "\n\n").encode()
+            await response.write(frame * 2)
         if reasoning_only:
             text = ""
         chunks = (
@@ -896,6 +913,9 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                         await asyncio.sleep(0.01)
                         continue
                     return state
+                if state["state"] == "retry_available":
+                    # Release an unexpected review before failing so teardown does not wait five minutes.
+                    await post("/release", {"id": state["id"]})
                 assert state["state"] in ("preparing", "generating", "cancelling"), state
                 await asyncio.sleep(0.01)
             raise AssertionError(state)
@@ -1033,8 +1053,9 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 assert result["success"] and result["truncated"]
                 assert result["usage"]["completion_tokens"] == (4096 if mode == "reasoning-only" else 10)
                 assert "private-reasoning" not in str(result) and "A short test." not in str(result)
-            cases.append("interrupted" if stream else "tool")
-            await post("/action", test, 400)
+            for mode in ("interrupted", "oversized-stream", "oversized-event", "oversized-answer") if stream else ("tool",):
+                cases.append(mode)
+                await post("/action", test, 400)
             assert not received
             path = await start(saved)
             state = await poll(path, "awaiting_approval")

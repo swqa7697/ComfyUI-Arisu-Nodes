@@ -675,6 +675,16 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
     preview.add("analysis", "\x1b[0mcredential\nNext")
     preview.flush()
     assert "credential" not in str(agents.logs) and "Next" in str(agents.logs)
+    # Stop an oversized reasoning preview without publishing a credential prefix or losing the reply.
+    preview.add("analysis", " example-")
+    preview.flush()
+    for _ in range(8):
+        preview.add("analysis", "x" * (256 * 1024))
+    preview.add("analysis", "credential")
+    preview.add("agent", "The complete reply")
+    preview.flush(final=True)
+    assert "example-" not in str(agents.logs) and "credential" not in str(agents.logs)
+    assert "The complete reply" in str(agents.logs)
     # Long Director jobs can exhaust preview space without losing the next call's progress.
     agents.log_bytes = MAX_OPERATION_LOG - 1024
     preview.add("agent", "x" * 2048)
