@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Use shared Chat Completions profiles or local ComfyUI models to draft prompts in Prompt Workbench and to plan films or revise segments in Director Workbench. Follow API replies and any reasoning the provider shares in Activity.
+- Use shared Chat Completions profiles or local ComfyUI models to draft prompts in Prompt Workbench and to plan films or revise segments in Director Workbench. Director Workbench matches attached images and video stills to their original library assets when a model cites an attachment ID. Follow API replies and any reasoning the provider shares in Activity.
 - Review the destination, guides and their linked documents, selected frames, estimated cost and call limit before API or local generation. Approve segment writing after the director plans a film or revises a segment.
 - Choose a custom director independently of the film and segment writers. Add guides under `user/__arisu_nodes/skills/director/` and `user/__arisu_nodes/skills/writing/`. Existing custom writers remain available.
 

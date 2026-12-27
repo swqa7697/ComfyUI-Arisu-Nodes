@@ -241,7 +241,11 @@ def compile_request(job: Any, stage: str, context: Dict[str, Any], schema: Optio
     creative = _project(context, assets, mime)
     system = _POLICY + "\n" + _STAGES[stage]
     if stage != "prompt":
-        system += " Use stable library IDs in Director tags. Respect all locks and use only supplied writer IDs."
+        system += (
+            " Copy director.library[].id exactly for bindings[].asset_id and media tags. "
+            "For non-motion attachments, assets[].resource_id is the library ID. assets[].id identifies only the attached image. "
+            "Respect all locks and use only supplied writer IDs."
+        )
     if schema is None:
         system += "\n" + _WRITER_FORMAT
     else:

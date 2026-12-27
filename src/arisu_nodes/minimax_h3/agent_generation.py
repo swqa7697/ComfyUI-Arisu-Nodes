@@ -46,6 +46,11 @@ def _expected(context: Dict[str, Any]) -> int:
 
 def _correction(stage: str, error: ValueError) -> str:
     """Translate a failed validation into a bounded, non-sensitive correction."""
+    if isinstance(error, director_generation.InvalidBinding):
+        return (
+            "Check each binding. Include only asset_id and role. Copy asset_id exactly from director.library[].id, including hyphens. "
+            "For images and video stills use assets[].resource_id. Never copy assets[].id or bind motion stills."
+        )
     reason = str(error).lower()
     if "tag" in reason:
         return "Correct the media tags. Cite only assigned inputs, never image attachment IDs or unbound references."
@@ -306,7 +311,7 @@ class GenerationJob:
         self,
         stage: str,
         context: Dict[str, Any],
-        validate: Callable[[str], Any],
+        validate: Callable[[str, List[Dict[str, Any]]], Any],
         *,
         schema: Optional[Dict[str, Any]] = None,
         segment_index: int = 0,
@@ -353,7 +358,7 @@ class GenerationJob:
                     result = dispatch(self.owner, job, delivery.request, body, self.deadline)
                 self._record(result.usage)
                 self._current(before_dispatch=False)
-                accepted = validate(result.text)
+                accepted = validate(result.text, delivery.images)
             except AgentBusy:
                 raise
             except ValueError as error:
@@ -393,7 +398,7 @@ class GenerationJob:
             draft = director_generation.generate(self.job, context, self.invoke, prepare_writers=None if self.cli else self.prepare_writers)
         else:
 
-            def standalone(text: str) -> str:
+            def standalone(text: str, _images: List[Dict[str, Any]]) -> str:
                 prompt = writer_prompt(text, self.job.options["skill"])
                 if any(tag[0] not in context["hybrid_tags"] for tag in TAG.finditer(prompt)):
                     raise ValueError("Invalid media tag. Use only numbered slots from hybrid_tags.")

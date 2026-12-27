@@ -8,7 +8,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List
 
 import pytest
 import torch
@@ -18,6 +18,7 @@ from safetensors.torch import save_file
 
 from src.arisu_nodes.common.media import MediaRef, revision_for
 from src.arisu_nodes.minimax_h3 import agent_generation, director_generation, media, nodes, workbench, workbench_execution
+from src.arisu_nodes.minimax_h3.agent_budget import retained
 from src.arisu_nodes.minimax_h3.agent_context import compile_request
 from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, preparation_graph, workbench_options
 from src.arisu_nodes.minimax_h3.director_task import DirectorTask
@@ -783,8 +784,15 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
     outline = {"version": 1, "outline": "A farewell", "continuity": "Noon", "coverage": coverage, "segments": [first, last]}
     previews = []
 
-    def invoke(phase: str, data: Dict[str, Any], accept: Callable[[str], Any], **progress: Any) -> Any:
+    def invoke(phase: str, data: Dict[str, Any], validate: Callable[[str, List[Dict[str, Any]]], Any], **progress: Any) -> Any:
+        images = retained(data["assets"], 3)
+
+        def accept(text: str) -> Any:
+            return validate(text, images)
+
         if phase == "plan":
+            # The same video has both delivered and omitted stills. Only a delivered ID can stand for it.
+            omitted = next(a["id"] for a in data["assets"] if a not in images)
             for change in (
                 {"coverage": coverage * 2},
                 {"coverage": [{"requirement": "Goodbye", "segment_ids": ["unknown"]}]},
@@ -794,11 +802,13 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
                 {"segments": [{**first, "skill": "bundled:no-ref"}, last]},
                 {"segments": [first, {**last, "skill": "bundled:with-ref"}]},
                 {"segments": [first, {**last, "overlap_frames": 56, "seconds": 5}]},
-                {"segments": [{**first, "bindings": [{"role": "image", "asset_id": assets[0]["id"]}]}, last]},
+                {"segments": [{**first, "bindings": [{"role": "video", "asset_id": omitted}]}, last]},
             ):
                 with pytest.raises(ValueError):
                     accept(json.dumps({**outline, **change}))
-            return accept(json.dumps(outline))
+            still = next(a["id"] for a in images if a["resource_id"] == "pan")
+            bindings = [{"role": "video", "asset_id": still}, *first["bindings"][1:]]
+            return accept(json.dumps({**outline, "segments": [{**first, "bindings": bindings}, last]}))
         direction = data["director"]
         assert len(previews) == 2 and previews[1]["director"]["previous"]["prompt"] is None
         assert [row["id"] for row in direction["writing_skills"]] == [direction["segments"][0]["skill"]]
@@ -810,6 +820,7 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
             for invalid in (
                 h3_prompt("<Audio:pan>"),
                 h3_prompt("<Picture:secret>"),
+                h3_prompt(f"<Video:{data['assets'][1]['id']}>"),
                 "<think>secret</think>",
                 "<tool_call/>",
                 "x" * 7001,
@@ -826,6 +837,7 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
         return accept("```text\n" + h3_prompt("Wave slowly.", references=False) + "\n```")
 
     draft = json.loads(director_generation.generate(job, context, invoke, prepare_writers=previews.extend))
+    assert draft["segments"][0]["bindings"] == first["bindings"]
     assert draft["coverage"] == {"Goodbye": ["wave"]} and draft["segments"][1]["skill_locked"]
     assert (
         draft["segments"][1]["prompt"] == h3_prompt("Wave slowly.", references=False)
@@ -837,18 +849,18 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
     context = job_context(job, assets, job.resources)
     context["director"] = job.director.stage(job.directory / "skill", skills, 1024 * 1024, skill_catalog(user, directors=True))
 
-    def revise(phase: str, data: Dict[str, Any], accept: Callable[[str], Any], **progress: Any) -> Any:
+    def revise(phase: str, data: Dict[str, Any], accept: Callable[[str, List[Dict[str, Any]]], Any], **progress: Any) -> Any:
         if phase == "write":
             assert data["director"]["original_prompt"] == "Go inside." and data["director"]["next_opening"] == "Look up"
             with pytest.raises(ValueError):
-                accept("```text\n" + h3_prompt("<Picture 2>") + "\n```")
-            return accept("```text\n" + h3_prompt("Walk through the doorway.") + "\n```")
+                accept("```text\n" + h3_prompt("<Picture 2>") + "\n```", data["assets"])
+            return accept("```text\n" + h3_prompt("Walk through the doorway.") + "\n```", data["assets"])
         result = {"version": 1, "suggestions": ["Extend the wave."]}
         segment = first
         for invalid in ({"seconds": 0.8}, {"id": "wave"}, {"uid": "forged"}, {"prompt": "<Picture 2>"}):
             with pytest.raises(ValueError):
-                accept(json.dumps({**result, "segment": {**segment, **invalid}}))
-        return accept(json.dumps({**result, "segment": segment}))
+                accept(json.dumps({**result, "segment": {**segment, **invalid}}), data["assets"])
+        return accept(json.dumps({**result, "segment": segment}), data["assets"])
 
     revision = json.loads(director_generation.generate(job, context, revise))
     assert revision["segment"]["id"] == "arrival" and revision["suggestions"] == ["Extend the wave."]

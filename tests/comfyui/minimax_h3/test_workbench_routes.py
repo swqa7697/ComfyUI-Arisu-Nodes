@@ -747,16 +747,23 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             stage = task.get("task", "prompt")
             label = task["selected"] if stage == "write" else stage
             received.append(label)
+            attachment = context["assets"][0]["id"]
             if stage == "plan":
                 rows = [segment] + [{**segment, "id": f"s{i}", "transition": "continuation", "overlap_frames": 22} for i in range(2, 8)]
+                # The director may copy the image attachment ID alongside literal library IDs.
+                rows[0] = {**segment, "bindings": [{"asset_id": attachment, "role": "image"}]}
                 coverage = [{"requirement": "Open", "segment_ids": ["s1"]}] if streaming else {"Open": ["s1"]}
                 text = json.dumps({"version": 1, "outline": "Arrival", "continuity": "Same box", "coverage": coverage, "segments": rows})
             elif stage == "refine":
-                text = json.dumps({"version": 1, "segment": segment, "suggestions": []})
+                replacement = segment
+                if streaming and not context.get("retry_feedback"):
+                    replacement = {**segment, "bindings": [{"asset_id": "invented-private-id", "role": "image"}]}
+                assert "invented-private-id" not in raw
+                text = json.dumps({"version": 1, "segment": replacement, "suggestions": []})
             else:
                 assert "response_format" not in data
                 assert all("sequence-director" not in guide["document"] for guide in packet["guides"])
-                action = "Close <Picture:box>." if task.get("original_prompt") else "Hold on the box. 雨"
+                action = f"Close <Picture:{attachment}>." if task.get("original_prompt") else "Hold on the box. 雨"
                 text = "```markdown\n" + h3_prompt(action) + "\n```"
                 if label == "s4" and received.count("s4") == 1:
                     text = "```text\n" + h3_prompt("An invented <Picture:missing>.") + "\n```"
@@ -1004,9 +1011,14 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             assert received == ["prompt", "plan", "s1", "s2", "s3", "s4", "s4", "s5", "s6", "s7"]
             draft = json.loads(result["draft"])
             assert len(draft["segments"]) == 7 and draft["coverage"] == {"Open": ["s1"]}
+            assert draft["segments"][0]["bindings"] == segment["bindings"]
             document.update(segments=draft["segments"], selected="s1")
             path = await start(saved, "refine")
             await approve(path, await poll(path, "awaiting_approval"))
+            if stream:
+                retry = await poll(path, "retry_available")
+                assert not retry["draft"] and "invented-private-id" not in retry["review"]["reason"]
+                await approve(path, retry, "retry")
             await approve(path, await poll(path, "awaiting_revised_approval"))
             result = await poll(path, "complete")
             assert json.loads(result["draft"])["segment"]["prompt"] == h3_prompt("Close <Picture:box>.")

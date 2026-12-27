@@ -285,7 +285,10 @@ def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serve
         def decode(self, ids: List[int]) -> str:
             if ids != [7]:
                 return ""
-            return "<think>private-thought</think>\n" + (answers.pop(0) if answers else "private-answer")
+            reply = answers.pop(0) if answers else "private-answer"
+            if "{attachment}" in reply:
+                reply = reply.replace("{attachment}", contexts[-1]["assets"][0]["id"])
+            return "<think>private-thought</think>\n" + reply
 
     def load(self: Any, clip_name: str, **kwargs: Any) -> Tuple[Any]:
         loaded.append(clip_name)
@@ -494,9 +497,11 @@ def _check_native_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serve
         assert len(loaded) == before + 2 and states[-2] is not states[-1]
         assert observed[-2:] == [[(255, 0, 0)], [(255, 0, 0)]]
         document.update(film, selected="arrival")
-        revised = {"version": 1, "segment": segment, "suggestions": []}
-        answers.extend(["```json\n" + json.dumps(revised) + "\n```", answer("Pan to <Picture:box>.")])
+        revision = {**segment, "bindings": [{"asset_id": "{attachment}", "role": "image"}]}
+        revised = {"version": 1, "segment": revision, "suggestions": []}
+        answers.extend(["```json\n" + json.dumps(revised) + "\n```", answer("Pan to <Picture:{attachment}>.")])
         draft = json.loads(request("refine", profile))
         assert [c["director"]["task"] for c in contexts[-2:]] == ["refine", "write"]
+        assert draft["segment"]["bindings"] == segment["bindings"]
         assert draft["segment"]["prompt"] == h3_prompt("Pan to <Picture:box>.") and "previous_prompt" not in contexts[-1]["motion"]
         assert document["segments"][0]["prompt"] == h3_prompt("Hold on <Picture:box>.")
