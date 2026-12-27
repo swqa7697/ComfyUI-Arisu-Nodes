@@ -733,6 +733,11 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
         assert request.path == ("/other/chat" if streaming else "/team/v3/respond")
         assert data["stream"] is streaming and data["model"] == ("second" if streaming else "manual-id")
         assert ("max_completion_tokens" in data) is streaming and ("max_tokens" in data) is not streaming
+        assert data["max_completion_tokens" if streaming else "max_tokens"] == 4096
+        if streaming:
+            assert data["reasoning_effort"] == "low"
+        else:
+            assert "reasoning_effort" not in data
         assert "tools" not in data and "temperature" not in data
         content = data["messages"][1]["content"]
         text = "A short test."
@@ -782,29 +787,35 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             return web.Response(body=b" " * (2 * 1024 * 1024 + 1))
         if mode == "invalid":
             return web.Response(body=b'{"choices":[],"choices":[]}')
-        usage = {"prompt_tokens": 100, "completion_tokens": 10}
+        # Missing [DONE] must fail even if a test request already received a length event.
+        reasoning_only = mode == "reasoning-only" or (mode == "interrupted" and len(content) == 1)
+        finish = "length" if reasoning_only or mode == "truncated" else "stop"
+        usage = {"prompt_tokens": 100, "completion_tokens": 4096 if reasoning_only else 10}
 
-        def answer(finish: Optional[str], body: Dict[str, Any]) -> Dict[str, Any]:
-            return {"choices": [{"index": 0, "finish_reason": finish, "delta" if streaming else "message": body}], "usage": usage}
+        def answer(reason: Optional[str], body: Dict[str, Any]) -> Dict[str, Any]:
+            choice = {"index": 0, "finish_reason": reason, "delta" if streaming else "message": body}
+            return {"choices": [choice], "usage": None if streaming and finish == "length" else usage}
 
         image_echo = " data:image/png;base64,ZmFrZQ=="
         if not streaming:
             thought = "private-reasoning 雪 " + credentials[0] + image_echo
-            packet = answer(
-                "length" if mode == "truncated" else "stop", {"role": "assistant", "content": text, "reasoning_content": thought}
-            )
+            packet = answer(finish, {"role": "assistant", "content": None if reasoning_only else text, "reasoning_content": thought})
             if mode == "tool":
                 packet["choices"][0]["message"]["tool_calls"] = [{"id": "bad"}]
             return web.json_response(packet)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
+        if reasoning_only:
+            text = ""
         chunks = (
             answer(None, {"role": "assistant", "reasoning_content": "private-", "content": None}),
             answer(None, {"reasoning_content": "reasoning 雪 " + key, "content": text[:6]}),
             answer(None, {"reasoning_content": credentials[1][len(key) :] + image_echo}),
             answer(None, {"content": text[6:]}),
-            answer("stop", {}),
+            answer(finish, {}),
         )
+        if finish == "length":
+            chunks += ({"choices": [], "usage": usage},)
         for index, chunk in enumerate(chunks):
             data = ("data: " + json.dumps(chunk, ensure_ascii=False) + "\r\n\r\n").encode()
             await response.write(data[:23])
@@ -938,8 +949,10 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 },
             }
             if stream:
+                profile["generation"]["reasoning_effort"] = "low"
                 profile["pricing"] = {"currency": "USD", "input_per_million": "1.00", "output_per_million": "3.00"}
             for bad in (
+                {"generation": {**profile["generation"], "reasoning_effort": "unknown"}},
                 {"chat_path": "../escape"},
                 {"base_url": "https://127.0.0.1"},
                 {"base_url": "https://name@one.example.org"},
@@ -960,7 +973,17 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             else:
                 await post("/action", {**action, "action": "models"}, 400)
             await post("/action", {**action, "action": "test"}, 400)
-            assert (await post("/action", {**action, "action": "test", "confirm": True}))["success"]
+            test = {**action, "action": "test", "confirm": True}
+            result = await post("/action", test)
+            assert result["success"] and not result.get("truncated")
+            for mode in ("reasoning-only", "truncated"):
+                cases.append(mode)
+                result = await post("/action", test)
+                assert result["success"] and result["truncated"]
+                assert result["usage"]["completion_tokens"] == (4096 if mode == "reasoning-only" else 10)
+                assert "private-reasoning" not in str(result) and "A short test." not in str(result)
+            cases.append("interrupted" if stream else "tool")
+            await post("/action", test, 400)
             assert not received
             path = await start(saved)
             state = await poll(path, "awaiting_approval")
@@ -1027,7 +1050,7 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             received.clear()
 
             for mode in (
-                ("interrupted", "hold")
+                ("truncated", "interrupted", "hold")
                 if stream
                 else ("truncated", "invalid", "bad-utf8", "too-large", "redirect", "401", "403", "413", "429", "503", "tool")
             ):

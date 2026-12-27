@@ -80,7 +80,7 @@ In **Settings → Arisu Nodes → Workflow**, enable **Save Node Layer Order** t
 
 Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft. Prompt and Director Workbench share the same agent settings.
 
-1. Open **Settings → Arisu Nodes → Prompt Workbench → Agents**. Under **API Profiles**, add a compatible Chat Completions endpoint and model. For generation on the ComfyUI host, choose an installed text generator under **Local Models**. For Codex or Grok, set up Docker with Linux container support on the host, build the agent image, sign in, and select a model.
+1. Open **Settings → Arisu Nodes → Prompt Workbench → Agents**. Under **API Profiles**, add a compatible Chat Completions endpoint and model. For reasoning models, [set the token budget and optional reasoning effort](web/docs/ArisuMiniMaxH3PromptWorkbench/en.md#api-profiles). For generation on the ComfyUI host, choose an installed text generator under **Local Models**. For Codex or Grok, set up Docker with Linux container support on the host, build the agent image, sign in, and select a model.
 2. In **Prompt Workbench**, choose your agent and writing skill. Enter your **Requirements**. Connect **Video Settings** and **Resource Studio** to supply clip settings and references. For a continuation, the agent uses the previous clip’s final frames and its saved prompt when available. Describe what happens next in **Requirements**.
 3. Click **Generate prompt**. For API and local models, review the destination, images and call limit, then approve generation. Review the **Output Prompt** in **Generation results**, then select **Apply to Workbench** to use it.
 

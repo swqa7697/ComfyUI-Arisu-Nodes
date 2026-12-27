@@ -160,7 +160,17 @@ def api_profile(value: Any) -> Dict[str, Any]:
         data["capabilities"] = {**limits, "max_images": 0, "image_types": []}
     generation = _fields(
         data.get("generation"),
-        {"max_tokens_field", "output_tokens", "stream", "structured_output", "timeout_seconds", "temperature", "top_p", "seed"},
+        {
+            "max_tokens_field",
+            "output_tokens",
+            "reasoning_effort",
+            "stream",
+            "structured_output",
+            "timeout_seconds",
+            "temperature",
+            "top_p",
+            "seed",
+        },
     )
     _integer(generation, "output_tokens", 1, min(window - 1, output))
     _integer(generation, "timeout_seconds", 1, 3600)
@@ -170,6 +180,16 @@ def api_profile(value: Any) -> Dict[str, Any]:
         or type(generation.get("stream")) is not bool
     ):
         raise ValueError("Check the token field, streaming and structured output mode.")
+    if "reasoning_effort" in generation and generation["reasoning_effort"] not in (
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ):
+        raise ValueError("Choose a supported reasoning effort or use the model default.")
     for key, high in (("temperature", 2), ("top_p", 1)):
         if key in generation and (type(generation[key]) not in (float, int) or not 0 <= generation[key] <= high):
             raise ValueError("Invalid " + key)

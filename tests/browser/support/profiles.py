@@ -47,7 +47,13 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             elif action == "action":
                 if data["action"] == "test":
                     assert data["confirm"]
-                    route.fulfill(json={"success": True, "usage": {"prompt_tokens": 10, "completion_tokens": 18}})
+                    selected = profiles.resolve({"agent": "api", "selection_id": data["id"], "revision": data["revision"]})
+                    generation = selected["generation"]
+                    if generation.get("reasoning_effort") == "low":
+                        usage = {"prompt_tokens": 10, "completion_tokens": generation["output_tokens"]}
+                        route.fulfill(json={"success": True, "truncated": True, "usage": usage})
+                    else:
+                        route.fulfill(json={"success": True, "usage": {"prompt_tokens": 10, "completion_tokens": 18}})
                 elif data["action"] == "refresh":
                     native["models"].append({"label": "new/shared", "id": "b" * 64, "revision": "b1"})
                     route.fulfill(json={"native": native})
@@ -186,6 +192,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 field("WebP").check()
                 if index == 2:
                     field("Chat path").fill("run")
+                    field("Reasoning effort").select_option("low")
                     field("Models path").fill("list")
                     field("Authentication").select_option("header")
                     field("Header name").fill("X-API-Key")
@@ -212,6 +219,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             expect(settings).to_contain_text("Test complete")
             second.get_by_role("button", name="Edit").click()
             expect(settings.get_by_label("API key", exact=True)).to_have_value("")
+            expect(settings.get_by_label("Reasoning effort")).to_have_value("low")
             settings.get_by_label("Authentication").select_option("none")
             settings.get_by_role("button", name="Back").click()
             second.get_by_role("button", name="Edit").click()
@@ -229,6 +237,19 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             expect(second).to_contain_text("suggested-model")
             expect(second).to_contain_text("Cost unavailable")
             screenshot(page, name, "api-profiles")
+            second.get_by_role("button", name="Test").click()
+            expect(settings).to_contain_text("3000")
+            expect(settings).to_contain_text("low")
+            screenshot(page, name, "api-test")
+            settings.get_by_role("button", name="Run test").click()
+            expect(settings.locator(".profiles [role=status]")).to_contain_text("3000")
+            screenshot(page, name, "api-truncated")
+            second.get_by_role("button", name="Edit").click()
+            settings.get_by_label("Reasoning effort").select_option("")
+            settings.get_by_role("button", name="Save profile").click()
+            second.get_by_role("button", name="Edit").click()
+            expect(settings.get_by_label("Reasoning effort")).to_have_value("")
+            settings.get_by_role("button", name="Back").click()
             first.get_by_role("button", name="Use profile").click()
             expect(generate).to_be_enabled()
             generate.click()

@@ -87,9 +87,6 @@ def register_routes(server: Any, owner: Workbench):
                 key = owner.profiles.credential(selection)
                 return {"models": asyncio.run(agent_api.exchange(selection, key, None, time.monotonic() + 30, cancelled))}
             request = GenerationRequest("test", "Write one short synthetic camera direction.", "Pan slowly across a blue cube.", ())
-            if agent == "api":
-                generation = selection["generation"]
-                selection["generation"] = {**generation, "output_tokens": min(64, generation["output_tokens"])}
             token_estimate(
                 len(request.text) + len(request.system),
                 0,
@@ -98,7 +95,12 @@ def register_routes(server: Any, owner: Workbench):
             )
             job = SimpleNamespace(id=uuid.uuid4().hex, node_id="1", phase="test", options=options, selection=selection, cancelled=cancelled)
             data = agent_api.payload(selection, request) if agent == "api" else None
-            result = dispatch(owner, job, request, data, time.monotonic() + 120)
+            deadline = time.monotonic() + selection["generation"].get("timeout_seconds", 120)
+            try:
+                result = dispatch(owner, job, request, data, deadline)
+            except agent_api.OutputTokenLimit as error:
+                # Only the settings test can confirm connectivity without a complete answer.
+                return {"success": True, "truncated": True, "usage": error.usage}
             return {"success": True, "usage": result.usage}
         finally:
             owner.agents.guard.release()
