@@ -194,11 +194,12 @@ def apply_selection(item: Resource, info: Mapping[str, Any], ratio: Optional[str
     return result
 
 
-def build_bundle(roots: Mapping[str, str], text: str, ratio: str) -> ResourceBundle:
+def build_bundle(roots: Mapping[str, str], text: str, ratio: str, *, defer_audio: bool = False) -> ResourceBundle:
     """Validate active sources and group immutable descriptors for Hybrid."""
     first, last, references = parse_resources(text)
     keys = [validate_source(roots, item, ratio) if item is not None and not item.muted else None for item in (first, last)]
-    active = [validate_source(roots, item) for item in references if not item.muted]
+    resolve = validate_workbench_source if defer_audio else validate_source
+    active = [resolve(roots, item) for item in references if not item.muted]
     return ResourceBundle(*keys, *(tuple(item for item in active if item.kind == kind) for kind in ("image", "video", "audio")))
 
 

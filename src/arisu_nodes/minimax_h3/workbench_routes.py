@@ -241,7 +241,7 @@ def register_routes(server: Any, owner: Workbench):
             if role_options and "director" not in value:
                 raise ValueError("Role options require Director Workbench.")
             direct = options.get("agent") in ("native", "api")
-            owned_submission = direct or role_options or "owner" in value or "submission_id" in value
+            owned_submission = direct or role_options or "audio_analysis" in options or "owner" in value or "submission_id" in value
             if owned_submission:
                 token, submission = value.get("owner"), value.get("submission_id")
                 if not all(isinstance(key, str) and re.fullmatch("[A-Za-z0-9_-]{24,160}", key) for key in (token, submission)):
@@ -357,7 +357,27 @@ def register_routes(server: Any, owner: Workbench):
         except (OSError, ValueError):
             raise web.HTTPNotFound() from None
 
-    @routes.post("/arisu/workbench/jobs/{identifier}/{decision:approve|retry}")
+    @routes.post("/arisu/workbench/clear-audio-cache")
+    async def clear_audio(request: web.Request) -> web.Response:
+        try:
+            value = await body(request)
+            token = request.headers.get("X-Arisu-Owner", "")
+            if set(value) != {"workflow", "node_id"} or not re.fullmatch("[A-Za-z0-9_-]{24,160}", token):
+                raise ValueError
+            workflow, node = value["workflow"], value["node_id"]
+            if not isinstance(workflow, str) or not isinstance(node, str):
+                raise TypeError
+            with owner.lock:
+                for job in owner.jobs.values():
+                    if (audio := job.audio) and (job.workflow, job.node_id, job.owner_token) == (workflow, node, token):
+                        audio.cache_results = False
+                for director in (True, False):
+                    owner.voices.clear(session=(workflow, node, token, director))
+            return web.json_response({"cleared": True}, headers={"Cache-Control": "no-store"})
+        except (TypeError, ValueError):
+            return web.json_response({"error": "Invalid audio cache request."}, status=400)
+
+    @routes.post("/arisu/workbench/jobs/{identifier}/{decision:approve|retry|review-audio|check-audio}")
     async def decide(request: web.Request) -> web.Response:
         try:
             job = owned(request, request.match_info["identifier"])
@@ -366,12 +386,18 @@ def register_routes(server: Any, owner: Workbench):
         except ValueError:
             raise web.HTTPNotFound() from None
         try:
-            await asyncio.to_thread(job.generation.decide, request.match_info["decision"], await body(request))
-            return web.json_response({"accepted": True})
+            action = request.match_info["decision"]
+            value = await body(request)
+            if action in ("review-audio", "check-audio"):
+                result = await asyncio.to_thread(job.generation.review_audio, action, value)
+            else:
+                await asyncio.to_thread(job.generation.decide, action, value)
+                result = {"accepted": True}
+            return web.json_response(result, headers={"Cache-Control": "no-store"})
         except AgentBusy as error:
             return web.json_response({"error": str(error)}, status=409)
         except (TypeError, ValueError, OSError):
-            return web.json_response({"error": "Invalid review or call limit."}, status=400)
+            return web.json_response({"error": "Invalid review, voice description or call limit."}, status=400)
 
     @routes.get("/arisu/workbench/jobs/{identifier}")
     async def job_status(request: web.Request) -> web.Response:

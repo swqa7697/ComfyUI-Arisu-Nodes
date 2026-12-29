@@ -1341,6 +1341,16 @@ def writer_prompt(text: str, skill: str) -> str:
     return prompt
 
 
+def audio_options(value: Any) -> Dict[str, str]:
+    """Allow only a saved audio profile and the fixed voice task."""
+    if not isinstance(value, dict) or set(value) != {"mode", "selection_id", "revision"} or value["mode"] != "voice_profile":
+        raise ValueError("Select Voice profile or omit audio analysis.")
+    for key in ("selection_id", "revision"):
+        if not isinstance(value[key], str) or not 1 <= len(value[key]) <= 256 or "\x00" in value[key]:
+            raise ValueError("Choose a saved audio analysis service.")
+    return dict(value)
+
+
 def workbench_options(value: Any) -> Dict[str, Any]:
     """Validate the generation snapshot without allowing executable configuration."""
     if not isinstance(value, dict):
@@ -1349,6 +1359,8 @@ def workbench_options(value: Any) -> Dict[str, Any]:
     if type(enabled) is not bool:
         raise ValueError("invalid motion_enabled")
     result = {"motion_enabled": enabled}
+    if "audio_analysis" in value:
+        result["audio_analysis"] = audio_options(value["audio_analysis"])
     for key, default, limit in (
         ("agent", "codex", 16),
         ("skill", "bundled:with-ref", 160),

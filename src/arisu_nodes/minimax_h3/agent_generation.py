@@ -15,11 +15,12 @@ from typing import Any, Callable, Dict, List, Optional
 from PIL import Image
 
 from ..common.media import source_file
-from . import agent_api, director_generation
+from . import agent_api, director_generation, voice_media, voice_service
 from .agent_activity import AgentBusy, ApiActivity
 from .agent_backends import GenerationRequest, GenerationResult
 from .agent_budget import amount
 from .agent_context import Delivery, compile_request
+from .agent_docker import cli_selection
 from .core import AGENT_IDS, CLIP_FRAME_STEP, FPS, frames_for_duration, min_masked_frames, writer_prompt
 from .director import MAX_SEGMENTS, TAG
 
@@ -82,6 +83,9 @@ class GenerationJob:
         self.cross_backend = bool(job.writer and job.writer[0]["agent"] != self.backend)
         self.lock = threading.Condition()
         self.review: Optional[Dict[str, Any]] = None
+        self.recompile: Optional[Callable[[], Delivery]] = None
+        self.revised: Optional[Delivery] = None
+        self.audio_usage: Optional[Dict[str, Any]] = None
         self.expires = 0.0
         self.deadline = float("inf")
         self.started = self.completed = self.maximum = self.retries = 0
@@ -136,6 +140,10 @@ class GenerationJob:
                 "usage": usage,
                 "uncertain": self.uncertain,
             }
+            if self.job.audio:
+                value["audio"] = self.job.audio.public()
+            elif self.audio_usage is not None:
+                value["audio"] = self.audio_usage
             if self.job.cancelled.is_set() and self.job.finished_at is None:
                 value["state"] = "cancelling"
             elif self.review:
@@ -154,7 +162,9 @@ class GenerationJob:
         """Recheck the binding and authorized sources before and after each interaction."""
         self._check()
         job = self.job
-        if before_dispatch and not self.cli:
+        if before_dispatch and job.audio:
+            self._check_recipients()
+        elif before_dispatch and not self.cli:
             try:
                 current = self.owner.profiles.resolve(job.options)
             except (OSError, ValueError, TypeError, KeyError):
@@ -179,21 +189,176 @@ class GenerationJob:
             raise AgentBusy(label + " changed. Prepare the selection again.") from None
         self._check()
 
+    def _check_recipients(self):
+        """An audio approval must never outlive any of its frozen destinations."""
+        job = self.job
+        roles = [(job.options, job.selection)]
+        if job.phase != "write" and job.writer:
+            roles.append(job.writer)
+        if job.phase == "audio":
+            roles.append((job.audio.options, job.audio.profile))
+        for options, selection in roles:
+            agent = options["agent"]
+            try:
+                if agent in AGENT_IDS:
+                    self.owner.agents.require_current_image(agent)
+                    current = cli_selection(self.owner.agents.status(), options)
+                else:
+                    current = self.owner.profiles.resolve(options)
+            except (OSError, ValueError, TypeError, KeyError):
+                raise AgentBusy("A selected service, model or CLI image is unavailable. Check Settings and prepare again.") from None
+            if selection != current:
+                raise AgentBusy("A selection changed. Generate again.")
+
+    def _begin(self):
+        """Start the one shared deadline at the first approved interaction."""
+        if self.job.generation_started is None:
+            self.job.generation_started = time.monotonic()
+            self.deadline = self.job.generation_started + self.owner.generation_timeout
+
+    def _destination(self) -> str:
+        if self.remote:
+            return self.job.selection["base_url"] + "/" + self.job.selection["chat_path"]
+        if self.cli:
+            return self.backend.capitalize() + " CLI in Docker"
+        return "This ComfyUI server"
+
+    def _await_review(self, review: Dict[str, Any], retry: bool):
+        """Release the managed loader before waiting for a one-shot decision."""
+        self.writer_clip = None
+        with self.lock:
+            self.expires = min(self.deadline, time.monotonic() + REVIEW_SECONDS)
+            self.job.state = "retry_available" if retry else "awaiting_revised_approval" if self.started else "awaiting_approval"
+            self.review = review
+            while self.review:
+                self._check()
+                self.lock.wait(0.2)
+            self._check()
+
+    def _analyze(self, context: Dict[str, Any]):
+        job, owner = self.job, self.owner
+        audio = job.audio
+        job.phase = "audio"
+        self._current(before_dispatch=False)
+        audio.prepare(job, context, owner.voices)
+        job.check_preparation_time()
+        retry = False
+        while any(row["retryable"] if retry else row["status"] == "pending" for row in audio.rows.values()):
+            self._current()
+            self._await_review(
+                {
+                    "stage": "audio",
+                    "revision": uuid.uuid4().hex,
+                    "audio": [dict(row) for row in audio.rows.values()],
+                    "destination": audio.profile["base_url"] + "/" + audio.profile["chat_path"],
+                    "model": audio.profile["model"],
+                    "writing_destination": self._destination(),
+                    "writing_model": job.selection["model"],
+                    "images": [],
+                    "remaining_retries": MAX_RETRIES - self.retries,
+                    "reason": "Review failed clips. Earlier attempts may have been billed. Continue without uploading to use the other results."
+                    if retry
+                    else "",
+                },
+                retry,
+            )
+            for ids in audio.pending:
+                self._current()
+                sample = audio.samples[ids[0]]
+                with self.lock:
+                    self._begin()
+                try:
+                    wav = voice_media.extract(job.roots, sample.item, sample.selection, self.deadline, job.cancelled)
+                except voice_media.NoTrack:
+                    for identifier in ids:
+                        audio.rows[identifier].update(status="excluded", error="No audio in this selection. Using notes only.")
+                    continue
+                self._current()
+                key = owner.profiles.credential(audio.profile)
+                with self.lock:
+                    self._check()
+                    if audio.started >= audio.maximum:
+                        raise ValueError("Approved audio call limit reached.")
+                    audio.started += 1
+                    audio.seconds += sample.selection.duration
+                owner.agents.log(f"[progress] Audio analysis · call {audio.started} of {audio.maximum}")
+                try:
+                    result, usage = voice_service.analyze(audio.profile, key, wav, self.deadline, job.cancelled)
+                except ValueError as error:
+                    usage = error.usage if isinstance(error, agent_api.InvalidResponse) else None
+                    refused = isinstance(error, voice_service.Refusal)
+                    message = "Audio service declined the clip." if refused else "Audio analysis failed or returned invalid data."
+                    with self.lock:
+                        audio.uncertain = True
+                        for identifier in ids:
+                            audio.rows[identifier].update(
+                                status="failed", error=message, retryable=not refused and self.retries < MAX_RETRIES
+                            )
+                else:
+                    self._current(before_dispatch=False)
+                    with owner.lock:
+                        self._check()
+                        if audio.cache_results:
+                            owner.voices.store(sample.key, result)
+                    with self.lock:
+                        audio.complete(ids, result)
+                finally:
+                    del wav, key
+                self._current(before_dispatch=False)
+                with self.lock:
+                    for name, count in (usage or {}).items():
+                        audio.usage[name] = audio.usage.get(name, 0) + count
+            retry = True
+        audio.start_review()
+
+    def review_audio(self, action: str, value: Dict[str, Any]) -> Dict[str, Any]:
+        """Recompile a correction or verify a local save without dispatching or extending time."""
+        with self.lock:
+            audio = self.job.audio
+            if not audio or not self.recompile or not self.review or self.review["revision"] != value.get("revision"):
+                raise AgentBusy("This voice review is no longer current.")
+            self._current()
+            if action == "check-audio":
+                if set(value) != {"revision", "id"} or not audio.rows.get(value["id"], {}).get("analysis"):
+                    raise ValueError("No reviewed voice for this source.")
+                return {"accepted": True}
+            if set(value) != {"revision", "edits"}:
+                raise ValueError("Invalid voice edits.")
+            original = audio.rows
+            audio.rows = audio.edited(value["edits"])
+            try:
+                revised = self.recompile()
+                self._body(revised)
+                proposal = self._proposal(revised, 1, self.review["reason"])
+                self._check()
+            except BaseException:
+                audio.rows = original
+                raise
+            self.revised, self.review = revised, proposal
+            return {"review": {**proposal, "expires_in": max(0, int(self.expires - time.monotonic()))}}
+
     def decide(self, action: str, value: Dict[str, Any]):
         """Consume only the current owner-authorized, unexpired revision."""
         with self.lock:
             retry = self.job.state == "retry_available"
             if not self.review or value.get("revision") != self.review["revision"] or action != ("retry" if retry else "approve"):
                 raise AgentBusy("This review is no longer current.")
-            limit = value.get("maximum_calls")
-            if (
-                set(value) != {"revision", "maximum_calls"}
-                or type(limit) is not int
-                or not self.started < limit <= self.review["calls"]["maximum"]
-            ):
-                raise ValueError("Choose a call limit within the reviewed scope.")
             self._current()
-            self.maximum = limit
+            if self.review["stage"] == "audio":
+                if set(value) != {"revision", "audio_ids"}:
+                    raise ValueError("Select audio sources for this review.")
+                count = self.job.audio.approve(value["audio_ids"], retry, MAX_RETRIES - self.retries)
+                if retry:
+                    self.retries += count
+            else:
+                limit = value.get("maximum_calls")
+                if (
+                    set(value) != {"revision", "maximum_calls"}
+                    or type(limit) is not int
+                    or not self.started < limit <= self.review["calls"]["maximum"]
+                ):
+                    raise ValueError("Choose a call limit within the reviewed scope.")
+                self.maximum = limit
             self.review = None
             self.preview_cache.clear()
             self.preview_bytes = 0
@@ -205,7 +370,7 @@ class GenerationJob:
         with self.lock:
             if not self.review or not any(item["id"] == identifier for item in self.review["images"]):
                 raise ValueError("Unknown preview.")
-            self._current()
+            self._current(before_dispatch=False)
             if identifier not in self.preview_cache:
                 path = self.job.directory / (identifier + ".webp")
                 if path.is_symlink():
@@ -223,9 +388,12 @@ class GenerationJob:
     def _wait(
         self, delivery: Delivery, expected: int, reason: str = "", *, retry: bool = False, segments: Optional[List[Dict[str, Any]]] = None
     ):
-        # Release the managed loader output before any human wait, including a retry.
-        self.writer_clip = None
         self._current()
+        self._await_review(self._proposal(delivery, expected, reason, retry=retry, segments=segments), retry)
+
+    def _proposal(
+        self, delivery: Delivery, expected: int, reason: str, *, retry: bool = False, segments: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
         selection = self.job.selection
         prices = selection.get("pricing")
         limits = selection.get("capabilities", {})
@@ -246,39 +414,35 @@ class GenerationJob:
                 "lower_amount": amount(prices, inputs, 0),
                 "amount": amount(prices, inputs, output * remaining),
             }
-        destination = "This ComfyUI server"
-        if self.remote:
-            destination = selection["base_url"] + "/" + selection["chat_path"]
-        elif self.cli:
-            destination = self.job.options["agent"].capitalize() + " CLI in Docker"
-        with self.lock:
-            self.expires = min(self.deadline, time.monotonic() + REVIEW_SECONDS)
-            self.job.state = "retry_available" if retry else "awaiting_revised_approval" if self.started else "awaiting_approval"
-            self.review = {
-                "revision": uuid.uuid4().hex,
-                "destination": destination,
-                "model": selection["model"],
-                "effort": self._effort(),
-                "stage": delivery.request.stage,
-                "documents": list(delivery.documents),
-                "images": delivery.images,
-                "prepared": delivery.prepared,
-                "max_images": limits.get("max_images"),
-                "calls": {"expected": expected, "maximum": expected},
-                "estimate": cost,
-                "reason": reason,
-                "notes": delivery.notes,
-                "previous_prompt": delivery.previous,
-                "warnings": delivery.warnings,
-                "segments": segments or [],
-                "input_tokens": None if self.cli else math.ceil(inputs / remaining),
-                "output_tokens": output,
-                "context_tokens": limits.get("context_tokens"),
-            }
-            while self.review:
-                self._check()
-                self.lock.wait(0.2)
-            self._check()
+        proposal = {
+            "revision": uuid.uuid4().hex,
+            "destination": self._destination(),
+            "model": selection["model"],
+            "effort": self._effort(),
+            "stage": delivery.request.stage,
+            "documents": list(delivery.documents),
+            "images": delivery.images,
+            "prepared": delivery.prepared,
+            "max_images": limits.get("max_images"),
+            "calls": {"expected": expected, "maximum": expected},
+            "estimate": cost,
+            "reason": reason,
+            "notes": delivery.notes,
+            "previous_prompt": delivery.previous,
+            "warnings": delivery.warnings,
+            "segments": segments or [],
+            "input_tokens": None if self.cli else math.ceil(inputs / remaining),
+            "output_tokens": output,
+            "context_tokens": limits.get("context_tokens"),
+        }
+        if self.job.audio:
+            if self.recompile:
+                proposal["audio"] = list(self.job.audio.rows.values())
+                if not proposal["audio"]:
+                    proposal["warnings"] = [*delivery.warnings, "No eligible standalone audio. Using notes only."]
+            elif not segments:
+                proposal["audio_preview"] = delivery.audio
+        return proposal
 
     def _body(self, delivery: Delivery) -> Optional[bytes]:
         return agent_api.payload(self.job.selection, delivery.request) if self.remote else None
@@ -293,7 +457,7 @@ class GenerationJob:
                 self.backend = self.job.options["agent"]
             self.count = len(contexts)
             self.job.phase = "write"
-        if self.cli and not self.cross_backend:
+        if self.cli and not self.cross_backend and not self.job.audio:
             return
         self._current()
         images = {}
@@ -320,6 +484,7 @@ class GenerationJob:
                 {
                     "id": segment["id"],
                     "skill": segment["skill"],
+                    **({"audio": delivery.audio} if self.job.audio else {}),
                     "prepared": delivery.prepared,
                     "selected": len(delivery.images),
                     "images": [item["id"] for item in delivery.images],
@@ -363,23 +528,49 @@ class GenerationJob:
         job = self.job
         job.phase = stage
         self.index, self.count = segment_index, segment_count
-        delivery = compile_request(job, stage, context, schema, cli=self.cli)
-        body = self._body(delivery)
+
+        def compile_current() -> Delivery:
+            return compile_request(job, stage, context, schema, cli=self.cli)
+
+        reason = ""
+        try:
+            delivery = compile_current()
+            body = self._body(delivery)
+        except ValueError:
+            if self.started or not job.audio or not any(row.get("analysis") for row in job.audio.rows.values()):
+                raise
+            # Let the owner reduce traits when the base request fits but the merged one does not.
+            for row in job.audio.rows.values():
+                if row["analysis"]:
+                    row.update(analysis=None, selected=False, suggested_note="")
+            delivery = compile_current()
+            body = self._body(delivery)
+            reason = "The voice descriptions exceeded the request budget. Select fewer traits and update the preview."
+
         if not self.started:
-            job.check_preparation_time()
-            if self.cli:
-                self.maximum = 1
-                job.state = "generating"
-            elif job.writer:
-                # The writer has separate limits and may have a different price or destination.
-                self._wait(delivery, 1, "Review the director call. Writer requests will be reviewed separately.")
+            if job.audio:
+                self.recompile = compile_current
+                if job.director:
+                    reason += " Writer requests will be reviewed separately."
+                self._wait(delivery, 1, reason.strip())
+                self.recompile = None
+                if self.revised:
+                    delivery, self.revised = self.revised, None
+                    body = self._body(delivery)
             else:
-                self._wait(delivery, _expected(context) if stage == "plan" else 2 if stage == "refine" else 1)
+                job.check_preparation_time()
+                if self.cli:
+                    self.maximum = 1
+                    job.state = "generating"
+                elif job.writer:
+                    self._wait(delivery, 1, "Review the director call. Writer requests will be reviewed separately.")
+                else:
+                    self._wait(delivery, _expected(context) if stage == "plan" else 2 if stage == "refine" else 1)
         elif stage == "write":
-            if self.cli and not self.writers:
+            if self.cli and not self.writers and not job.audio:
                 if self.index == 1:
                     self.maximum = self.started + self.count
-            elif self.writers[self.index - 1] != delivery.scope():
+            elif not 1 <= self.index <= len(self.writers) or self.writers[self.index - 1] != delivery.scope():
                 raise ValueError("The segment material changed after review.")
         unit = "CLI task" if self.cli else "call"
         while True:
@@ -390,9 +581,7 @@ class GenerationJob:
                 self._check()
                 if self.started >= min(self.maximum, 1 + MAX_SEGMENTS + MAX_RETRIES):
                     raise ValueError("Approved call limit reached.")
-                if not self.started:
-                    job.generation_started = time.monotonic()
-                    self.deadline = job.generation_started + self.owner.generation_timeout
+                self._begin()
                 self.started += 1
             effort = self._effort()
             role = self.backend + (f" · {effort}" if effort else "")
@@ -441,8 +630,10 @@ class GenerationJob:
 
     def generate(self, context: Dict[str, Any]) -> str:
         """Publish only a complete validated result for the submitted snapshot."""
+        if self.job.audio:
+            self._analyze(context)
         if self.job.director:
-            prepare = self.prepare_writers if self.job.writer or not self.cli else None
+            prepare = self.prepare_writers if self.job.audio or self.job.writer or not self.cli else None
             draft = director_generation.generate(self.job, context, self.invoke, prepare_writers=prepare)
         else:
 
@@ -461,6 +652,9 @@ class GenerationJob:
         with self.lock:
             self.review = None
             self.preview_cache.clear()
+            self.recompile = self.revised = None
+            if self.job.audio:
+                self.audio_usage = self.job.audio.public()
             self.writers.clear()
             self.writer_tokens.clear()
             self.writer_clip = None

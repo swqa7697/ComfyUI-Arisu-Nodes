@@ -36,6 +36,7 @@ from .core import (
     MotionFootageError,
     ResourceBundle,
     VideoSettings,
+    audio_options,
     validate_bundle,
     validate_masked_overlap,
     workbench_options,
@@ -44,6 +45,7 @@ from .director import segment_frames
 from .director_media import verify_director_video
 from .director_task import DirectorTask, copy_documents
 from .media import validate_workbench_source
+from .voice_review import VoiceCache, VoiceReview
 from .workbench_context import context_inputs
 from .workbench_images import IMAGE_LIMIT, PROCESSING, encode_image
 
@@ -151,6 +153,7 @@ class Generation:
     finished_at: Optional[float] = None
 
     generation: Optional[GenerationJob] = None
+    audio: Optional[VoiceReview] = None
     phase: str = "prepare"
     owner_token: str = ""
     submission_id: str = ""
@@ -310,6 +313,7 @@ class Workbench:
         self.temp = temp
         self.agents = DockerAgents(directory)
         self.profiles = Profiles(directory)
+        self.voices = VoiceCache()
         self.server: Any = None
         self.jobs: Dict[str, Generation] = {}
         self.cache: Dict[str, Dict[str, Any]] = {}
@@ -320,6 +324,12 @@ class Workbench:
         self, node_id: str, workflow: str, options: Any, graph: Dict[str, Any], director: Optional[DirectorTask] = None
     ) -> Generation:
         """Reserve the shared agent guard and issue a fresh preparation capability."""
+        audio = None
+        if isinstance(options, dict) and "audio_analysis" in options:
+            options = dict(options)
+            choice = audio_options(options.pop("audio_analysis"))
+            audio_selection = {"agent": "audio", "selection_id": choice["selection_id"], "revision": choice["revision"]}
+            audio = VoiceReview(audio_selection, self.profiles.resolve(audio_selection))
         roles = _director_roles(options, director.document["film"]["director_skill"]) if director else [workbench_options(options)]
         options = roles[0]
         if options["skill"] not in skill_catalog(self.directory, directors=director is not None):
@@ -356,6 +366,7 @@ class Workbench:
                 destination,
                 graph,
                 director=director,
+                audio=audio,
                 writer=(roles[1], selections[1]) if len(roles) > 1 and roles[1] != options else None,
             )
             job.generation = GenerationJob(self, job)
@@ -476,6 +487,7 @@ class Workbench:
 
     def reap(self, workflow: Optional[str] = None):
         """Expire idle caches and finished jobs, or release a closed workflow."""
+        self.voices.clear(workflow)
         if self.temp.is_symlink():
             return
         now = time.monotonic()
@@ -526,7 +538,7 @@ class Workbench:
             if job.director:
                 job.resources = job.director.prepare_resources(job.roots)
             elif job.cpu_context:
-                values = context_inputs(job.context_graph, job.node_id, job.roots)
+                values = context_inputs(job.context_graph, job.node_id, job.roots, defer_audio=bool(job.audio))
                 job.settings = values.get("video_settings")
                 job.resources = values.get("resources")
             else:
@@ -627,7 +639,7 @@ class Workbench:
                 job.error = "generation cancelled"
                 terminal_state = "cancelled"
             else:
-                if not job.generation or job.generation.cli:
+                if not job.audio and (not job.generation or job.generation.cli):
                     logger.exception("Workbench generation failed")
                 job.error = str(error) if isinstance(error, ValueError) else "Prompt generation failed; see server logs."
         finally:
@@ -651,6 +663,7 @@ class Workbench:
                 job.director = job.writer = job.resources = job.settings = job.motion_source = job.previous_prompt = job.queue_finished = (
                     None
                 )
+                job.audio = None
                 job.motion = []
                 job.graph, job.context_graph, job.roots, job.selection, job.options = {}, {}, {}, {}, {}
             job.finished_at = time.monotonic()

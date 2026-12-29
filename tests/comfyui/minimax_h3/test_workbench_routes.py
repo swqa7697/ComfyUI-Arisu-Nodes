@@ -13,7 +13,7 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import aiohttp
 import pytest
@@ -23,10 +23,11 @@ from PIL import Image
 
 from src.arisu_nodes.common.media import revision_for
 from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE, read_configuration
-from src.arisu_nodes.minimax_h3 import workbench_routes
+from src.arisu_nodes.minimax_h3 import agent_api, workbench_routes
+from src.arisu_nodes.minimax_h3.agent_backends import GenerationResult
 from src.arisu_nodes.minimax_h3.agent_docker import ASSETS, IMAGE_SOURCE_LABEL, POLICY_REVISION, image_source_digest
 from src.arisu_nodes.minimax_h3.workbench import Workbench
-from tests.support.media import make_audio, make_video
+from tests.support.media import make_audio, make_av, make_video
 from tests.support.workbench import h3_prompt
 
 pytestmark = pytest.mark.comfyui
@@ -1252,6 +1253,9 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 assert received == (["refine"] if director else ["s1"])
                 received.clear()
 
+        with patch.context() as voices:
+            await _voice_jobs(owner, voices, root, token, post, poll)
+
         # Review expiry and a replaced file both block an unused approval and thumbnail.
         path = await start(saved)
         state = await poll(path, "awaiting_approval")
@@ -1293,3 +1297,311 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             await post("/profiles", {"kind": "api", "action": "delete", "id": row["id"], "revision": row["revision"], "confirm": True})
         assert not list(owner.directory.glob(".workbench-key-*"))
         assert "grok" in read_configuration(owner.directory)["workbench"] and not owner.profiles.public({"models": []})
+
+
+async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, token: str, post: Any, poll: Any):
+    """Compare actual direct and MCP deliveries through the owner and review routes."""
+    providers = ("api", "native", "codex", "grok")
+    generation = {
+        "output_tokens": 2048,
+        "max_tokens_field": "max_tokens",
+        "stream": False,
+        "structured_output": "json_object",
+        "timeout_seconds": 10,
+    }
+    remote = {
+        "label": "Text",
+        "base_url": "https://test.example.org",
+        "chat_path": "chat",
+        "auth": {"mode": "none"},
+        "generation": generation,
+        "model": "api",
+        "capabilities": {"max_request_bytes": 1048576},
+    }
+    limits = {
+        **remote["capabilities"],
+        "vision": False,
+        "context_tokens": 64000,
+        "max_output_tokens": 4096,
+        "max_images": 0,
+        "image_types": [],
+    }
+    profiles = []
+
+    def save(kind: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        row = owner.profiles.change({"kind": kind, "action": "create", "profile": data})["profile"]
+        profiles.append(row)
+        return {"agent": kind, "selection_id": row["id"], "revision": row["revision"]}
+
+    def local(identifier: str, options: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": identifier,
+            "revision": "installed",
+            "options": options,
+            "model": identifier,
+            "capabilities": limits,
+            "generation": generation,
+        }
+
+    uploads, calls = [], []
+    rejected = []
+
+    def respond(provider: str, context: Dict[str, Any]) -> str:
+        direction = context.get("director", {})
+        stage = direction.get("task", "prompt")
+        calls.append((provider, stage, context))
+        if rejected and stage == "write":
+            rejected.pop()
+            return "invalid draft"
+        if stage == "plan":
+            result = {"version": 1, "segments": segments, "outline": "A warning", "continuity": "Night", "coverage": {"Warn": ["shot0"]}}
+        elif stage == "refine":
+            result = {"version": 1, "segment": segments[1], "suggestions": []}
+        else:
+            return "```text\n" + h3_prompt("快跑！") + "\n```"
+        raw = json.dumps(result)
+        return "```json\n" + raw + "\n```" if provider in ("codex", "grok") else raw
+
+    def cli(provider: str, directory: Path, *_args: Any) -> str:
+        payload = importlib.import_module("mcp_server").call("get_context", {}, directory)
+        context = json.loads(payload["content"][0]["text"])
+        assert {p.name for p in directory.iterdir()} == {"context.json", *(asset["id"] + ".webp" for asset in context["assets"])}
+        return respond(provider, context)
+
+    async def exchange(profile: Dict[str, Any], _key: str, body: bytes, *_args: Any, **_kw: Any) -> GenerationResult:
+        data = json.loads(body)
+        [block] = data["messages"][1]["content"]
+        if profile.get("protocol") == "audio_chat":
+            assert block["type"] == "input_audio"
+            uploads.append(block["input_audio"]["data"])
+            if len(uploads) == 1:
+                raise agent_api.InvalidResponse("Temporary failure")
+            reply = {
+                "status": "ok",
+                "reason": None,
+                "voice_profile": traits,
+                "observed_delivery": {"pace": "slow", "tone": "calm", "intensity": None},
+            }
+            return GenerationResult(json.dumps(reply), {"prompt_tokens": 7, "completion_tokens": 11})
+        return GenerationResult(respond("api", json.loads(block["text"])["context"]))
+
+    def native(_server: Any, _job: Any, _selection: Any, request: Any, _deadline: float) -> str:
+        return respond("native", json.loads(request.text)["context"])
+
+    patch.setattr(owner.profiles, "native", SimpleNamespace(resolve=local, generate=native))
+    patch.setattr(agent_api, "exchange", exchange)
+    patch.setattr(owner.agents, "generate", cli)
+    patch.setattr(owner.agents, "require_current_image", lambda provider: None)
+    available = {
+        key: {"ready": True, "selection": {"model": key, "effort": "low"}, "models": [{"id": key}, {"id": key + "-second"}]}
+        for key in providers[2:]
+    }
+    patch.setattr(owner.agents, "status", lambda: {"docker": True, "agents": available})
+    audio = save("audio", {**remote, "protocol": "audio_chat", "model": "voice", "pricing": {"currency": "EUR", "per_minute": "1.5"}})
+    audio.pop("agent")
+    audio["mode"] = "voice_profile"
+    roles = {
+        "api": save("api", {**remote, "capabilities": limits}),
+        "native": save("native", {"label": "Local", "model_id": "native", "model_revision": "installed", "options": {}}),
+        "codex": {"agent": "codex"},
+        "grok": {"agent": "grok"},
+    }
+    second = {
+        "api": save("api", {**remote, "label": "Second", "model": "api-second", "capabilities": limits}),
+        "native": save("native", {"label": "Second local", "model_id": "native-second", "model_revision": "installed", "options": {}}),
+    }
+    make_audio(root / "voice.wav")
+    make_av(root / "soundtrack.mkv")
+    note = "这是女主角的声音"
+    traits = {"pitch": "high", "timbre": "warm", "texture": "soft", "resonance": None, "articulation": None, "accent": None}
+    assets = [
+        {
+            "id": key,
+            "kind": "audio",
+            "root": "input",
+            "path": "voice.wav",
+            "muted": False,
+            "clip": {"start": start, "end": 0.9},
+            "note": text,
+        }
+        for key, start, text in (("a", 0.1, note), ("b", 0.4, "Narrator"))
+    ]
+    segments = [
+        {
+            "id": f"shot{i}",
+            "intent": "Run",
+            "opening": "Wait",
+            "closing": "Escape",
+            "transition": "cut",
+            "overlap_frames": 0,
+            "seconds": 10,
+            "bindings": [{"asset_id": key, "role": "audio"}],
+            "skill": "bundled:with-ref",
+            "skill_reason": "Voice",
+        }
+        for i, key in enumerate("baaa")
+    ]
+    film = {"version": 1, "film": {"brief": "Warn"}, "assets": assets, "segments": []}
+
+    async def start(director: str, writer: str = "", task: str = "prompt", *, mixed: bool = False) -> str:
+        options = {**roles[director], "audio_analysis": audio}
+        value = {"workflow": "voices", "node_id": "w", "owner": token, "submission_id": uuid.uuid4().hex, "options": options}
+        if task == "prompt":
+            source = {k: v for k, v in assets[0].items() if k != "note"}
+            refs = [source, {**source, "id": "copy"}, {**source, "id": "silent", "muted": True, "path": "absent.wav"}]
+            if mixed:
+                refs[1] = {**source, "kind": "video", "path": "soundtrack.mkv", "id": "movie", "include_audio": True}
+            options.update(source_id="studio", reference_notes={"studio:a:input:voice.wav": note})
+            resources = {"version": 1, "keyframes": {"first": None, "last": None}, "references": refs}
+            value["prompt"] = {
+                "w": {"class_type": "ArisuMiniMaxH3PromptWorkbench", "inputs": {"resources": ["r", 0]}},
+                "r": {
+                    "class_type": "ArisuMiniMaxH3ResourceStudio",
+                    "inputs": {"aspect_ratio": "16:9 (Widescreen)", "resources_json": json.dumps(resources)},
+                },
+            }
+            if director == "codex":
+                await post("/generate", {k: v for k, v in value.items() if k != "owner"}, 400)
+                await post("/generate", {**value, "options": {**options, "audio_analysis": {**audio, "mode": "transcribe"}}}, 400)
+        else:
+            if writer != director:
+                options["writer"] = roles[writer]
+            elif task == "refine":
+                options["writer"] = second.get(writer, {**roles[writer], "model": writer + "-second"})
+            value["prompt"] = {"w": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(film)}}}
+            value["director"] = {"task": task, "request": "Shout" if task == "refine" else ""}
+        pending = await post("/generate", value, 202)
+        assert await post("/generate", value, 202) == pending
+        return "/jobs/" + pending["id"]
+
+    async def authorize(path: str, review: Dict[str, Any], action: str = "approve"):
+        await post(path + "/" + action, {"revision": review["revision"], "maximum_calls": review["calls"]["maximum"]})
+
+    async def analyze(path: str, ids: List[str], retry: bool = False) -> Dict[str, Any]:
+        review = (await poll(path, "awaiting_approval"))["review"]
+        assert review["stage"] == "audio" and not calls
+        for bad in (["silent"], ["a", "a"]):
+            await post(path + "/approve", {"revision": review["revision"], "audio_ids": bad}, 400)
+        decision = {"revision": review["revision"], "audio_ids": ids}
+        await post(path + "/approve", decision)
+        await post(path + "/approve", decision, 409)
+        if retry:
+            retry_review = (await poll(path, "retry_available"))["review"]
+            assert not calls and retry_review["stage"] == "audio"
+            await post(path + "/retry", {**decision, "revision": retry_review["revision"]})
+        return (await poll(path, "awaiting_approval"))["review"]
+
+    for provider in providers:
+        calls.clear()
+        path = await start(provider)
+        review = await analyze(path, ["a", "copy"], True) if provider == "api" else (await poll(path, "awaiting_approval"))["review"]
+        assert review["stage"] == "prompt" and not calls and len(uploads) == 2
+        a, duplicate = review["audio"]
+        assert duplicate["analysis"]["source_id"] == "copy" and duplicate["note"] == ""
+        assert a["voice_profile"] == traits and "observed_delivery" not in a["analysis"] and a["cached"] == (provider != "api")
+        edits = [
+            {"id": "a", "selected": True, "voice_profile": {**traits, "pitch": None, "texture": "slightly husky"}, "delivery_keys": []},
+            {"id": "copy", "selected": False, "voice_profile": traits, "delivery_keys": []},
+        ]
+        update = {"revision": review["revision"], "edits": edits}
+        await post(path + "/review-audio", {**update, "edits": [{**edits[0], "id": "silent"}, edits[1]]}, 400)
+        revised = (await post(path + "/review-audio", update))["review"]
+        await post(path + "/approve", {"revision": review["revision"], "maximum_calls": 1}, 409)
+        await post(path + "/check-audio", {"revision": revised["revision"], "id": "a"})
+        voice = revised["audio"][0]
+        assert voice["suggested_note"].startswith(note) and "calm" not in voice["suggested_note"]
+        assert voice["analysis"]["voice_profile"] == {"timbre": "warm", "texture": "slightly husky"}
+        assert not calls and len(uploads) == 2
+        await authorize(path, revised)
+        state = await poll(path, "complete")
+        assert state["calls_started"] == 1 and state["audio"]["calls_started"] == (2 if provider == "api" else 0)
+        [(actual, stage, context)] = calls
+        if provider == "api":
+            assert Decimal(state["audio"]["usage"]["cost"]) == Decimal("0.04")
+            assert state["audio"]["usage"]["prompt_tokens"] == 7 and state["audio"]["uncertain"]
+        assert (actual, stage) == (provider, "prompt")
+        ref, excluded = context["references"]
+        assert ref["note"] == note and ref["audio_analysis"] == voice["analysis"] and "audio_analysis" not in excluded
+        assert context["hybrid_tags"] == {"<Audio 1>": "a", "<Audio 2>": "copy"}
+
+    for director in providers:
+        for writer in providers:
+            for task in ("plan", "refine"):
+                case = director, writer, task
+                calls.clear()
+                path = await start(*case)
+                initial = case == ("api", "api", "plan")
+                review = await analyze(path, ["a", "b"]) if initial else (await poll(path, "awaiting_approval"))["review"]
+                assert review["stage"] == task and review["calls"]["maximum"] == 1 and not calls, case
+                assert review["model"] == director and len(uploads) == 4, case
+                if initial:
+                    edits = [
+                        {"id": r["id"], "selected": True, "voice_profile": r["voice_profile"], "delivery_keys": ["pace"]}
+                        for r in review["audio"]
+                    ]
+                    review = (await post(path + "/review-audio", {"revision": review["revision"], "edits": edits}))["review"]
+                expected = {r["id"]: r["analysis"] for r in review["audio"]}
+                assert list(expected) == (["a", "b"] if task == "plan" else ["a"]), case
+                if initial:
+                    assert expected["a"]["observed_delivery"] == {"pace": "slow"}
+                await authorize(path, review)
+                batch = (await poll(path, "awaiting_revised_approval"))["review"]
+                expected_model = writer + "-second" if task == "refine" and director == writer else writer
+                assert batch["model"] == expected_model, case
+                assert len(calls) == 1 and calls[0][:2] == (director, task), case
+                assert [r["audio_analysis"] for r in calls[0][2]["references"]] == list(expected.values()), case
+                ids = "baaa" if task == "plan" else "a"
+                assert batch["calls"]["maximum"] == 1 + len(ids) and batch["stage"] == "write", case
+                assert [s["audio"][0]["analysis"] for s in batch["segments"]] == [expected[i] for i in ids], case
+                retry = task == "refine"
+                if retry:
+                    rejected.append(True)
+                await authorize(path, batch)
+                if retry:
+                    retry_review = (await poll(path, "retry_available"))["review"]
+                    assert retry_review["audio_preview"][0]["analysis"] == expected["a"], case
+                    await authorize(path, retry_review, "retry")
+                result = await poll(path, "complete")
+                assert result["calls_started"] == 1 + len(ids) + int(retry) and result["audio"]["calls_started"] == (2 if initial else 0), (
+                    case
+                )
+                for (actual, stage, context), identifier in zip(calls[1:], ids + "a" * retry, strict=True):
+                    [row] = context["references"]
+                    assert (actual, stage, row["id"], row["audio_analysis"]) == (writer, "write", identifier, expected[identifier]), case
+                if task == "plan":
+                    film.update(segments=json.loads(result["draft"])["segments"], selected="shot1")
+    calls.clear()
+    film["segments"][1]["bindings"][0]["clip"] = {"start": 0.2, "end": 0.6}
+    path = await start("codex", "grok", "refine")
+    review = await analyze(path, ["a"])
+    assert len(uploads) == 5 and review["audio"][0]["start"] == 0.2
+    await post("/release", {"id": path.split("/")[-1]})
+    await poll(path, "cancelled")
+    path = await start("codex", mixed=True)
+    review = (await poll(path, "awaiting_approval"))["review"]
+    [voice] = review["audio"]
+    assert voice["id"] == "a" and voice["cached"]
+    await authorize(path, review)
+    await poll(path, "complete")
+    [(_, _, mixed)] = calls
+    assert mixed["hybrid_tags"] == {"<Video 1>": "movie", "<Audio 1>": "movie", "<Audio 2>": "a"}
+    movie, independent = mixed["references"]
+    assert "audio_analysis" not in movie and independent["audio_analysis"] == voice["analysis"]
+    calls.clear()
+    path = await start("api")
+    review = (await poll(path, "awaiting_approval"))["review"]
+    (root / "voice.wav").rename(root / "old.wav")
+    make_audio(root / "voice.wav")
+    await post(path + "/check-audio", {"revision": review["revision"], "id": "a"}, 409)
+    await post(path + "/approve", {"revision": review["revision"], "maximum_calls": 1}, 409)
+    await post("/release", {"id": path.split("/")[-1]})
+    await poll(path, "cancelled")
+    (root / "old.wav").replace(root / "voice.wav")
+    await post("/clear-audio-cache", {"workflow": "voices", "node_id": "w"})
+    path = await start("codex")
+    review = await analyze(path, [])
+    assert all(row["analysis"] is None for row in review["audio"]) and len(uploads) == 5 and not calls
+    await post("/release", {"id": path.split("/")[-1]})
+    await poll(path, "cancelled")
+    for row in profiles:
+        owner.profiles.change({"action": "delete", "kind": row["kind"], "id": row["id"], "revision": row["revision"], "confirm": True})

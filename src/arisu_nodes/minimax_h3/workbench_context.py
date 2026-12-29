@@ -10,7 +10,12 @@ from .media import build_bundle
 
 
 def context_inputs(
-    graph: Dict[str, Any], node_id: str, roots: Dict[str, str], names: Tuple[str, ...] = ("video_settings", "resources")
+    graph: Dict[str, Any],
+    node_id: str,
+    roots: Dict[str, str],
+    names: Tuple[str, ...] = ("video_settings", "resources"),
+    *,
+    defer_audio: bool = False,
 ) -> Dict[str, Any]:
     """Resolve only supported descriptions and scalars, never arbitrary node code."""
     memo: Dict[str, Tuple[Any, ...]] = {}
@@ -46,7 +51,7 @@ def context_inputs(
             elif kind == "ArisuMiniMaxH3ResourceStudio":
                 if inputs["aspect_ratio"] not in ASPECT_RATIO_LABELS:
                     raise ValueError("invalid resource aspect ratio")
-                result = (build_bundle(roots, inputs["resources_json"], inputs["aspect_ratio"]),)
+                result = (build_bundle(roots, inputs["resources_json"], inputs["aspect_ratio"], defer_audio=defer_audio),)
             else:
                 raise ValueError("unsupported CPU context dependency")
             if any(isinstance(item, str) and len(item) > 1024 * 1024 for item in result):
