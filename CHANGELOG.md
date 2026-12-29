@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Mark **After references** as the default for **Keyframe Picture Tags** in Director Workbench’s Film Setup.
 - Run Codex and Grok film planning and revision in separate Docker tasks for the director and each assigned writer. Retry a failed step without repeating completed work. Use **Update CLI** for each installed provider.
-- Have the bundled writers analyze references and plan shots in Prompt Workbench or follow an assigned segment in Director Workbench. Check each draft's required fields, media tags and 7,000-character limit before accepting it.
+- Have the bundled writers analyze references and plan shots in Prompt Workbench or follow an assigned segment in Director Workbench. Use a character note to keep a reference voice while changing the dialogue and performance. Check each draft's required fields, media tags and 7,000-character limit before accepting it.
 
 ## [1.5.0] - 2026-12-15
 

@@ -5,12 +5,13 @@ Start from `requirements`, including exact words, actions, screen positions and 
 ## Inspect the supplied material
 
 - Match one-based `attachment_index` in `assets[]` to each attached image. A keyframe names its `asset_id`. A Studio image points to `inspect.asset_ids[0]`. Respect the role and `note` of each source.
-- A video's `inspect.frames[]` gives chronological stills with timestamps relative to the selected clip. Infer the movement from the available samples. Use written notes for audio. A video contributes a soundtrack only when `include_audio` is true.
+- A video's `inspect.frames[]` gives chronological stills with timestamps relative to the selected clip. Infer movement from the samples. A video contributes a soundtrack only when `include_audio` is true. Use written direction for its sound.
+- Independent audio has `inspect.type` set to `none`. Read its `note` and optional `references[].audio_analysis` in the supplied context. A matching `source_id` associates the written traits with that reference's `id`. With no analysis, use the note and brief alone. There is no audio attachment to inspect.
 - When `motion.present` is true, the latest still in `motion.stills` establishes the visible opening. Use `motion.previous_prompt` if supplied for names, unfinished actions and sound direction. Use this clip's own timeline and labels. Otherwise start with the requested opening and bound keyframes.
 
 ## Match tags to the Hybrid inputs
 
-For each media tag used by the selected format, find the key in `hybrid_tags` whose value is the source ID. Attachment positions and story order do not set tag numbers. A video and its soundtrack have separate tags. For example, the second video can own `<Video 2>` and `<Audio 1>` when the first video has no enabled sound.
+For each media tag used by the selected format, find the key in `hybrid_tags` whose value is the source ID. Attachment positions and story order do not set tag numbers. A video and its soundtrack have separate tags. For example, the second video can own `<Video 2>` and `<Audio 1>` when the first video has no enabled sound. A separate voice reference then keeps `<Audio 2>` even without analysis.
 
 A keyframe can have an assigned Picture slot even after a masked opening removes the first-frame lock. Never renumber the remaining pictures. If a slot is unknown, describe the image by role or appearance. Motion stills never have tags.
 
