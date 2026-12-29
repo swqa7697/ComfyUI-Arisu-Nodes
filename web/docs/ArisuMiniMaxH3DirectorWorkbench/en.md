@@ -38,7 +38,14 @@ For API and local generation, check **Review inputs** before approving. An API r
 
 Planning starts with one outline call. Once Director validates the outline, **Review changes** shows the writers, skills and images for the proposed sequence. Allow one further call per segment. For example, seven segments need eight calls in total on the first attempt. A segment revision takes two calls, one to revise the design and one to rewrite the selected prompt. The **Call limit** counts attempts across the whole job. With separate role settings, the first approval covers the director alone. Check the writer’s model, destination, effort and images before approving the next stage. Each API call uses its profile’s rates. Workbench totals reported costs separately for each currency. Estimates can differ from the final charge.
 
-A Codex or Grok director starts automatically. Writers using the same CLI also start automatically. When the backend changes, review the writer before its first request. **Total step limit** counts each API or local call and each Docker task as one step. A CLI task can make several model calls.
+With **Notes only**, a Codex or Grok director starts automatically. Writers using the same CLI also start automatically. When the backend changes, review the writer before its first request. **Total step limit** counts each API or local call and each Docker task as one step. A CLI task can make several model calls.
+
+For new dialogue in a reference voice, identify each speaker in **Asset Notes**. Keep **Notes only** to reuse notes, or [configure Audio Analysis](../ArisuMiniMaxH3PromptWorkbench/en.md#audio-analysis) and choose **Voice profile**. The audio service is independent of the director and writer. With a previously installed Codex or Grok image, select **Update CLI** for each provider before generating.
+
+- **Plan the film** offers unmuted standalone audio at the library selections. **Revise Prompt** uses only the selected segment's active audio bindings, including clip overrides. Soundtracks and the previous segment's audio stay out of analysis.
+- Check individual uploads, then review the descriptions and approve the director. Use **Save as voice note** to keep reviewed traits in the library independently of the draft. Check saved notes again when changing a clip.
+- Review the proposed segments and approve the writer separately, even with **Same as Director**. Each segment receives voice descriptions only for its bound samples with matching selections. A different selection falls back to notes. The plan and earlier prompts may also mention voices. Switching providers can share that text with a new recipient.
+- Two distinct approved clips and four segments normally take two audio requests, one planning step and four writing steps. Replanning with the same cached clips takes five steps. Revising one segment with a cached clip takes two. An approved new selection adds one audio request.
 
 Open **Review Draft → Activity** to follow each API call and retry. Activity shows any reasoning the provider shares. Expand **Agent response** to read the reply. Only validated replies contribute to the film draft.
 

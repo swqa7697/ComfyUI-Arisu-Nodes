@@ -21,7 +21,7 @@ Generation prepares only the selected dependency graph. It never queues a
 downstream sampler or save node. Generate captures the current contexts once. Editing video
 settings, Resource Studio, Workbench fields, connections, or Finalized prompt does not cancel
 the job or clear its results. Those edits affect the next Generate. Contexts, finalized output,
-and the generation job are independent. Only Generate and Apply transfer information between them.
+and the generation job are independent. **Save as voice note** is a separate edit to a reference note.
 Apply replaces the current finalized text even when the contexts have changed; Undo restores
 that text. A result matching Finalized prompt is shown as Applied.
 
@@ -133,6 +133,23 @@ answer can contain up to 512 KiB of UTF-8 text. Director also limits each struct
 If a stream exceeds 64 MiB, try turning off **Stream responses** or lowering **Reasoning effort**. Save the profile
 and start a new generation. **Approve retry** repeats the failed call with the original settings and may incur another charge.
 
+### Audio Analysis
+
+**Notes only** is the default. Add a standalone audio clip in Resource Studio and identify the speaker in **Reference Notes**. For example, write “This is Mei’s voice” and ask for “Mei shouts ‘Run!’ in panic” in **Requirements**. A calm sample can supply a voice for a new line. The bundled guides leave the words and performance to the new scene. Select a clean sentence from one speaker. Trim different speakers separately.
+
+To get suggested voice traits, open **Settings → Arisu Nodes → Prompt Workbench → Agents → Audio Analysis**. Both Workbenches use this list. Add a public HTTPS Chat Completions service and model that accept WAV through `input_audio` and return a single non-streaming JSON object. Choose `json_object` or strict `json_schema`, the model's token parameter and the service limits. Use `auto` or a language hint such as `zh-CN`. Set the optional currency and price per minute to estimate audio costs. Missing rates mean the cost is unknown. Check the provider's billing and retention terms before sending recordings.
+
+1. Select **Voice profile** and an audio service. Selecting a service, opening the workflow and running the graph send no audio for analysis.
+2. Click **Generate prompt**. In **Review audio**, check the destination, model, clip ranges and estimates. Check only the clips you have permission to send and choose **Approve upload**, or **Continue without upload**. Even with a local writer, a remote analysis service receives each approved clip. The request contains the recording and fixed analysis instructions, without filenames, notes, images or film context. Video soundtracks and motion footage are excluded.
+3. In **Review inputs**, check the original note and edit or remove voice traits. Turn off **Use voice profile** for an individual reference to rely on its note. **Use sample delivery** lets you opt into individual observations such as pace. Leave this off for a different performance. Choose **Update preview** after changes. This replaces the previous approval and makes no model call.
+4. Check the writing destination and preview before **Approve and generate**. All writers, including Codex and Grok, require approval with this mode enabled, even when no clips were uploaded. They receive reviewed text and the usual context and attachments. The recording stays out of writing requests. Excluding a voice description keeps the original Hybrid audio binding.
+
+**Save as voice note** opens a proposed merge of the original note and reviewed voice traits without sample delivery. Edit the single line if needed (up to 4,096 characters), then **Confirm save**. Undo restores the previous note. Saving and applying a draft are independent. The running job keeps its original note. If the source, selection or note changed, copy the text and reconcile it manually. Saved notes travel with the workflow and can reach future writing providers. Check them after replacing or trimming audio. Choose **Notes only** to reuse them without analysis.
+
+Workbench processes up to 16 distinct selections, at most 150 seconds each and 600 seconds total. It sends each approved selection once as mono 16 kHz, 16-bit PCM WAV. The complete request must fit the configured limit and 64 MiB. If speech is unclear, use notes or choose a better sample. After a failed request, you can retry eligible clips explicitly, continue with other results or cancel. Audio and writing share the five-minute limit per review, three retries and one 60-minute generation window. Earlier attempts may have been billed.
+
+The session cache holds up to 64 validated results for 30 minutes of inactivity. Changing writers reuses matching clips and analysis settings. Check the text again for the new recipient. **Clear audio cache** leaves the current review, saved notes and previously sent data alone. Workflow files omit the analysis selection, raw results, edits in progress and approvals. For custom guides, each reviewed audio reference can include `audio_analysis.voice_profile` and optional `audio_analysis.observed_delivery`. Treat these as descriptions of a sample. Use the user's notes to assign speakers.
+
 ### Local Models
 
 Both Workbenches require a saved profile for local generation.
@@ -177,12 +194,11 @@ The existing ComfyUI access boundary is trusted; this feature adds no login.
 CLI credentials remain in dedicated Docker volumes, never workflows.
 Generation requires network access to the provider and may consume account usage.
 
-Each Docker task starts automatically with one guide and its own attachments. A task can involve multiple model calls. If a task fails and **Review retry** appears, review the task limit and approve a retry to resume at that step.
+Use **Update CLI** for each previously installed provider after upgrading, even with **Notes only**. In **Notes only**, each Docker task starts automatically with one guide and its own attachments. A task can involve multiple model calls. If a task fails and **Review retry** appears, review the task limit and approve a retry to resume at that step.
 The agent uses `get_context` for its assignment, required guide documents, clip settings and selected media.
 `read_skill` serves selected `.md`/`.txt` skill documents. Raster assets include absolute mounted
 paths and unique IDs matching their initial-prompt attachments; image/file readers are disabled.
-MCP never transfers image bytes. Video references are ordered stills; audio is listed with notes
-only.
+MCP never transfers image bytes. Video references are ordered stills. Audio references carry notes and optional reviewed text.
 Files and skills are mounted read-only for generation; the agent has no Docker socket, GPU, or
 mount of the ComfyUI installation.
 
@@ -235,7 +251,7 @@ Prepared images preserve transparency, apply selected crops, and use lossless We
 32 MiB limit per image, including keyframes, video stills, and motion stills.
 Only images exceeding a 4000-pixel longer edge are resized, using Lanczos. Video references
 provide up to eight distinct evenly spaced frames across the entire selected clip, including
-the first and last displayed frames. No video transcoding or audio decoding occurs.
+the first and last displayed frames. Preparing these stills requires no video transcoding or audio decoding.
 Each attachment carries a matching asset ID, role, sequence position, and current notes.
 Agent containers have 512 MiB of `/tmp` space. Grok's complete initial JSON prompt file is
 bounded to 384 MiB, including Base64 images, text, metadata, and JSON overhead. This allows
