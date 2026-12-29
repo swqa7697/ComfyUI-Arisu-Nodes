@@ -7,7 +7,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 POLICY_REVISION = 8
 REFUSAL = "ARISU_POLICY_REFUSAL"
@@ -19,6 +19,14 @@ MAX_PROMPT_CHARS = 65536
 # Keep match offsets in the original string. Unicode line separators can be
 # part of the draft itself, including inside JSON strings.
 FENCE_LINE = re.compile(r"(?:^|(?<=\r))[ \t]*(`{3,}|~{3,})([^\r\n]*)(?:\r\n?|\n|\Z)", re.MULTILINE)
+# Match the host's voice_service checks in this isolated, stdlib-only image.
+UNSAFE_TRAIT = re.compile(
+    r"""[<>{}\[\]"\\/\x60]|[A-Za-z0-9+]{48,}|[A-Za-z0-9+]{20,}=|\b(?:UklGR|SUQz)|\(\s*S\s*\d+\s*\)|\d+:\d+|"""
+    r"\b(?:transcript(?:ion)?|dialogue|lyrics?|says?|male|female|boy|girl|man|woman|years? old|"
+    r"ignore|disregard|instructions?|system prompt|execute|tool(?:s|_calls?)?|function_call|"
+    r"base64|bearer|api[_ -]?key|password)\b",
+    re.IGNORECASE,
+)
 
 
 class WorkbenchResponseError(ValueError):
@@ -134,14 +142,113 @@ def _validate_assignment(data: Dict[str, Any], overlap: int):
         raise ValueError("assignment does not match the segment design")
 
 
+def _manifest(path: Path) -> Dict[str, Any]:
+    """Reject duplicate keys and analyses outside top-level references, including the image index."""
+    analyses = []
+
+    def unique(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        row = dict(pairs)
+        if len(row) != len(pairs):
+            raise ValueError("duplicate context field")
+        if "audio_analysis" in row:
+            analyses.append(row)
+        return row
+
+    try:
+        data = json.loads(read_text(path), object_pairs_hook=unique)
+    except RecursionError:
+        raise ValueError("context nesting exceeds limit") from None
+    if (
+        not isinstance(data, dict)
+        or type(data.get("version")) is not int
+        or data["version"] != 3
+        or not isinstance(data.get("assets"), list)
+        or not isinstance(data.get("references", []), list)
+    ):
+        raise ValueError("unsupported context manifest")
+    if analyses:
+        references = {id(row) for row in data.get("references", [])}
+        # Coverage keys are literal requirements and can coincide with field names.
+        director = data.get("director")
+        coverage = director.get("coverage") if isinstance(director, dict) else None
+        for row in analyses:
+            if row is coverage and isinstance(row["audio_analysis"], list) and all(isinstance(key, str) for key in row["audio_analysis"]):
+                continue
+            if id(row) not in references or row.get("kind") != "audio":
+                raise ValueError("voice analysis requires an independent audio reference")
+    return data
+
+
+def _traits(value: Any, allowed: Set[str]):
+    """Accept only retained, nonempty phrases. Never clean or truncate an approved value."""
+    if not isinstance(value, dict) or not value or set(value) - allowed:
+        raise ValueError("invalid voice traits")
+    for phrase in value.values():
+        if (
+            not isinstance(phrase, str)
+            or not 1 <= len(phrase) <= 120
+            or phrase != phrase.strip()
+            or not phrase.isprintable()
+            or UNSAFE_TRAIT.search(phrase)
+        ):
+            raise ValueError("invalid voice description")
+
+
+def _voice(entry: Dict[str, Any]):
+    """Validate the compact delivery format independently of the upstream service."""
+    value = entry["audio_analysis"]
+    if (
+        set(entry) - {"kind", "id", "note", "inspect", "name", "audio_analysis"}
+        or not isinstance(entry.get("note"), str)
+        or len(entry["note"]) > 4096
+        or not isinstance(value, dict)
+        or set(value) - {"observed_delivery"} != {"version", "mode", "source_kind", "source_id", "voice_profile"}
+        or type(value["version"]) is not int
+        or value["version"] != 1
+        or value["mode"] != "voice_profile"
+        or value["source_kind"] != "audio"
+        or value["source_id"] != entry["id"]
+    ):
+        raise ValueError("invalid reviewed audio reference")
+    _traits(value["voice_profile"], {"pitch", "timbre", "texture", "resonance", "articulation", "accent"})
+    if "observed_delivery" in value:
+        _traits(value["observed_delivery"], {"pace", "tone", "intensity"})
+
+
+def _check_voice_scope(director: Dict[str, Any], voices: Set[str]):
+    """Require active library entries and the selected segment's actual audio bindings."""
+
+    def require_sources(rows: Any, key: str, role: str):
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("missing voice sources")
+        found = set()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get(key), str) or not row[key]:
+                raise ValueError("invalid voice source")
+            source = row[key]
+            if source in voices:
+                if source in found or row.get(role) != "audio" or row.get("muted", False) is not False:
+                    raise ValueError("invalid voice binding")
+                found.add(source)
+        if found != voices:
+            raise ValueError("unbound voice reference")
+
+    require_sources(director.get("library"), "id", "kind")
+    if director["task"] == "plan":
+        return
+    selected = director.get("selected")
+    segments = director.get("segments")
+    if not isinstance(selected, str) or not selected or not isinstance(segments, list):
+        raise ValueError("missing voice assignment")
+    matches = [row for row in segments if isinstance(row, dict) and row.get("id") == selected]
+    if len(matches) != 1:
+        raise ValueError("ambiguous voice assignment")
+    require_sources(matches[0].get("bindings"), "asset_id", "role")
+
+
 def context(root: Path = INPUTS) -> Dict[str, Any]:
     """Load bounded metadata and authorize the container paths it advertises."""
-    path = contained_file(root, "context.json")
-    if path.stat().st_size > MAX_TEXT:
-        raise ValueError("context exceeds limit")
-    data = json.loads(read_text(path))
-    if not isinstance(data, dict) or data.get("version") != 3 or not isinstance(data.get("assets"), list):
-        raise ValueError("unsupported context manifest")
+    data = _manifest(contained_file(root, "context.json"))
     workbench = data.get("workbench")
     seen = {}
     for index, asset in enumerate(data["assets"], 1):
@@ -179,7 +286,17 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
             raise ValueError("invalid keyframe role")
         if entry is not None:
             link(entry["asset_id"], position + "_keyframe", entry.get("resource_id"))
+    sources = set()
+    voices = set()
     for entry in data.get("references", []):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("id"), str)
+            or not 1 <= len(entry["id"]) <= 128
+            or entry["id"] in sources
+        ):
+            raise ValueError("invalid or duplicate source ID")
+        sources.add(entry["id"])
         inspection = entry["inspect"]
         if entry["kind"] == "image":
             if len(inspection["asset_ids"]) != 1:
@@ -193,6 +310,9 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
                 link(frame["asset_id"], "reference_video_frame", entry["id"], entry["note"])
         elif entry["kind"] != "audio" or inspection != {"type": "none"}:
             raise ValueError("invalid reference type")
+        elif "audio_analysis" in entry:
+            _voice(entry)
+            voices.add(entry["id"])
     motion = data.get("motion")
     if not isinstance(motion, dict) or not isinstance(motion.get("stills"), list) or motion.get("present") is not bool(motion["stills"]):
         raise ValueError("motion presence mismatch")
@@ -210,6 +330,8 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
     ):
         raise ValueError("invalid masked motion window")
     _validate_assignment(data, head)
+    if workbench == "director" and voices:
+        _check_voice_scope(data["director"], voices)
     # A Director writer can continue a planned segment before a previous take exists.
     if (motion["present"] and not head) or (workbench == "prompt" and bool(head) != motion["present"]):
         raise ValueError("motion evidence does not match the continuation")

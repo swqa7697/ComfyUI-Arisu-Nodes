@@ -73,6 +73,9 @@ with Runtime(agent):
     metadata = json.loads(messages[2]['result']['content'][0]['text'])
     assert metadata['assets'][0]['path'] == '/inputs/pixel.webp'
     assert metadata['workbench'] == 'prompt'
+    voice = metadata['references'][-1]['audio_analysis']
+    assert voice['source_id'] == 'audio' and voice['voice_profile'] == {'texture':'slightly husky'}
+    assert 'observed_delivery' not in voice and not list(pathlib.Path('/inputs').glob('*.wav'))
     for path in metadata['guide_documents']:
         assert call('read_skill', {'path': path})['content'][0]['text'].strip()
     assert metadata['motion']['previous_prompt'] == 'A slow dolly through the trees. Wind rises over a quiet piano score.'
@@ -191,7 +194,20 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
                 "include_audio": False,
                 "inspect": {"type": "stills", "frames": [{"asset_id": "video", "timestamp": 0}]},
             },
-            {"id": "audio", "kind": "audio", "name": "sound", "note": "soft wind", "inspect": {"type": "none"}},
+            {
+                "id": "audio",
+                "kind": "audio",
+                "name": "sound",
+                "note": "The narrator's voice",
+                "inspect": {"type": "none"},
+                "audio_analysis": {
+                    "version": 1,
+                    "source_id": "audio",
+                    "source_kind": "audio",
+                    "mode": "voice_profile",
+                    "voice_profile": {"texture": "slightly husky"},
+                },
+            },
         ]
         manifest["motion"].update(
             stills=[{"asset_id": "motion", "timestamp": 0}],

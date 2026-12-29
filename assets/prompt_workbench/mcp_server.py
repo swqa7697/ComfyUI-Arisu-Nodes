@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
-from contract import INPUTS, SKILL, MissingFile, context, skill_text
+from contract import INPUTS, MAX_TEXT, SKILL, MissingFile, context, skill_text
 
 ROOT = INPUTS
 MAX_MESSAGE = 1024 * 1024
@@ -21,7 +21,9 @@ class InvalidArguments(ValueError):
 def call(name: str, arguments: Dict[str, Any], root: Path = ROOT, skill: Path = SKILL) -> Dict[str, Any]:
     """Read metadata and skill text only, never image bytes."""
     if name == "get_context" and arguments == {}:
-        value = json.dumps(context(root), ensure_ascii=False)
+        value = json.dumps(context(root), ensure_ascii=False, separators=(",", ":"))
+        if len(value.encode("utf-8")) > MAX_TEXT:
+            raise ValueError("serialized context exceeds limit")
     elif name == "read_skill" and isinstance(arguments, dict) and set(arguments) == {"path"} and isinstance(arguments["path"], str):
         try:
             value = skill_text(arguments["path"], skill)
