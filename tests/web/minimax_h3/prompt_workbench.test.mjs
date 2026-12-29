@@ -866,13 +866,160 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     find(body, 'Close').onclick();
     find(panel(node), 'Apply Output').onclick();
     assert.equal(widget(node, 'finalized_prompt').value, 'Reviewed API result');
-    currentStatus = { docker: true, agents: { codex: { ready: true } } };
+
+    // Choose one audio upload for a CLI writer. Corrections and saving are separate from both approvals.
+    const sample = { id: 'voice', root: 'input', path: 'lead.wav', kind: 'audio', clip: { start: 1, end: 4 } };
+    const resources = (item) => {
+      widget(studio, 'resources_json').value = JSON.stringify({ ...data, references: [...data.references, item] });
+    };
+    resources(sample);
+    const audioProfile = { kind: 'audio', id: 'listener', label: 'Voice', model: 'listen', revision: 'v2', ready: true };
+    currentStatus = { docker: true, agents: { codex: { ready: true } }, profiles: [audioProfile] };
     await refresh();
+    assert(!find(find(panel(node), 'Agent'), audioProfile.label));
+    const select = (name, value) => {
+      const input = find(panel(node), name);
+      input.value = value;
+      input.onchange();
+    };
+    select('Audio Analysis', 'voice_profile');
+    assert(find(panel(node), 'Generate Prompt').disabled);
+    select('Audio service', audioProfile.id);
+    const noteInput = find(panel(node), 'Notes for lead.wav');
+    noteInput.value = 'The lead';
+    noteInput.oninput();
+    const row = {
+      id: 'voice',
+      name: 'lead.wav',
+      status: 'pending',
+      note: noteInput.value,
+      seconds: 3,
+      start: 1,
+      end: 4,
+      bytes: 1024,
+      group: 1,
+    };
+    const upload = {
+      revision: 'upload',
+      stage: 'audio',
+      model: 'listen',
+      destination: 'https://audio.example.org',
+      writing_model: 'writer',
+      writing_destination: 'Codex',
+      audio: [row, { ...row, id: 'cached', name: 'hit.wav', status: 'ok', cached: true }],
+    };
+    api.responses.push(jsonResponse(202, { id: 'voice' }), jsonResponse(200, { state: 'awaiting_approval', review: upload }));
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    const posted = (action) => JSON.parse(api.calls.findLast((call) => call.route.endsWith(`/${action}`)).init.body);
+    const analysisOptions = posted('generate').options;
+    assert.equal(analysisOptions.agent, 'codex');
+    assert.deepEqual(analysisOptions.audio_analysis, { mode: 'voice_profile', selection_id: 'listener', revision: 'v2' });
+    assert(!find(body, 'Upload hit.wav') && !find(body, 'CLI task limit'));
+    const tick = (name) => {
+      const box = find(body, name);
+      assert(!box.checked);
+      box.checked = true;
+      box.onchange();
+    };
+    tick('Upload lead.wav');
+    const voice = {
+      ...row,
+      status: 'ok',
+      selected: true,
+      voice_profile: { pitch: 'mid', timbre: 'light' },
+      delivery_keys: [],
+      observed_delivery: { pace: 'slow', tone: 'calm' },
+      analysis: { voice_profile: { pitch: 'mid', timbre: 'light' } },
+    };
+    const initial = { ...review, revision: 'first', audio: [voice] };
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'awaiting_approval', review: initial }));
+    await find(body, 'Approve upload').onclick();
+    assert.deepEqual(posted('approve'), { revision: 'upload', audio_ids: ['voice'] });
+    t.mock.timers.tick(750);
+    await settle();
+    const staleApproval = find(body, 'Approve and generate');
+    const pitch = find(body, 'Pitch');
+    pitch.value = '';
+    pitch.oninput();
+    const timbre = find(body, 'Timbre');
+    timbre.value = 'warm';
+    timbre.oninput();
+    tick('Use sample delivery');
+    tick('Pace · slow');
+    assert(staleApproval.disabled);
+    const corrected = {
+      ...voice,
+      suggested_note: 'The lead · warm',
+      voice_profile: { pitch: null, timbre: 'warm' },
+      delivery_keys: ['pace'],
+      analysis: { voice_profile: { timbre: 'warm' }, observed_delivery: { pace: 'slow' } },
+    };
+    api.responses.push(jsonResponse(200, { review: { ...initial, revision: 'second', audio: [corrected] } }));
+    await find(body, 'Update preview').onclick();
+    assert.deepEqual(posted('review-audio'), {
+      revision: 'first',
+      edits: [{ id: 'voice', selected: true, voice_profile: { pitch: null, timbre: 'warm' }, delivery_keys: ['pace'] }],
+    });
+    const preview = descendants(body).find((item) => item.className === 'voice-preview');
+    assert(preview.textContent.includes('warm') && preview.textContent.includes('slow') && !preview.textContent.includes('calm'));
+    assert(!JSON.stringify(saved()).includes('warm') && !JSON.stringify(saved()).includes('listener'));
+    find(body, 'Save as voice note').onclick();
+    const saveNote = find(body, 'Confirm save');
+    const merged = find(body, 'Merged voice note');
+    const beforeSave = changes;
+    merged.value = 'a'.repeat(4097);
+    await saveNote.onclick();
+    merged.value = corrected.suggested_note;
+    for (const changed of [
+      { ...sample, muted: true },
+      { ...sample, clip: { start: 2, end: 4 } },
+    ]) {
+      resources(changed);
+      api.responses.push(jsonResponse(200, { accepted: true }));
+      await saveNote.onclick();
+      assert.equal(changes, beforeSave);
+    }
+    resources(sample);
+    const originalNotes = widget(node, 'reference_notes').value;
+    api.responses.push(() => {
+      widget(node, 'reference_notes').value = originalNotes.replace('The lead', 'New edit');
+      return jsonResponse(200, { accepted: true });
+    });
+    await saveNote.onclick();
+    assert(widget(node, 'reference_notes').value.includes('New edit'));
+    widget(node, 'reference_notes').value = originalNotes;
+    api.responses.push(jsonResponse(200, { accepted: true }));
+    await saveNote.onclick();
+    assert.equal(changes, beforeSave + 1);
+    assert.equal(find(panel(node), 'Notes for lead.wav').value, corrected.suggested_note);
+    assert.equal(widget(node, 'finalized_prompt').value, 'Reviewed API result');
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'complete', draft: 'New line' }));
+    await staleApproval.onclick();
+    find(body, 'CLI task limit').reportValidity = () => true;
+    await find(body, 'Approve and generate').onclick();
+    assert.deepEqual(posted('approve'), { revision: 'second', maximum_calls: 1 });
+    t.mock.timers.tick(750);
+    await settle();
+    api.responses.push(jsonResponse(200, { cleared: true }));
+    await find(panel(node), 'Clear audio cache').onclick();
+    const clear = api.calls.at(-1);
+    assert(clear.route.endsWith('/clear-audio-cache') && clear.init.headers['X-Arisu-Owner'] === captured.owner);
+    assert.deepEqual(posted('clear-audio-cache'), { workflow: captured.workflow, node_id: captured.node_id });
+    select('Audio Analysis', 'notes');
+    api.responses.push(jsonResponse(202, { id: 'reused' }), jsonResponse(200, { state: 'complete', draft: 'Reused' }));
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    const reused = posted('generate').options;
+    assert(!('audio_analysis' in reused));
+    assert(Object.values(reused.reference_notes).includes(corrected.suggested_note));
+    select('Audio Analysis', 'voice_profile');
     t.mock.timers.reset();
 
     // Same IDs in an imported workflow cannot inherit a previous session.
     await app.loadGraphData(original, true, true, null);
     assert(!find(panel(node), 'Apply Output'));
+    assert.equal(find(panel(node), 'Audio Analysis').value, 'notes');
     app.extensionManager.workflow.openWorkflows = [app.extensionManager.workflow.activeWorkflow];
     api.responses.push(jsonResponse(200, { released: true }));
     await new Promise((resolve) => setTimeout(resolve, 1550));

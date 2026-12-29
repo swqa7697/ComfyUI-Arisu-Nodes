@@ -2,6 +2,7 @@
 import { api } from '../../../../scripts/api.js';
 import { closeOnBackdropClick, el } from '../common/dom.js';
 import { workbenchRequest } from './agent_settings.js';
+import { audioCost, uploadReview, VOICE_STYLE, voicePreview, voiceReview } from './voice_review.js';
 
 const STYLE = `
 .arisu-agents.delivery{width:min(780px,96vw);max-height:92dvh;padding:0;border:1px solid var(--border-color,#444);box-sizing:border-box;
@@ -12,7 +13,10 @@ const STYLE = `
 .delivery footer{justify-content:flex-end;border-top:1px solid var(--border-color,#444)}
 .delivery :is(h2,h3,p,figure){margin:0;overflow-wrap:anywhere}
 .delivery h2{font-size:16px;font-weight:650}.delivery h3{font-size:14px;font-weight:600}
-.delivery :is(button,input){font:inherit;color:inherit;background:var(--comfy-input-bg,#222);border:1px solid var(--border-color,#555);border-radius:5px;min-height:34px;padding:5px 10px;box-sizing:border-box}
+.delivery :is(button,input,textarea){font:inherit;color:inherit;background:var(--comfy-input-bg,#222);border:1px solid var(--border-color,#555);border-radius:5px;min-height:34px;padding:5px 10px;box-sizing:border-box}
+.delivery button:disabled{opacity:.5;cursor:default}.delivery button.primary:enabled{border-color:var(--arisu-accent)}
+.delivery :focus-visible{outline:2px solid var(--arisu-blue);outline-offset:2px}
+.delivery footer strong{font-size:12px;flex:1 1 200px;overflow-wrap:anywhere}
 .delivery button{cursor:pointer}.delivery input{width:76px}.delivery label{display:flex;align-items:center;gap:8px;margin-right:auto}
 .delivery .review-body{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;padding:16px 18px;overflow:auto;overscroll-behavior:contain}
 .delivery .review-body>section{display:grid;gap:4px;min-width:0}
@@ -25,7 +29,13 @@ const STYLE = `
 @media(pointer:coarse){.delivery :is(button,input){min-height:44px}}
 `;
 
-const stages = { prompt: 'Prompt generation', plan: 'Film planning', write: 'Segment writing', refine: 'Planning a segment revision' };
+const stages = {
+  audio: 'Voice profile analysis',
+  prompt: 'Prompt generation',
+  plan: 'Film planning',
+  write: 'Segment writing',
+  refine: 'Planning a segment revision',
+};
 const usesCLI = (backend) => backend === 'codex' || backend === 'grok';
 const text = (tag, textContent, className = '') => el(tag, { textContent, className });
 function phase(job) {
@@ -37,15 +47,26 @@ function phase(job) {
 export function usageSummary(job, backend) {
   const reported = job.usage;
   const details = [];
+  const audio = job.audio;
+  if (audio?.calls_started) {
+    details.push(`Audio · ${audio.calls_completed} of ${audio.calls_started} completed · ${Number(audio.seconds.toFixed(3))} s`);
+    const usage = audio.usage;
+    if (usage.prompt_tokens != null) details.push(`${usage.prompt_tokens} input · ${usage.completion_tokens} output tokens`);
+    details.push(audioCost(usage.cost, usage.currency));
+    if (audio.uncertain) details.push('An audio attempt may have incurred charges.');
+  }
   if (job.calls_started) {
     const unit = job.cross_backend ? 'step' : usesCLI(backend) ? 'CLI task' : 'call';
-    details.push(`${job.calls_completed} of ${job.calls_started} ${unit}${job.calls_started === 1 ? '' : 's'} completed`);
+    details.push(
+      `${audio ? 'Writing · ' : ''}${job.calls_completed} of ${job.calls_started} ${unit}${job.calls_started === 1 ? '' : 's'} completed`,
+    );
   }
   if (reported?.prompt_tokens != null) details.push(`${reported.prompt_tokens} input · ${reported.completion_tokens} output tokens`);
   const costs = reported?.costs ?? (reported?.cost != null ? { [reported.currency]: reported.cost } : {});
   for (const [currency, cost] of Object.entries(costs)) {
     details.push(`${currency} ${cost} from ${reported.incomplete_cost ? 'priced calls only' : 'reported usage'}`);
   }
+  if (audio && job.calls_started && (reported?.incomplete_cost || usesCLI(backend))) details.push('Writing cost unknown');
   if (job.uncertain) details.push('The service may have charged this attempt.');
   return details.join(' · ');
 }
@@ -114,17 +135,10 @@ function previews(images, job, owner, dialog) {
   return grid;
 }
 
-export function reviewDelivery(run, cancel) {
-  const job = run.review;
-  if (!job || run.preview || run.cancelling || run.disposed || run.accepted === job.review.revision) return;
+function writingReview(run, job, dialog, time) {
   const { review } = job;
-  const retry = job.state === 'retry_available';
   const local = run.backend === 'native';
   const cli = usesCLI(run.backend);
-  const heading = retry ? 'Review retry' : job.state === 'awaiting_revised_approval' ? 'Review changes' : 'Review inputs';
-  const epoch = run.epoch;
-  const dialog = el('dialog', { className: 'arisu-agents delivery', ariaLabel: heading });
-  run.preview = dialog;
   const { calls, images, documents } = review;
   const proposed = calls.maximum - (job.calls_started || 0);
   const unit = cli ? 'CLI task' : 'call';
@@ -137,35 +151,30 @@ export function reviewDelivery(run, cancel) {
     step: 1,
     required: true,
   });
-  const error = el('p', { role: 'alert', className: 'warning' });
-  const time = el('p');
-  const approve = el('button', { textContent: retry ? 'Approve retry' : 'Approve and generate', className: 'primary' });
-  const valid = () =>
-    run.epoch === epoch && run.running && !run.disposed && !run.cancelling && run.review?.review.revision === review.revision;
-  approve.onclick = async () => {
-    if (approve.disabled || !valid() || run.pendingRevision === review.revision || !limit.reportValidity()) return;
-    run.pendingRevision = review.revision;
-    approve.disabled = true;
-    error.textContent = '';
-    try {
-      await workbenchRequest(
-        `/jobs/${run.job}/${retry ? 'retry' : 'approve'}`,
-        { revision: review.revision, maximum_calls: Number(limit.value) },
-        run.authorization,
-      );
-      if (valid()) {
-        run.accepted = review.revision;
-        if (run.reviewButton) run.reviewButton.disabled = true;
-      }
-      dialog.close();
-    } catch (failure) {
-      if (!valid()) return;
-      error.textContent = failure.message;
-      approve.disabled = false;
-    } finally {
-      if (run.pendingRevision === review.revision) run.pendingRevision = null;
-    }
-  };
+  const budget = el('section', {}, [
+    text(
+      'h3',
+      job.cross_backend
+        ? `${proposed} ${unit}${proposed === 1 ? '' : 's'} in this approval · ${calls.maximum} total step${calls.maximum === 1 ? '' : 's'}`
+        : cli
+          ? `${calls.maximum} CLI tasks maximum`
+          : `${calls.expected} expected ${calls.expected === 1 ? 'call' : 'calls'} · ${calls.maximum} maximum`,
+    ),
+    text('p', usageSummary(job, run.backend)),
+    text(
+      'p',
+      review.input_tokens != null
+        ? `Estimated input per call ${review.input_tokens} · Output reserve ${review.output_tokens} · Context ${review.context_tokens} tokens`
+        : '',
+    ),
+    text(
+      'p',
+      cli ? 'One CLI task can use multiple model calls.' : (job.calls_started ? 'Remaining · ' : '') + estimateText(review.estimate, local),
+    ),
+    text('p', review.stage === 'plan' ? 'The director plans the film, then a separate writer drafts each segment.' : ''),
+    text('p', review.stage === 'refine' ? 'The director revises the plan, then a writer drafts the selected segment.' : ''),
+    time,
+  ]);
   const disclosure = [
     review.notes && 'Reference notes',
     review.previous_prompt && 'Previous prompt',
@@ -175,14 +184,19 @@ export function reviewDelivery(run, cancel) {
   const segments = (review.segments ?? []).map((item) => {
     const delivery = (item.images ?? []).map((id) => positions.get(id)).join(', ');
     const summary = `${item.id} · ${item.skill} · ${item.selected} of ${item.prepared} images`;
-    return text('li', delivery ? `${summary} · Order ${delivery}` : summary);
+    const segment = text('li', delivery ? `${summary} · Order ${delivery}` : summary);
+    if (item.audio) segment.append(...item.audio.map(voicePreview));
+    return segment;
   });
   const omitted = review.prepared - images.length;
   const count = cli ? `${images.length} images` : `${images.length} of ${review.prepared} images · ${review.max_images} slots per call`;
-  const where = cli ? 'Docker CLI' : local ? 'Local model' : 'Remote API';
   const materials = el('section', {}, [
     text('h3', 'Included material'),
     ...(review.warnings ?? []).map((warning) => text('p', warning, 'warning')),
+    ...(review.audio_preview ?? []).map(voicePreview),
+    ...(job.audio && review.stage === 'write'
+      ? [text('p', 'The film plan and previous prompts may also mention voices. Each segment receives only its bound voice profiles.')]
+      : []),
     ...(segments.length
       ? [el('details', { open: segments.length <= 8 }, [text('summary', `Segment writers (${segments.length})`), el('ul', {}, segments)])]
       : []),
@@ -209,49 +223,118 @@ export function reviewDelivery(run, cancel) {
     ),
     ...(images.length ? [previews(images, run.job, run.authorization, dialog)] : []),
   ]);
-  dialog.append(
-    el('style', { textContent: STYLE }),
-    el('header', {}, [text('h2', heading), el('button', { textContent: 'Close', onclick: () => dialog.close() })]),
-    el('div', { className: 'review-body' }, [
-      el('section', {}, [
-        text('h3', `${where} · ${review.model}`),
-        text('p', review.destination, 'location'),
-        text('p', phase(job) || stages[review.stage]),
-        ...(review.effort ? [text('p', `${local ? 'Thinking' : 'Reasoning effort'} · ${review.effort}`)] : []),
-        text('p', review.reason || job.error || '', 'warning'),
-      ]),
-      el('section', {}, [
-        text(
-          'h3',
-          job.cross_backend
-            ? `${proposed} ${unit}${proposed === 1 ? '' : 's'} in this approval · ${calls.maximum} total step${calls.maximum === 1 ? '' : 's'}`
-            : cli
-              ? `${calls.maximum} CLI tasks maximum`
-              : `${calls.expected} expected ${calls.expected === 1 ? 'call' : 'calls'} · ${calls.maximum} maximum`,
-        ),
-        text('p', usageSummary(job, run.backend)),
-        text(
-          'p',
-          review.input_tokens != null
-            ? `Estimated input per call ${review.input_tokens} · Output reserve ${review.output_tokens} · Context ${review.context_tokens} tokens`
-            : '',
-        ),
-        text(
-          'p',
-          cli
-            ? 'One CLI task can use multiple model calls.'
-            : (job.calls_started ? 'Remaining · ' : '') + estimateText(review.estimate, local),
-        ),
-        text('p', review.stage === 'plan' ? 'The director plans the film, then a separate writer drafts each segment.' : ''),
-        text('p', review.stage === 'refine' ? 'The director revises the plan, then a writer drafts the selected segment.' : ''),
-        time,
-      ]),
-      materials,
+  return { limit, budget, materials };
+}
+
+export function reviewDelivery(run, cancel, scrollTop = 0) {
+  const job = run.review;
+  if (
+    !job ||
+    run.preview ||
+    run.cancelling ||
+    run.disposed ||
+    run.accepted === job.review.revision ||
+    run.pendingRevision === job.review.revision
+  )
+    return;
+  const { review } = job;
+  const retry = job.state === 'retry_available';
+  const uploading = review.stage === 'audio';
+  const local = run.backend === 'native';
+  const cli = usesCLI(run.backend);
+  const heading = uploading
+    ? 'Review audio'
+    : retry
+      ? 'Review retry'
+      : job.state === 'awaiting_revised_approval'
+        ? 'Review changes'
+        : 'Review inputs';
+  const epoch = run.epoch;
+  const dialog = el('dialog', { className: 'arisu-agents delivery', ariaLabel: heading });
+  run.preview = dialog;
+  const error = el('p', { role: 'alert', className: 'warning review-error' });
+  const time = el('p');
+  const approve = el('button', { textContent: retry ? 'Approve retry' : 'Approve and generate', className: 'primary' });
+  const valid = () =>
+    run.epoch === epoch && run.running && !run.disposed && !run.cancelling && run.review?.review.revision === review.revision;
+  const live = () => valid() && dialog.open && run.preview === dialog && run.pendingRevision !== review.revision;
+  const body = el('div', { className: 'review-body' });
+  const upload = uploading ? uploadReview(review, retry, approve) : null;
+  const where = uploading ? 'Audio service' : cli ? 'Docker CLI' : local ? 'Local model' : 'Remote API';
+  const writing = upload ? null : writingReview(run, job, dialog, time);
+  const limit = writing?.limit;
+  const voices =
+    !upload && review.audio
+      ? voiceReview(run, review, live, approve, async (edits) => {
+          error.textContent = '';
+          run.pendingRevision = review.revision;
+          try {
+            const result = await workbenchRequest(`/jobs/${run.job}/review-audio`, { revision: review.revision, edits }, run.authorization);
+            if (!valid()) return;
+            if (!result.review?.revision || result.review.revision === review.revision) throw new Error('Unable to update the preview.');
+            run.review = { ...job, review: result.review };
+            run.voiceEdits = null;
+            if (!dialog.open) return;
+            const position = body.scrollTop;
+            run.preview = null;
+            dialog.close();
+            reviewDelivery(run, cancel, position);
+          } catch (failure) {
+            if (valid()) error.textContent = failure.message;
+          } finally {
+            if (run.pendingRevision === review.revision) run.pendingRevision = null;
+          }
+        })
+      : null;
+  approve.onclick = async () => {
+    if (approve.disabled || !live() || (!upload && !limit.reportValidity())) return;
+    run.pendingRevision = review.revision;
+    const fields = (upload ?? voices)?.element;
+    if (fields) fields.disabled = true;
+    approve.disabled = true;
+    error.textContent = '';
+    try {
+      await workbenchRequest(
+        `/jobs/${run.job}/${retry ? 'retry' : 'approve'}`,
+        { revision: review.revision, ...(upload ? { audio_ids: upload.ids() } : { maximum_calls: Number(limit.value) }) },
+        run.authorization,
+      );
+      if (valid()) {
+        run.accepted = review.revision;
+        if (run.reviewButton) run.reviewButton.disabled = true;
+      }
+      dialog.close();
+    } catch (failure) {
+      if (!valid()) return;
+      error.textContent = failure.message;
+      approve.disabled = false;
+      if (fields) fields.disabled = false;
+    } finally {
+      if (run.pendingRevision === review.revision) run.pendingRevision = null;
+    }
+  };
+  body.append(
+    el('section', {}, [
+      text('h3', `${where} · ${review.model}`),
+      text('p', review.destination, 'location'),
+      text('p', upload ? stages.audio : phase(job) || stages[review.stage]),
+      ...(!upload && job.audio && cli ? [text('p', 'The CLI provider receives the reviewed text.')] : []),
+      ...(review.effort ? [text('p', `${local ? 'Thinking' : 'Reasoning effort'} · ${review.effort}`)] : []),
+      text('p', review.reason || job.error || '', 'warning'),
     ]),
+    ...(upload
+      ? [upload.element, text('p', usageSummary(job, run.backend)), time]
+      : [writing.budget, ...(voices ? [voices.element] : []), writing.materials]),
+  );
+  dialog.append(
+    el('style', { textContent: STYLE + VOICE_STYLE }),
+    el('header', {}, [text('h2', heading), el('button', { textContent: 'Close', onclick: () => dialog.close() })]),
+    body,
     el('footer', {}, [
       error,
-      el('label', {}, [text('span', limit.ariaLabel), limit]),
+      upload ? upload.estimate : el('label', {}, [text('span', limit.ariaLabel), limit]),
       el('button', { textContent: 'Cancel job', onclick: () => cancel(run) }),
+      ...(voices ? [voices.update] : []),
       approve,
     ]),
   );
@@ -268,4 +351,5 @@ export function reviewDelivery(run, cancel) {
   };
   document.body.append(dialog);
   dialog.showModal();
+  body.scrollTop = scrollTop;
 }

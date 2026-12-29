@@ -5,6 +5,7 @@ import { observeWorkflowLoads } from '../common/selection_context.js';
 import { generationProgress, reviewDelivery, usageSummary } from './agent_review.js';
 import { workbenchRequest } from './agent_settings.js';
 import { executionTarget } from './settings_broadcast.js';
+import { audioAnalysis } from './voice_profile.js';
 
 function identity() {
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(24));
@@ -76,7 +77,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     if (run.cancelling) return;
     run.cancelling = true;
     run.preview?.close();
-    run.status = run.backend === 'api' ? 'Cancelling… A sent request may incur charges.' : 'Cancelling…';
+    run.status = run.backend === 'api' || run.hasAudio ? 'Cancelling… A sent request may incur charges.' : 'Cancelling…';
     updateRun(run);
     if (!run.job) return;
     const epoch = run.epoch;
@@ -170,7 +171,8 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       return [];
     }
     const button = el('button', {
-      textContent: run.review.state === 'retry_available' ? 'Review retry' : 'Review inputs',
+      textContent:
+        run.review.review.stage === 'audio' ? 'Review audio' : run.review.state === 'retry_available' ? 'Review retry' : 'Review inputs',
       className: 'review',
       onclick: () => reviewDelivery(run, cancelGeneration),
     });
@@ -189,7 +191,10 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       if (waiting) run.preview?.update(job.review.expires_in);
       return;
     }
+    run.voiceEdits = null;
     run.preview?.close();
+    // The native close event runs later. A new revision can already be waiting.
+    run.preview = null;
     updateRun(run);
     if (waiting && !loading && run.node && run.owner === workflowOwner() && !document.querySelector?.('dialog[open]'))
       reviewDelivery(run, cancelGeneration);
@@ -211,6 +216,9 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.activityJob = null;
     run.review = null;
     run.accepted = null;
+    run.hasAudio = false;
+    run.voiceEdits = null;
+    run.setVoiceNote = null;
     run.backend = null;
     run.usage = '';
     run.activity?.close();
@@ -224,6 +232,9 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     let terminal = false;
     try {
       // Capture everything in one synchronous turn. Edits after this point belong to the next Generate.
+      const audio = audioAnalysis(nodes.get(node));
+      if (audio.error) throw new Error(audio.error);
+      run.hasAudio = !!audio.options;
       const captured = capture(node, run);
       updateRun(run);
       const payload = captured?.then ? await captured : captured;
@@ -232,6 +243,10 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         return;
       }
       run.started = true;
+      if (audio.options) {
+        payload.options.audio_analysis = audio.options;
+        run.audioNodeId = payload.node_id;
+      }
       run.backend = payload.options.agent;
       run.authorization ??= identity();
       const submission = {
@@ -257,6 +272,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         await cancelGeneration(run);
       }
       while (current()) {
+        const beforePoll = run.review?.review.revision;
         const response = await api
           .fetchApi(`/arisu/workbench/jobs/${run.job}`, { headers: { 'X-Arisu-Owner': run.authorization }, cache: 'no-store' })
           .catch(() => null);
@@ -271,25 +287,29 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         if (!response.ok) throw new Error('Generation job is unavailable.');
         const job = await response.json();
         if (!current()) return;
+        // A freshly compiled voice preview supersedes a poll already in flight.
+        if (beforePoll !== run.review?.review.revision) continue;
         run.backend = job.backend ?? run.backend;
         run.timingUnavailable = false;
         if (Number.isFinite(job.generation_elapsed_ms) && job.generation_elapsed_ms >= 0) run.elapsedMs = job.generation_elapsed_ms;
         terminal = ['complete', 'failed', 'cancelled'].includes(job.state);
         run.status =
           run.cancelling && !terminal
-            ? run.backend === 'api'
+            ? run.backend === 'api' || run.hasAudio
               ? 'Cancelling… A sent request may incur charges.'
               : 'Cancelling…'
-            : ({
-                preparing: 'Loading motion context…',
-                preparing_media: 'Preparing selected references…',
-                generating: messages.generating,
-                awaiting_approval: 'Review inputs before generation',
-                awaiting_revised_approval: 'Review changes before continuing',
-                retry_available: 'A retry needs your approval',
-                complete: 'Output ready to apply',
-                cancelled: 'Generation cancelled',
-              }[job.state] ?? job.state);
+            : job.review?.stage === 'audio'
+              ? 'Review audio before upload'
+              : ({
+                  preparing: 'Loading motion context…',
+                  preparing_media: 'Preparing selected references…',
+                  generating: messages.generating,
+                  awaiting_approval: 'Review inputs before generation',
+                  awaiting_revised_approval: 'Review changes before continuing',
+                  retry_available: 'A retry needs your approval',
+                  complete: 'Output ready to apply',
+                  cancelled: 'Generation cancelled',
+                }[job.state] ?? job.state);
         run.usage = usageSummary(job, run.backend);
         if (!run.cancelling || terminal) run.status = generationProgress(job, job.error || run.status, run.usage);
         showReview(run, job);
@@ -316,6 +336,8 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         run.running = false;
         run.preview?.close();
         run.review = null;
+        run.setVoiceNote = null;
+        run.voiceEdits = null;
         run.job = null;
         updateRun(run);
       }
