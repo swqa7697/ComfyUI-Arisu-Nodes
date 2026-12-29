@@ -34,6 +34,7 @@ import {
 import { applyDraft, openDirectorReview } from './director_review.js';
 import { DIRECTOR_STYLE } from './director_style.js';
 import { executionTarget } from './settings_broadcast.js';
+import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
 import { generationTime, workbenchSessions } from './workbench_sessions.js';
 
 const TYPE = 'ArisuMiniMaxH3DirectorWorkbench';
@@ -625,6 +626,20 @@ async function generate(ui, task) {
     const submitted = refine ? { request: draft.request, previousSegment, uid: doc.segments[index].uid } : { brief: doc.film.brief };
     submitted.assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
     run.directorSubmission = submitted;
+    if (run.hasAudio)
+      run.setVoiceNote = (current, item, text) =>
+        change(current, (next) => {
+          const asset = next.assets.find((row) => row.id === item.id);
+          checkVoiceSource(submitted.assets.get(item.id), asset, asset?.note ?? '', item.note);
+          if (refine) {
+            const prior = doc.segments[index];
+            const segment = next.segments.find((s) => s.id === prior.id && s.uid === prior.uid);
+            const bound = (seg) => seg?.bindings.find((binding) => binding.asset_id === item.id && binding.role === 'audio');
+            if (!bound(segment) || JSON.stringify(bound(segment)) !== JSON.stringify(bound(prior)))
+              throw new Error('The segment binding changed. Copy the text instead.');
+          }
+          asset.note = text;
+        });
     state.message = '';
     const target = executionTarget(node);
     if (!target) throw new Error('The Director is absent from this workflow.');
@@ -810,6 +825,14 @@ function openEditor(ui, title, openerKey) {
     }
     if (agents) {
       if (revising) body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
+      const audio = audioAnalysis(state);
+      const available = doc.assets.some(
+        (asset) =>
+          asset.kind === 'audio' &&
+          !asset.muted &&
+          (planning || seg.bindings.some((binding) => binding.asset_id === asset.id && binding.role === 'audio')),
+      );
+      body.append(...audio.controls(available, () => render(node)));
       const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
       if (clearSegments) {
         const records = node.properties?.directorRenders;
@@ -827,7 +850,7 @@ function openEditor(ui, title, openerKey) {
         meta(
           missingDirector
             ? 'Choose an available Director Skill in Film Setup.'
-            : agents.error
+            : agents.error || audio.error
               ? 'Check the agent settings.'
               : revising
                 ? 'Agent changes apply to the whole film.'
@@ -844,7 +867,7 @@ function openEditor(ui, title, openerKey) {
               dialog.close();
               return generate(ui, planning ? 'plan' : 'refine');
             },
-            missingDirector || !!agents.error || state.run?.running,
+            missingDirector || !!agents.error || !!audio.error || state.run?.running,
           ),
         ]),
       );

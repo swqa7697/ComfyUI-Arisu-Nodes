@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,97 @@ from src.arisu_nodes.minimax_h3.agent_activity import ApiActivity, Operations
 from src.arisu_nodes.minimax_h3.agent_backends import Profiles
 from tests.browser.support.director import edit_segment
 from tests.browser.support.harness import ARTIFACTS, DRAFT, WORKBENCH, FixtureServer, add_node, contained, screenshot
+
+
+def inspect_voice_review(page: Page, name: str, film_id: str):
+    """Save a reviewed description independently of approving the two writing assignments."""
+    director = page.locator(".arisu-director")
+    library = director.get_by_role("button", name="Asset Library", exact=True)
+    library.click()
+    page.get_by_role("button", name="Browse assets", exact=True).click()
+    page.locator("dialog[open] .arisu-browser-file").filter(has_text="sound.wav").click()
+    page.locator("dialog.arisu-clip").get_by_role("button", name="Apply", exact=True).click()
+    note = page.get_by_label("Asset Notes", exact=True)
+    note.fill("The heroine's voice.")
+    page.keyboard.press("Escape")
+    edit_segment(page, "Assets & Skill")
+    page.get_by_label("Segment Writing Skill").select_option("bundled:with-ref")
+    page.get_by_label("Bind an asset", exact=True).select_option(label="sound.wav")
+    edit_segment(page, "Revise Prompt")
+    page.get_by_label("What should change in segment 1?").fill("She shouts a warning in alarm.")
+    mode = page.get_by_role("combobox", name="Audio Analysis", exact=True)
+    expect(mode).to_have_value("notes")
+    mode.select_option("voice_profile")
+    refine = page.get_by_role("button", name="Refine current segment")
+    expect(refine).to_be_disabled()
+    page.get_by_label("Audio service", exact=True).select_option("manage")
+    settings = page.locator("dialog.arisu-agents.management")
+    settings.get_by_role("button", name="Add profile").click()
+    for key, value in {
+        "Display name": "Voice studio",
+        "Base URL": "https://audio.example.org/v1",
+        "Model ID": "voice-model",
+        "Currency": "USD",
+        "Price per minute": "0.12",
+    }.items():
+        settings.get_by_label(key, exact=True).fill(value)
+    contained(page, ".arisu-agents .profiles")
+    settings.locator(".profiles").evaluate("el => el.scrollTop = 0")
+    screenshot(page, name, "audio-editor")
+    settings.get_by_role("button", name="Save profile").click()
+    settings.get_by_role("button", name="Use profile").click()
+    expect(refine).to_be_enabled()
+    for label in ("Director Agent", "Writer Agent"):
+        expect(page.get_by_label(label, exact=True)).not_to_contain_text("Voice studio")
+    mode.scroll_into_view_if_needed()
+    screenshot(page, name, "audio-selection")
+    refine.click()
+    dialog = page.locator("dialog.delivery")
+    expect(dialog).to_contain_text("https://audio.example.org/v1/chat/completions")
+    checkbox = dialog.get_by_label("Upload sound.wav")
+    expect(checkbox).not_to_be_checked()
+    checkbox.press("Space")
+    expect(dialog.locator("footer")).to_contain_text("USD 0.01")
+    contained(page, "dialog.delivery")
+    screenshot(page, name, "audio-upload")
+    dialog.get_by_role("button", name="Approve upload").click()
+    approve = dialog.get_by_role("button", name="Approve and generate")
+    preview = dialog.locator(".voice-preview")
+    expect(preview).to_contain_text("warm")
+    expect(preview).not_to_contain_text("calm")
+    dialog.get_by_label("Texture", exact=True).fill("slightly husky")
+    expect(approve).to_be_disabled()
+    dialog.get_by_label("Use sample delivery").check()
+    dialog.get_by_label("Pace · moderate").check()
+    dialog.get_by_role("button", name="Update preview").click()
+    expect(preview).to_contain_text("slightly husky")
+    expect(preview).to_contain_text("moderate")
+    expect(preview).not_to_contain_text("calm")
+    contained(page, "dialog.delivery .review-body")
+    dialog.locator(".voice-card").evaluate("card => card.scrollIntoView({block:'center'})")
+    screenshot(page, name, "audio-review")
+    dialog.get_by_role("button", name="Save as voice note").click()
+    merged = dialog.get_by_label("Merged voice note")
+    expect(merged).to_be_focused()
+    value = merged.input_value()
+    assert value.startswith("The heroine's voice.") and "slightly husky" in value and "moderate" not in value
+    dialog.get_by_role("button", name="Confirm save").click()
+    expect(dialog.get_by_role("button", name="Voice note saved")).to_be_disabled()
+    serialized = page.evaluate("id=>JSON.stringify(window.comfyAPI.app.app.graph.getNodeById(id).serialize())", film_id)
+    assert "slightly husky" in serialized and "moderate" not in serialized and "voice_profile" not in serialized
+    approve.click()
+    expect(dialog).to_contain_text("Segment writers (1)")
+    expect(dialog.locator("li .voice-preview")).to_contain_text("moderate")
+    approve.click()
+    expect(director.locator(".status")).to_contain_text("Output ready")
+    page.evaluate("() => window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.undo()")
+    library.click()
+    expect(note).to_have_value("The heroine's voice.")
+    page.keyboard.press("Escape")
+    page.evaluate("() => window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.redo()")
+    library.click()
+    expect(note).to_have_value(value)
+    page.keyboard.press("Escape")
 
 
 def inspect_profiles(page: Page, server: FixtureServer, name: str):
@@ -32,6 +124,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             },
         }
         review: Dict[str, Any] = {}
+        upload: Dict[str, Any] = {}
         operations = Operations()
         approved = 0
         cancelled = False
@@ -44,7 +137,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
 
         def target(options: Dict[str, Any]) -> Dict[str, Any]:
             selected = profiles.resolve(options)
-            if options["agent"] == "api":
+            if options["agent"] in ("api", "audio"):
                 return {
                     "destination": selected["base_url"] + "/" + selected["chat_path"],
                     "model": selected["model"],
@@ -94,6 +187,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 count = {"plan": 3, "refine": 2, "prompt": 1}[stage]
                 if options.get("writer"):
                     count = 1
+                review.clear()
                 review.update(
                     revision="first",
                     expires_in=300,
@@ -111,6 +205,34 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     calls={"expected": count, "maximum": count},
                     estimate=None,
                 )
+                if selection := options.get("audio_analysis"):
+                    assert stage == "refine" and selection["mode"] == "voice_profile"
+                    review.update(images=[], prepared=0)
+                    film = json.loads(data["prompt"][data["node_id"]]["inputs"]["film_json"])
+                    (asset,) = film["assets"]
+                    assert asset["kind"] == "audio" and film["segments"][0]["bindings"][0]["asset_id"] == asset["id"]
+                    upload.update(
+                        revision="upload",
+                        stage="audio",
+                        expires_in=300,
+                        **target({"agent": "audio", **selection}),
+                        writing_destination=review["destination"],
+                        writing_model=review["model"],
+                        audio=[
+                            {
+                                "id": asset["id"],
+                                "name": asset["path"],
+                                "note": asset["note"],
+                                "status": "pending",
+                                **asset["clip"],
+                                "seconds": asset["clip"]["end"] - asset["clip"]["start"],
+                                "bytes": 215000,
+                                "amount": "0.01",
+                                "currency": "USD",
+                                "group": 1,
+                            }
+                        ],
+                    )
                 approved = 0
                 cancelled = False
                 route.fulfill(json={"id": "synthetic"})
@@ -122,8 +244,60 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     writer = {**{k: v for k, v in options.items() if k not in ("effort", "writer")}, **writer}
                 backend = writer["agent"] if approved else options["agent"]
                 status = {"backend": backend, "cross_backend": writer["agent"] != options["agent"]}
-                if action.endswith("/approve"):
-                    assert data["revision"] == ("writers" if approved else "first")
+                if "audio" in review:
+                    sample = review["audio"][0]
+                    status["audio"] = {
+                        "calls_started": 1,
+                        "calls_completed": 1,
+                        "maximum_calls": 1,
+                        "seconds": sample["seconds"],
+                        "usage": {"cost": sample["amount"], "currency": sample["currency"]},
+                        "uncertain": False,
+                    }
+                if upload:
+                    if not action.endswith("/approve"):
+                        route.fulfill(json={**status, "state": "awaiting_approval", "review": upload, "phase": "audio"})
+                        return
+                    sample = upload["audio"][0]
+                    assert data == {"revision": "upload", "audio_ids": [sample["id"]]}
+                    traits = {"pitch": None, "timbre": "warm", "texture": "husky", "resonance": None, "articulation": None, "accent": None}
+                    voice = {
+                        "version": 1,
+                        "mode": "voice_profile",
+                        "source_kind": "audio",
+                        "source_id": sample["id"],
+                        "voice_profile": {"timbre": "warm", "texture": "husky"},
+                    }
+                    review["audio"] = [
+                        {
+                            **sample,
+                            "status": "ok",
+                            "selected": True,
+                            "delivery_keys": [],
+                            "voice_profile": traits,
+                            "observed_delivery": {"pace": "moderate", "tone": "calm", "intensity": None},
+                            "analysis": voice,
+                            "suggested_note": sample["note"] + " Voice reference only (warm, husky).",
+                        }
+                    ]
+                    upload.clear()
+                    route.fulfill(json={"accepted": True})
+                elif action.endswith("/review-audio"):
+                    row = review["audio"][0]
+                    (edit,) = data["edits"]
+                    assert data["revision"] == "first" and edit["id"] == row["id"] and edit["delivery_keys"] == ["pace"]
+                    assert edit["voice_profile"]["texture"] == "slightly husky"
+                    row.update(edit)
+                    row["analysis"]["voice_profile"]["texture"] = "slightly husky"
+                    row["analysis"]["observed_delivery"] = {"pace": "moderate"}
+                    row["suggested_note"] = row["note"] + " Voice reference only (warm, slightly husky)."
+                    review["revision"] = "edited"
+                    route.fulfill(json={"review": review})
+                elif action.endswith("/check-audio"):
+                    assert data == {"revision": "edited", "id": review["audio"][0]["id"]}
+                    route.fulfill(json={"accepted": True})
+                elif action.endswith("/approve"):
+                    assert data["revision"] == ("writers" if approved else review["revision"])
                     approved += 1
                     route.fulfill(json={"accepted": True})
                 elif "/preview/" in action:
@@ -146,6 +320,10 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         "segments": writers,
                         "documents": [writer["skill"] + " / SKILL.md" for writer in writers],
                     }
+                    if "audio" in revised:
+                        row = revised.pop("audio")[0]
+                        writers[0].update(prepared=0, selected=0, images=[])
+                        writers[0]["audio"] = [{key: row[key] for key in ("id", "note", "analysis")}]
                     route.fulfill(
                         json={
                             "state": "awaiting_revised_approval",
@@ -431,6 +609,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             expect(delivery.get_by_label("Total step limit")).to_have_value("2")
             delivery.get_by_role("button", name="Approve and generate").click()
             expect(director.locator(".status")).to_contain_text("Output ready")
+            inspect_voice_review(page, name, film_id)
             # Finish the owner's release before tearing down the isolated request handlers.
             with page.expect_response("**/arisu/workbench/release") as released:
                 page.evaluate("window.comfyAPI.app.app.graph.clear()")
