@@ -202,7 +202,8 @@ def _voice(entry: Dict[str, Any]):
         or not isinstance(entry.get("note"), str)
         or len(entry["note"]) > 4096
         or not isinstance(value, dict)
-        or set(value) - {"observed_delivery"} != {"version", "mode", "source_kind", "source_id", "voice_profile"}
+        or set(value) - {"voice_profile", "speaking_style", "observed_delivery"} != {"version", "mode", "source_kind", "source_id"}
+        or ("voice_profile" not in value and "speaking_style" not in value)
         or type(value["version"]) is not int
         or value["version"] != 1
         or value["mode"] != "voice_profile"
@@ -210,9 +211,12 @@ def _voice(entry: Dict[str, Any]):
         or value["source_id"] != entry["id"]
     ):
         raise ValueError("invalid reviewed audio reference")
-    _traits(value["voice_profile"], {"pitch", "timbre", "texture", "resonance", "articulation", "accent"})
+    if "voice_profile" in value:
+        _traits(value["voice_profile"], {"pitch", "timbre", "texture", "resonance"})
+    if "speaking_style" in value:
+        _traits(value["speaking_style"], {"vocal_character", "articulation", "language", "dialect", "accent", "prosody"})
     if "observed_delivery" in value:
-        _traits(value["observed_delivery"], {"pace", "tone", "intensity"})
+        _traits(value["observed_delivery"], {"pace", "tone", "emotion", "intensity"})
 
 
 def _check_voice_scope(director: Dict[str, Any], voices: Set[str]):

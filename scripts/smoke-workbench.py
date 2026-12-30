@@ -75,6 +75,7 @@ with Runtime(agent):
     assert metadata['workbench'] == 'prompt'
     voice = metadata['references'][-1]['audio_analysis']
     assert voice['source_id'] == 'audio' and voice['voice_profile'] == {'texture':'slightly husky'}
+    assert voice['speaking_style'] == {'articulation':'crisp','prosody':'gentle rise and fall'}
     assert 'observed_delivery' not in voice and not list(pathlib.Path('/inputs').glob('*.wav'))
     for path in metadata['guide_documents']:
         assert call('read_skill', {'path': path})['content'][0]['text'].strip()
@@ -206,6 +207,7 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
                     "source_kind": "audio",
                     "mode": "voice_profile",
                     "voice_profile": {"texture": "slightly husky"},
+                    "speaking_style": {"articulation": "crisp", "prosody": "gentle rise and fall"},
                 },
             },
         ]

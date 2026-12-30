@@ -1380,7 +1380,8 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
                 "status": "ok",
                 "reason": None,
                 "voice_profile": traits,
-                "observed_delivery": {"pace": "slow", "tone": "calm", "intensity": None},
+                "speaking_style": style,
+                "observed_delivery": {"pace": "slow", "tone": "calm", "emotion": "relief", "intensity": None},
             }
             return GenerationResult(json.dumps(reply), {"prompt_tokens": 7, "completion_tokens": 11})
         return GenerationResult(respond("api", json.loads(block["text"])["context"]))
@@ -1413,7 +1414,15 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     make_audio(root / "voice.wav")
     make_av(root / "soundtrack.mkv")
     note = "这是女主角的声音"
-    traits = {"pitch": "high", "timbre": "warm", "texture": "soft", "resonance": None, "articulation": None, "accent": None}
+    traits = {"pitch": "high", "timbre": "warm", "texture": "soft", "resonance": None}
+    style = {
+        "vocal_character": "poised",
+        "articulation": "precise",
+        "prosody": None,
+        "language": "Mandarin Chinese",
+        "dialect": None,
+        "accent": "Sichuan accent",
+    }
     assets = [
         {
             "id": key,
@@ -1477,6 +1486,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
                     {"reanalyze": True},
                     {"saved": [first, first]},
                     {"saved": [{**first, "voice_profile": {**traits, "pitch": "<Audio 1>"}}]},
+                    {"saved": [{**first, "speaking_style": {**style, "tone": "calm"}}]},
                     {"saved": [{**first, "revision": "other"}]},
                 ):
                     bad = {**options, "audio_analysis": {**analysis, **invalid}}
@@ -1517,20 +1527,31 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         a, duplicate = review["audio"]
         assert duplicate["analysis"]["source_id"] == "copy" and duplicate["note"] == ""
         assert a["voice_profile"] == traits and "observed_delivery" not in a["analysis"] and a["cached"] == (provider != "api")
+        assert a["analysis"]["speaking_style"] == {key: text for key, text in style.items() if text}
         edits = [
-            {"id": "a", "selected": True, "voice_profile": {**traits, "pitch": None, "texture": "slightly husky"}, "delivery_keys": []},
-            {"id": "copy", "selected": False, "voice_profile": traits, "delivery_keys": []},
+            {
+                "id": "a",
+                "selected": True,
+                "voice_profile": {**traits, "pitch": None, "texture": "slightly husky"},
+                "speaking_style": {**style, "vocal_character": "airy", "accent": None},
+                "delivery_keys": [],
+            },
+            {"id": "copy", "selected": False, "voice_profile": traits, "speaking_style": style, "delivery_keys": []},
         ]
         update = {"revision": review["revision"], "edits": edits}
         await post(path + "/review-audio", {**update, "edits": [{**edits[0], "id": "silent"}, edits[1]]}, 400)
+        bad = {**edits[0], "speaking_style": {**style, "dialect": "<Audio 2>"}}
+        await post(path + "/review-audio", {**update, "edits": [bad, edits[1]]}, 400)
         revised = (await post(path + "/review-audio", update))["review"]
         await post(path + "/approve", {"revision": review["revision"], "maximum_calls": 1}, 409)
         saved = (await post(path + "/check-audio", {"revision": revised["revision"], "id": "a"}))["result"]
         await post(path + "/check-audio", {"revision": revised["revision"], "id": "copy"}, 400)
         assert saved["voice_profile"] == edits[0]["voice_profile"] and saved["observed_delivery"]["tone"] == "calm"
+        assert saved["speaking_style"] == edits[0]["speaking_style"] and saved["observed_delivery"]["emotion"] == "relief"
         voice = revised["audio"][0]
         assert voice["note"] == note and "note" not in saved
         assert voice["analysis"]["voice_profile"] == {"timbre": "warm", "texture": "slightly husky"}
+        assert voice["analysis"]["speaking_style"] == {"vocal_character": "airy", "articulation": "precise", "language": "Mandarin Chinese"}
         assert not calls and len(uploads) == 2
         await authorize(path, revised)
         state = await poll(path, "complete")
@@ -1556,14 +1577,21 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
                 assert review["model"] == director and len(uploads) == 4, case
                 if initial:
                     edits = [
-                        {"id": r["id"], "selected": True, "voice_profile": r["voice_profile"], "delivery_keys": ["pace"]}
+                        {
+                            "id": r["id"],
+                            "selected": True,
+                            "voice_profile": r["voice_profile"],
+                            "speaking_style": r["speaking_style"] if r["id"] == "a" else dict.fromkeys(style),
+                            "delivery_keys": ["pace", "emotion"],
+                        }
                         for r in review["audio"]
                     ]
                     review = (await post(path + "/review-audio", {"revision": review["revision"], "edits": edits}))["review"]
                 expected = {r["id"]: r["analysis"] for r in review["audio"]}
                 assert list(expected) == (["a", "b"] if task == "plan" else ["a"]), case
                 if initial:
-                    assert expected["a"]["observed_delivery"] == {"pace": "slow"}
+                    assert expected["a"]["observed_delivery"] == {"pace": "slow", "emotion": "relief"}
+                    assert "speaking_style" not in expected["b"]
                 await authorize(path, review)
                 batch = (await poll(path, "awaiting_revised_approval"))["review"]
                 expected_model = writer + "-second" if task == "refine" and director == writer else writer
@@ -1595,6 +1623,9 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     path = await start("codex", "grok", "refine")
     review = await analyze(path, ["a"])
     assert len(uploads) == 5 and review["audio"][0]["start"] == 0.2
+    edit = {"id": "a", "selected": True, "voice_profile": dict.fromkeys(traits), "speaking_style": style, "delivery_keys": ["emotion"]}
+    review = (await post(path + "/review-audio", {"revision": review["revision"], "edits": [edit]}))["review"]
+    assert review["audio"][0]["analysis"]["observed_delivery"] == {"emotion": "relief"}
     cropped = (await post(path + "/check-audio", {"revision": review["revision"], "id": "a"}))["result"]
     await post("/release", {"id": path.split("/")[-1]})
     await poll(path, "cancelled")
@@ -1616,6 +1647,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         review = await analyze(path, ids) if reanalyze else (await poll(path, "awaiting_approval"))["review"]
         a, duplicate = review["audio"]
         assert a["voice_profile"] == (traits if ids else saved["voice_profile"]) and a["saved"] == (not ids)
+        assert a["speaking_style"] == (style if ids else saved["speaking_style"])
         assert not duplicate["saved"] and not calls
         await post("/release", {"id": path.split("/")[-1]})
         await poll(path, "cancelled")
@@ -1628,6 +1660,8 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     review = (await poll(path, "awaiting_approval"))["review"]
     [restored] = review["audio"]
     assert restored["saved"] and restored["voice_profile"] == cropped["voice_profile"] and not calls
+    assert "voice_profile" not in restored["analysis"] and "observed_delivery" not in restored["analysis"]
+    assert restored["analysis"]["speaking_style"]["accent"] == "Sichuan accent"
     await authorize(path, review)
     batch = (await poll(path, "awaiting_revised_approval"))["review"]
     assert batch["segments"][0]["audio"][0]["analysis"] == restored["analysis"]
@@ -1646,9 +1680,13 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     a, duplicate = review["audio"]
     assert a["voice_profile"] == saved["voice_profile"] and "observed_delivery" not in a["analysis"]
     assert not duplicate["analysis"] and duplicate["error"] and not calls
+    cleared = {**edit, "speaking_style": dict.fromkeys(style)}
+    review = (await post(path + "/review-audio", {"revision": review["revision"], "edits": [cleared]}))["review"]
+    assert review["audio"][0]["analysis"] is None and review["audio"][0]["note"] == note
+    await post(path + "/check-audio", {"revision": review["revision"], "id": "a"}, 400)
     edited = {**a["voice_profile"], "timbre": "darker"}
-    update = {"revision": review["revision"], "edits": [{"id": "a", "selected": True, "voice_profile": edited, "delivery_keys": []}]}
-    review = (await post(path + "/review-audio", update))["review"]
+    restored_edit = {**edit, "voice_profile": edited, "speaking_style": a["speaking_style"], "delivery_keys": []}
+    review = (await post(path + "/review-audio", {"revision": review["revision"], "edits": [restored_edit]}))["review"]
     replacement = (await post(path + "/check-audio", {"revision": review["revision"], "id": "a"}))["result"]
     assert review["audio"][0]["note"] == note and replacement == {**saved, "voice_profile": edited}
     (root / "voice.wav").rename(root / "old.wav")

@@ -22,6 +22,7 @@ CACHE_SECONDS = 1800
 # At most 64 validated 32 KiB results, comfortably below the 8 MiB text budget.
 MAX_RESULTS = 64
 PROCESSING = "pcm16-mono-16k-v1"
+EDITABLE = ("voice_profile", "speaking_style")
 CacheKey = Tuple[Any, ...]
 
 
@@ -88,7 +89,7 @@ def _saved_results(entries: List[Any]) -> Dict[Tuple[str, str], Dict[str, Any]]:
     for entry in entries:
         if (
             not isinstance(entry, dict)
-            or set(entry) != {"version", "id", "sample_id", "start", "end", "voice_profile", "observed_delivery"}
+            or set(entry) != {"version", "id", "sample_id", "start", "end", *voice_service.GROUPS}
             or type(entry["version"]) is not int
             or entry["version"] != 1
             or not isinstance(entry["id"], str)
@@ -104,29 +105,26 @@ def _saved_results(entries: List[Any]) -> Dict[Tuple[str, str], Dict[str, Any]]:
             clip = clip_interval({"start": entry["start"], "end": entry["end"]})
         except OverflowError:
             raise ValueError("Invalid saved audio interval.") from None
-        result = voice_service.validate_result(
-            {"status": "ok", "reason": None, "voice_profile": entry["voice_profile"], "observed_delivery": entry["observed_delivery"]}
-        )
+        groups = {name: entry[name] for name in voice_service.GROUPS}
+        result = voice_service.validate_result({"status": "ok", "reason": None, **groups})
         saved[key] = {"clip": clip, "result": result}
     return saved
 
 
-def _preview(row: Dict[str, Any], selected: bool, profile: Dict[str, Any], keys: List[str]) -> Dict[str, Any]:
+def _preview(row: Dict[str, Any], selected: bool, keys: List[str]) -> Dict[str, Any]:
     """Project only chosen nonempty text. Delivery choices apply to this task alone."""
-    traits = {k: v for k, v in profile.items() if v}
-    delivery = {k: v for k, v in row["observed_delivery"].items() if v and k in keys}
+    groups = {}
+    for group in EDITABLE:
+        traits = {k: v for k, v in row[group].items() if v}
+        if traits:
+            groups[group] = traits
     analysis = None
-    if selected and traits:
-        analysis = {"version": 1, "source_id": row["id"], "source_kind": "audio", "mode": "voice_profile", "voice_profile": traits}
+    if selected and groups:
+        analysis = {"version": 1, "source_id": row["id"], "source_kind": "audio", "mode": "voice_profile", **groups}
+        delivery = {k: v for k, v in row["observed_delivery"].items() if v and k in keys}
         if delivery:
             analysis["observed_delivery"] = delivery
-    return {
-        **row,
-        "selected": selected,
-        "delivery_keys": keys,
-        "voice_profile": profile,
-        "analysis": analysis,
-    }
+    return {**row, "selected": selected, "delivery_keys": keys, "analysis": analysis}
 
 
 class VoiceReview:
@@ -254,8 +252,7 @@ class VoiceReview:
             "sample_id": self.samples[identifier].sample_id,
             "start": row["start"],
             "end": row["end"],
-            "voice_profile": row["voice_profile"],
-            "observed_delivery": row["observed_delivery"],
+            **{name: row[name] for name in voice_service.GROUPS},
         }
 
     def approve(self, ids: Any, retry: bool, remaining: int) -> int:
@@ -276,7 +273,8 @@ class VoiceReview:
             if row["status"] == "pending":
                 if row["saved"] and identifier in ids:
                     row["saved"] = False
-                    del row["voice_profile"], row["observed_delivery"]
+                    for name in voice_service.GROUPS:
+                        del row[name]
                 row["status"] = "ok" if row["saved"] else "excluded"
             row["retryable"] = False
         return len(groups)
@@ -288,10 +286,10 @@ class VoiceReview:
             self.rows[identifier].update(**result, error="", retryable=False)
 
     def start_review(self):
-        """Default to usable voice traits and omit all sample delivery."""
+        """Include voice and style by default. Sample delivery requires a new opt-in."""
         for identifier, row in self.rows.items():
             if row["status"] == "ok":
-                self.rows[identifier] = _preview(row, True, row["voice_profile"], [])
+                self.rows[identifier] = _preview(row, True, [])
 
     def edited(self, edits: Any) -> Dict[str, Dict[str, Any]]:
         """Validate a complete replacement without modifying source evidence or cache."""
@@ -300,7 +298,7 @@ class VoiceReview:
         if not expected or not isinstance(edits, list) or len(edits) != len(expected):
             raise ValueError("Review each available voice.")
         for edit in edits:
-            if not isinstance(edit, dict) or set(edit) != {"id", "selected", "voice_profile", "delivery_keys"}:
+            if not isinstance(edit, dict) or set(edit) != {"id", "selected", "delivery_keys", *EDITABLE}:
                 raise ValueError("Invalid voice edit.")
             identifier, selected = edit["id"], edit["selected"]
             if not isinstance(identifier, str) or identifier not in expected or type(selected) is not bool:
@@ -311,20 +309,8 @@ class VoiceReview:
             delivery = row["observed_delivery"]
             if not isinstance(keys, list) or not all(isinstance(k, str) and delivery.get(k) for k in keys) or len(set(keys)) != len(keys):
                 raise ValueError("Choose only available delivery traits.")
-            profile = edit["voice_profile"]
-            if not isinstance(profile, dict) or set(profile) != set(row["voice_profile"]):
-                raise ValueError("Invalid voice fields.")
-            profile = {key: profile[key] for key in row["voice_profile"]}
-            if any(v is not None for v in profile.values()):
-                profile = voice_service.validate_result(
-                    {
-                        "status": "ok",
-                        "reason": None,
-                        "voice_profile": profile,
-                        "observed_delivery": delivery,
-                    }
-                )["voice_profile"]
-            rows[identifier] = _preview(row, selected, profile, keys)
+            groups = {name: voice_service.validate_traits(name, edit[name]) for name in EDITABLE}
+            rows[identifier] = _preview({**row, **groups}, selected, keys)
         return rows
 
     def project(self, job: Any, stage: str, context: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bytes]:

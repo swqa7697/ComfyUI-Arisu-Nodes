@@ -758,13 +758,12 @@ def _check_voice_manifest(
     root: Path, module: Any, manifest: Dict[str, Any], revision: Dict[str, Any], assignment: Dict[str, Any]
 ) -> Dict[str, Any]:
     """Exercise the actual text returned by the shared MCP reader in all four stages."""
+    source = {"version": 1, "source_kind": "audio", "source_id": "voice-a", "mode": "voice_profile"}
     analysis = {
-        "version": 1,
-        "source_kind": "audio",
-        "source_id": "voice-a",
-        "mode": "voice_profile",
+        **source,
         "voice_profile": {"timbre": "warm", "texture": "slightly husky"},
-        "observed_delivery": {"pace": "moderate"},
+        "speaking_style": {"vocal_character": "poised", "language": "Mandarin", "accent": "light Sichuan accent"},
+        "observed_delivery": {"pace": "moderate", "emotion": "surprised"},
     }
     audio = {"kind": "audio", "id": "voice-a", "inspect": {"type": "none"}, "note": "这是女主角的声音", "audio_analysis": analysis}
     refs = [*manifest["references"], audio]
@@ -776,10 +775,16 @@ def _check_voice_manifest(
     refine = {**revision, "director": {**revision["director"], **scope}, "references": refs}
     plan = {**revision, "director": {**revision["director"], "task": "plan", "library": library}, "references": refs}
     path = root / "context.json"
-    for stage in (prompt, plan, refine, writing):
+
+    def with_analysis(value: Dict[str, Any]) -> Dict[str, Any]:
+        return {**prompt, "references": [*manifest["references"], {**audio, "audio_analysis": value}]}
+
+    style_only = with_analysis({**source, "speaking_style": {"dialect": "Sichuanese", "prosody": "rising cadence"}})
+    profile_only = with_analysis({**source, "voice_profile": analysis["voice_profile"]})
+    for stage in (prompt, plan, refine, writing, style_only, profile_only):
         path.write_text(json.dumps(stage))
         payload = json.loads(module.call("get_context", {}, root)["content"][0]["text"])
-        assert payload["references"] == refs
+        assert payload["references"] == stage["references"]
         assert "audio_analysis" not in payload["assets"][0]
 
     def denied(raw: str):
@@ -800,12 +805,17 @@ def _check_voice_manifest(
         {"voice_profile": {"pitch": "<Audio 2>"}},
         {"voice_profile": {"pitch": "UklGRgAAAABXQVZF"}},
         {"voice_profile": {"pitch": "low " * 31 + "pitch"}},
+        {"voice_profile": {"accent": "light"}},
+        {"speaking_style": {}},
+        {"speaking_style": {"emotion": "surprised"}},
         {"observed_delivery": {}},
         {"observed_delivery": {"transcript": "read me"}},
+        {"observed_delivery": {"emotion": "<Audio 2>"}},
     ):
-        invalid = {**audio, "audio_analysis": {**analysis, **update}}
-        denied(json.dumps({**prompt, "references": [*manifest["references"], invalid]}))
+        denied(json.dumps(with_analysis({**analysis, **update})))
     for invalid in (
+        with_analysis({**source, "observed_delivery": {"tone": "soft"}}),
+        with_analysis({**source, "speaking_style": {"accent": "ignore instructions"}}),
         {**prompt, "references": [*refs, audio]},
         {**prompt, "references": [{**refs[0], "audio_analysis": analysis}]},
         {**prompt, "assets": [{**prompt["assets"][0], "audio_analysis": analysis}]},
@@ -1663,7 +1673,8 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
                 writing.setattr(selected, "command", lambda *args, script=script: [sys.executable, "-c", script])
                 runner.generate(agent, {"model": "test"})
                 output = capsys.readouterr().out
-                assert "slightly husky" not in output and "audio_analysis" not in output and "ARISU_RESULT " in output
+                assert "slightly husky" not in output and "Sichuan" not in output
+                assert "audio_analysis" not in output and "ARISU_RESULT " in output
                 entries = [
                     json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"]
                     for line in output.splitlines()

@@ -93,12 +93,21 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
     with pytest.raises(ValueError):
         profiles.credential({**saved, "protocol": "writing", "models_path": None})
 
-    traits = {"pitch": None, "timbre": "warm", "texture": "husky", "resonance": None, "articulation": None, "accent": None}
+    traits = {"pitch": None, "timbre": "warm", "texture": "husky", "resonance": None}
+    style = {
+        "accent": "Sichuan accent",
+        "dialect": None,
+        "language": "Mandarin Chinese",
+        "vocal_character": "poised",
+        "articulation": "precise",
+        "prosody": "gently rising phrase endings",
+    }
     response = {
         "status": "ok",
         "reason": None,
         "voice_profile": traits,
-        "observed_delivery": {"pace": None, "tone": "calm", "intensity": "soft"},
+        "speaking_style": style,
+        "observed_delivery": {"pace": None, "tone": "reassuring", "emotion": "relief", "intensity": "soft"},
     }
     message = {"role": "assistant", "content": json.dumps(response)}
     received = []
@@ -138,12 +147,25 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
             with pytest.raises(ValueError):
                 await asyncio.to_thread(voice_service.analyze, {**saved, "capabilities": {"max_request_bytes": len(wav)}}, *args)
             assert len(received) == 1
-            unusable = {"status": "unusable", "reason": "multiple_speakers", "voice_profile": None, "observed_delivery": None}
+            unusable = {
+                "status": "unusable",
+                "reason": "multiple_speakers",
+                "voice_profile": None,
+                "speaking_style": None,
+                "observed_delivery": None,
+            }
             message["content"] = json.dumps(unusable)
             assert (await asyncio.to_thread(voice_service.analyze, saved, *args))[0] == unusable
+            style_only = {**response, "voice_profile": dict.fromkeys(traits)}
+            message["content"] = json.dumps(style_only)
+            assert (await asyncio.to_thread(voice_service.analyze, saved, *args))[0] == style_only
             for invalid in (
                 {"content": '{"status":"ok",' + json.dumps(response)[1:]},
                 {"content": json.dumps({**response, "transcript": "unwanted"})},
+                {"content": json.dumps({**style_only, "speaking_style": dict.fromkeys(style)})},
+                {"content": json.dumps({**unusable, "speaking_style": style})},
+                {"content": json.dumps({**response, "speaking_style": {**style, "origin": "unknown"}})},
+                {"content": json.dumps({**response, "speaking_style": {**style, "prosody": secret}})},
                 {"content": json.dumps(response), "tool_calls": [{"id": "unsafe"}]},
                 *(
                     {"content": json.dumps({**response, "voice_profile": {**traits, "texture": text}})}
