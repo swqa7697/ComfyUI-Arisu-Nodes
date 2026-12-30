@@ -26,8 +26,8 @@ export const DIRECTOR_STYLE = `
 .arisu-director .film-head{padding:13px 14px;border-bottom:1px solid var(--edge);background:var(--panel)}
 .arisu-director .film-head>div:first-child{flex:1 1 210px}
 .arisu-director .film-head .meta{overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;margin-top:3px;font-variant-numeric:tabular-nums}
-.arisu-director .audio-launcher{display:inline-flex;align-items:center;gap:6px;padding-block:4px}
-.arisu-director .audio-launcher svg{width:17px;height:17px;color:var(--arisu-audio)}
+:is(.arisu-director,.arisu-workbench) .audio-launcher{display:inline-flex;align-items:center;gap:6px;padding-block:4px}
+:is(.arisu-director,.arisu-workbench) .audio-launcher svg{width:17px;height:17px;color:var(--arisu-audio)}
 .arisu-director .workspace{min-height:0;flex:1;display:flex}
 .arisu-director .timeline{position:relative;padding:16px;overflow:auto;scrollbar-width:thin;width:100%}
 .arisu-director .count{margin-inline-start:6px;color:var(--accent);font-variant-numeric:tabular-nums}

@@ -8,6 +8,7 @@ import { ACTIVITY_STYLE, openAgentActivity } from './agent_activity.js';
 import { agentPicker, agentStatus } from './agent_settings.js';
 import { captureWorkbenchPrompt, effectiveBundles, inputSource } from './settings_broadcast.js';
 import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
+import { audioLauncher, installWorkbenchStyles } from './workbench_dialog.js';
 import { currentJob, generationTime, workbenchSessions } from './workbench_sessions.js';
 
 const TYPE = 'ArisuMiniMaxH3PromptWorkbench';
@@ -32,7 +33,7 @@ const STYLE = `
  --text:var(--input-text,#ccc);--label:color-mix(in srgb,var(--descrip-text,#aaa),var(--fg-color,#ddd) 30%);--accent:var(--arisu-accent);
  --image:var(--arisu-image);--video:var(--arisu-video);--audio:var(--arisu-audio);color:var(--text);font:12px/1.45 Arial,system-ui,sans-serif;}
 .arisu-workbench *{box-sizing:border-box;}.arisu-workbench .columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);
- gap:12px;height:100%;min-height:0;}.arisu-workbench .generation{display:flex;flex-direction:column;gap:10px;min-width:0;overflow:hidden;
+ gap:12px;height:100%;min-height:0;}.arisu-workbench .generation{display:flex;flex-direction:column;min-width:0;overflow:hidden;
  border:0;margin:0;padding:0;}.arisu-workbench .field{display:flex;flex-direction:column;gap:4px;min-width:0;}
 .arisu-workbench .label{color:var(--label);font-size:12px;line-height:20px;}
 .arisu-workbench input,.arisu-workbench textarea,.arisu-workbench select{color:var(--text);background:var(--surface);border:1px solid var(--line);
@@ -42,18 +43,17 @@ const STYLE = `
 .arisu-workbench textarea:focus,.arisu-workbench input:focus,.arisu-workbench select:focus{border-color:var(--accent);}
 .arisu-workbench :focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
 .arisu-workbench :is(textarea,input,select):focus{outline:none;box-shadow:inset 0 0 0 1px var(--accent);}
-.arisu-workbench .field:focus-within>.label,.arisu-workbench .final:focus-within>.label{color:var(--accent);}
+.arisu-workbench :is(.field,.final):focus-within>.label,.arisu-workbench .field:focus-within>.reference-head>.label{color:var(--accent);}
 .arisu-workbench .selectors{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;}
-.arisu-workbench .voice-settings{overflow-wrap:anywhere}
-.arisu-workbench .voice-settings .actions{justify-content:start;align-items:center;flex-wrap:wrap}
-.arisu-workbench .voice-settings input[type=checkbox]{width:16px;min-height:16px;margin:0}
-.arisu-workbench .saved-voices summary{cursor:pointer}
-.arisu-workbench .saved-voices>.field{padding:6px 0;border-top:1px solid var(--line)}
-.arisu-workbench .audio-action{display:flex;align-items:end;gap:8px;flex-wrap:wrap}
-.arisu-workbench .audio-action>.field{flex:1 1 145px}
+.arisu-workbench :is(.section-title,.reference-head){display:flex;align-items:center;justify-content:space-between;gap:4px}
+.arisu-workbench .section-title .audio-launcher{min-height:24px;padding:2px 7px;line-height:1.25;font-weight:550}
+.arisu-workbench .section-title .audio-launcher:focus-visible{outline-offset:-2px}
+.arisu-workbench .reference-head label.actions{cursor:pointer;gap:6px;flex-wrap:nowrap;min-height:20px}
+.arisu-workbench .reference-head input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.arisu-workbench .reference-head input[type=checkbox]{accent-color:var(--arisu-audio);width:15px;height:15px;min-height:0;margin:0;padding:0}
 .arisu-workbench .section-title{font-size:12px;line-height:20px;color:var(--text);font-weight:600;}
 .arisu-workbench .final>.label{font-weight:600;color:var(--text);}
-.arisu-workbench .generation>.section-title{margin-bottom:-6px;}
+.arisu-workbench .generation>.section-title{min-height:24px;align-items:start;padding-inline-end:4px;}
 .arisu-workbench :is(input,textarea)::placeholder{color:var(--label);opacity:.75;}
 .arisu-workbench .context{border-top:1px solid var(--line);padding-top:8px;}
 .arisu-workbench .motion-switch{float:right;display:inline-flex;align-items:center;gap:6px;margin-left:8px;cursor:pointer;}
@@ -63,7 +63,7 @@ const STYLE = `
 .arisu-workbench .context summary:focus-visible{outline-offset:-2px;}
 .arisu-workbench .motion{border:1px solid var(--line);margin:0;padding:8px;border-radius:4px;background:color-mix(in srgb,var(--surface) 65%,var(--panel));
  display:flex;flex-direction:column;gap:6px;}.arisu-workbench .motion label{display:grid;grid-template-columns:1fr 90px;gap:8px;align-items:center;}
-.arisu-workbench .generation-fields{border:0;margin:0;display:flex;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:auto;padding:2px 4px 4px;scrollbar-width:thin;}
+.arisu-workbench .generation-fields{border:0;margin:0 0 10px;display:flex;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:auto;padding:2px 4px 4px;scrollbar-width:thin;}
 .arisu-workbench .footer{flex-shrink:0;}.arisu-workbench fieldset:disabled{opacity:.6;}
 .arisu-workbench .references{border:1px solid var(--line);padding:8px;border-radius:4px;background:var(--surface);display:flex;flex-direction:column;gap:6px;max-height:210px;overflow:auto;}
 .arisu-workbench .reference{display:grid;grid-template-columns:4px minmax(70px,110px) minmax(0,1fr);align-items:center;gap:7px;min-width:0;}
@@ -349,7 +349,10 @@ function render(node) {
     ]);
   });
   const references = el('div', { className: 'field' }, [
-    el('span', { className: 'label', textContent: 'Reference Notes' }),
+    el('div', { className: 'reference-head' }, [
+      el('span', { className: 'label', textContent: 'Reference Notes' }),
+      ...audio.writingControls(),
+    ]),
     el(
       'div',
       { className: 'references', onwheel: keepScrollWheel },
@@ -455,7 +458,14 @@ function render(node) {
     ],
   );
   const left = el('div', { className: 'generation' }, [
-    el('div', { className: 'section-title', textContent: 'Prompt Direction' }),
+    el('div', { className: 'section-title' }, [
+      el('span', { textContent: 'Prompt Direction' }),
+      ...audioLauncher(state, audio, {
+        refresh: () => render(node),
+        analyze: () => analyzeAudio(node),
+        fallback: '[aria-label="Agent"]',
+      }),
+    ]),
     el('fieldset', { className: 'generation-fields', onwheel: keepScrollWheel }, [
       el('div', { className: 'selectors' }, [
         el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Agent' }), choice.createPicker()]),
@@ -465,10 +475,6 @@ function render(node) {
       textField('trigger_words', 'LoRA Trigger Words', false, 'e.g. aiko_style, filmgrain'),
       state.motionContext,
       references,
-      ...audio.controls(
-        () => render(node),
-        () => analyzeAudio(node),
-      ),
     ]),
     el('div', { className: 'footer' }, [statusRow, el('div', { className: 'actions' }, actions)]),
   ]);
@@ -476,6 +482,7 @@ function render(node) {
   final.className = 'final';
   if (!state.agents) final.append(el('div', { className: 'status', textContent: 'Checking agent availability…' }));
   state.body.replaceChildren(el('style', { textContent: STYLE + ACTIVITY_STYLE }), el('div', { className: 'columns' }, [left, final]));
+  if (state.dialog?.open) state.refreshEditor({ audio });
 }
 
 async function refresh(node) {
@@ -506,6 +513,7 @@ async function refresh(node) {
 app.registerExtension({
   name: 'Arisu.MiniMaxH3.PromptWorkbench',
   init: installSelectionGuards,
+  setup: installWorkbenchStyles,
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== TYPE) return;
     function chain(name, callback) {
@@ -556,6 +564,7 @@ app.registerExtension({
       }
       const state = nodes.get(this);
       if (!state) return;
+      state.dialog?.close();
       const selection = widget(this, 'selection_id');
       if (
         selection &&
@@ -585,6 +594,7 @@ app.registerExtension({
     chain('onRemoved', function () {
       const state = nodes.get(this);
       if (!state) return;
+      state.dialog?.close();
       clearInterval(state.timer);
       remove(this);
       state.body.remove();

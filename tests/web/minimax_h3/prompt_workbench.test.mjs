@@ -190,6 +190,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     const note = find(panel(node), 'Notes for a.png');
     assert(note && !find(panel(node), 'Notes for key.png') && !find(panel(node), 'Notes for muted.wav'));
+    assert(!find(panel(node), 'Audio Analysis'));
     note.value = 'red coat';
     note.oninput();
     data.references.reverse();
@@ -879,22 +880,28 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     currentStatus = { docker: true, agents: { codex: { ready: true } }, profiles: [audioProfile] };
     await refresh();
     assert(!find(find(panel(node), 'Agent'), audioProfile.label));
-    const select = (name, value) => {
-      const input = find(panel(node), name);
-      input.value = value;
+    const openAudio = () => {
+      find(panel(node), 'Audio Analysis').onclick();
+      return find(body, 'Audio Analysis');
+    };
+    const chooseAudio = (dialog) => {
+      const input = find(dialog, 'Audio service');
+      input.value = audioProfile.id;
       input.onchange();
     };
     assert(!find(panel(node), 'Generate Prompt').disabled);
-    assert(find(panel(node), 'Analyze audio').disabled);
-    const readyAgents = currentStatus;
-    currentStatus = { docker: false, profiles: [audioProfile] };
-    await refresh();
-    select('Audio service', audioProfile.id);
-    assert(find(panel(node), 'Generate Prompt').disabled);
-    assert(!find(panel(node), 'Analyze audio').disabled);
+    assert(!find(panel(node), 'Audio service'));
     const noteInput = find(panel(node), 'Notes for lead.wav');
     noteInput.value = 'The lead';
     noteInput.oninput();
+    const audioDialog = openAudio();
+    assert(find(audioDialog, 'Analyze audio').disabled);
+    const readyAgents = currentStatus;
+    currentStatus = { docker: false, profiles: [audioProfile] };
+    await refresh();
+    chooseAudio(audioDialog);
+    assert(find(panel(node), 'Generate Prompt').disabled);
+    assert(!find(audioDialog, 'Analyze audio').disabled);
     const row = {
       id: 'voice',
       name: 'lead.wav',
@@ -914,7 +921,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       audio: [row, { ...row, id: 'cached', name: 'hit.wav', status: 'ok', cached: true }],
     };
     api.responses.push(jsonResponse(202, { id: 'voice' }), jsonResponse(200, { state: 'awaiting_approval', review: upload }));
-    find(panel(node), 'Analyze audio').onclick();
+    find(audioDialog, 'Analyze audio').onclick();
+    assert(!audioDialog.open);
     await settle();
     const posted = (action) => JSON.parse(api.calls.findLast((call) => call.route.endsWith(`/${action}`)).init.body);
     const analysis = posted('analyze-audio');
@@ -1036,7 +1044,9 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert(find(panel(node), 'Applied'));
     assert.deepEqual(posted('generate'), submissions.at(-1));
     api.responses.push(jsonResponse(200, { cleared: true }));
-    await find(panel(node), 'Clear audio cache').onclick();
+    const cacheDialog = openAudio();
+    await find(cacheDialog, 'Clear audio cache').onclick();
+    cacheDialog.close();
     const clear = api.calls.at(-1);
     assert(clear.route.endsWith('/clear-audio-cache') && clear.init.headers['X-Arisu-Owner'] === captured.owner);
     assert.deepEqual(posted('clear-audio-cache'), { workflow: captured.workflow, node_id: captured.node_id });
@@ -1086,12 +1096,14 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     const reused = posted('generate').options;
     assert(!('audio_analysis' in reused));
     assert(Object.values(reused.reference_notes).includes('New edit'));
-    tick('Reanalyze saved or cached clips', panel(node));
+    const reanalyze = openAudio();
+    tick('Reanalyze saved or cached clips', reanalyze);
     api.responses.push(jsonResponse(202, { id: 'reanalyze' }), jsonResponse(200, { state: 'cancelled' }));
-    find(panel(node), 'Analyze audio').onclick();
+    find(reanalyze, 'Analyze audio').onclick();
     await settle();
     assert.deepEqual(posted('analyze-audio').options, { ...analysis.options, saved: [record], reanalyze: true });
-    assert(!find(panel(node), 'Reanalyze saved or cached clips').checked);
+    const previousDialog = openAudio();
+    assert(!find(previousDialog, 'Reanalyze saved or cached clips').checked);
 
     // A fresh editor can reuse saved traits with neither its original session nor the audio service.
     const withVoice = saved();
@@ -1110,10 +1122,13 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     assert(find(panel(node), 'Use saved analysis').checked);
     api.responses.push(jsonResponse(202, { id: 'edit-saved' }), jsonResponse(200, { state: 'cancelled' }));
-    find(panel(node), 'Review saved analysis').onclick();
+    assert(!previousDialog.open);
+    const savedDialog = openAudio();
+    assert.equal(find(savedDialog, 'Audio service').value, '');
+    find(savedDialog, 'Review saved analysis').onclick();
     await settle();
     assert.deepEqual(posted('analyze-audio').options, { mode: 'voice_profile', saved: [record] });
-    assert.equal(find(panel(node), 'Audio service').value, '');
+    assert(!savedDialog.open);
     const reopened = {
       ...corrected,
       ...record,
@@ -1147,8 +1162,9 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     api.responses.push(jsonResponse(200, { state: 'cancelled' }));
     t.mock.timers.tick(750);
     await settle();
-    const removeResult = find(panel(node), 'Remove saved analysis for lead.wav · 1–4 s');
-    removeResult.onclick();
+    const removeDialog = openAudio();
+    find(removeDialog, 'Remove saved analysis for lead.wav · 1–4 s').onclick();
+    removeDialog.close();
     // An incompatible entry stays visible. An empty selection still requests writing approval.
     assert.deepEqual(saved().properties.arisuVoiceProfiles, [legacy]);
     resources({ ...sample, clip: { start: 2, end: 4 } });
@@ -1160,11 +1176,12 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     // A new result for the same selection can replace the skipped record only on explicit save.
     currentStatus = { ...currentStatus, profiles: [audioProfile] };
     await refresh();
-    select('Audio service', audioProfile.id);
+    const replaceDialog = openAudio();
+    chooseAudio(replaceDialog);
     const fresh = { ...record, start: legacy.start, sample_id: legacy.sample_id };
     const cachedReview = { ...initial, audio: [{ ...reopened, ...fresh, seconds: 2, saved: false, cached: true }] };
     api.responses.push(jsonResponse(202, { id: 'replace' }), jsonResponse(200, { state: 'awaiting_approval', review: cachedReview }));
-    find(panel(node), 'Analyze audio').onclick();
+    find(replaceDialog, 'Analyze audio').onclick();
     await settle();
     assert.deepEqual(saved().properties.arisuVoiceProfiles, [legacy]);
     api.responses.push(jsonResponse(200, { accepted: true, result: fresh }));
@@ -1173,11 +1190,19 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     api.responses.push(jsonResponse(200, { state: 'cancelled' }));
     t.mock.timers.tick(750);
     await settle();
-    find(panel(node), 'Remove saved analysis for lead.wav · 2–4 s').onclick();
-    resources(sample);
+    const lastResult = openAudio();
+    find(lastResult, 'Remove saved analysis for lead.wav · 2–4 s').onclick();
     assert(!saved().properties.arisuVoiceProfiles);
     assert.equal(find(panel(node), 'Notes for lead.wav').value, 'New edit');
     assert(!find(panel(node), 'Use saved analysis'));
+    // Muting the last clip leaves only the session cache to manage.
+    resources({ ...sample, muted: true });
+    await refresh();
+    assert(!find(lastResult, 'Audio service'));
+    api.responses.push(jsonResponse(200, { cleared: true }));
+    await find(lastResult, 'Clear audio cache').onclick();
+    assert(!lastResult.open && !find(panel(node), 'Audio Analysis'));
+    resources(sample);
     await app.loadGraphData(withVoice, false, false, workflow);
     t.mock.timers.reset();
 

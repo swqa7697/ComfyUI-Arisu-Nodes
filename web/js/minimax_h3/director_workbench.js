@@ -2,7 +2,6 @@ import { api } from '../../../../scripts/api.js';
 import { app } from '../../../../scripts/app.js';
 import { forwardToCanvas, keepScrollWheel } from '../common/canvas_gestures.js';
 import { closeOnBackdropClick, el } from '../common/dom.js';
-import { AUDIO_ICON } from '../common/resource_browser.js';
 import { installSelectionGuards, preservingSelections, registerSelectionOwner } from '../common/selection_context.js';
 import { moveItem, resourceId } from '../common/shared.js';
 import { registerTakeSource } from '../common/take_sources.js';
@@ -33,9 +32,9 @@ import {
   takeLocation,
 } from './director_render.js';
 import { applyDraft, openDirectorReview } from './director_review.js';
-import { DIRECTOR_STYLE } from './director_style.js';
 import { executionTarget } from './settings_broadcast.js';
 import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
+import { audioLauncher, installWorkbenchStyles, retainFocus } from './workbench_dialog.js';
 import { currentJob, generationTime, workbenchSessions } from './workbench_sessions.js';
 
 const TYPE = 'ArisuMiniMaxH3DirectorWorkbench';
@@ -640,6 +639,14 @@ function verifyVoice(doc, segment) {
   };
 }
 
+function analyzeAudio(node, selectedSegment) {
+  // Notes and clip overrides can change without rebuilding the editor.
+  const current = read(node);
+  const segment = selectedSegment && current.segments.find((s) => s.id === selectedSegment.id && s.uid === selectedSegment.uid);
+  if (selectedSegment && !segment) return;
+  return sessions.analyze(node, 'director', voiceSources(current, segment), verifyVoice(current, segment));
+}
+
 async function generate(ui, task) {
   const { state, node } = ui;
   const doc = read(node);
@@ -714,7 +721,6 @@ function action(ui, name, fn, disabled = false) {
 
 const FILM = 'Film Setup',
   LIBRARY = 'Asset Library',
-  AUDIO = 'Audio Analysis',
   SEGMENT = 'Edit Segment',
   PROMPT = 'Prompt',
   DIRECTION = 'Direction',
@@ -728,29 +734,6 @@ function launcher(ui, title) {
   return button;
 }
 
-// A render can follow a select change, a graph edit, or an asynchronous status update.
-// Keep the active control, caret and scroll when its part of the form still exists.
-function retainFocus(root) {
-  const active = document.activeElement;
-  if (!root.contains(active)) return () => {};
-  const asset = active.closest('[data-asset]')?.dataset.asset;
-  const key = (control) => control.dataset.focus ?? control.ariaLabel ?? control.textContent;
-  const selector = 'button,input,textarea,select,summary';
-  const matches = () =>
-    Array.from(root.querySelectorAll(selector)).filter(
-      (control) =>
-        control.tagName === active.tagName && key(control) === key(active) && control.closest('[data-asset]')?.dataset.asset === asset,
-    );
-  const index = matches().indexOf(active);
-  const start = active.selectionStart,
-    end = active.selectionEnd;
-  return () => {
-    const next = matches()[index];
-    next?.focus({ preventScroll: true });
-    if (start != null && next?.setSelectionRange) next.setSelectionRange(start, end);
-  };
-}
-
 function openEditor(ui, title, openerKey) {
   const { state, node } = ui;
   if (state.dialog?.open) return;
@@ -760,8 +743,7 @@ function openEditor(ui, title, openerKey) {
   const dialog = el('dialog', { className: 'arisu-director-dialog', ariaLabel: title });
   dialog.classList.toggle('film-setup', planning);
   dialog.classList.toggle('segment-dialog', segmentEditor);
-  dialog.classList.toggle('compact', title === LIBRARY || title === AUDIO);
-  dialog.classList.toggle('audio-analysis', title === AUDIO);
+  dialog.classList.toggle('compact', title === LIBRARY);
   const close = ui.button('×', () => dialog.close());
   close.title = close.ariaLabel = 'Close';
   close.className = 'dialog-close';
@@ -784,7 +766,7 @@ function openEditor(ui, title, openerKey) {
     const button = ui.button(name, () => {
       tab = name;
       body.scrollTop = 0;
-      state.refreshEditor(ui.read());
+      state.refreshEditor({ doc: ui.read() });
     });
     button.setAttribute('role', 'tab');
     button.id = `director-tab-${segmentId}-${index}`;
@@ -811,7 +793,7 @@ function openEditor(ui, title, openerKey) {
   closeOnBackdropClick(dialog);
   dialog.addEventListener('keydown', (event) => event.stopPropagation());
   state.dialog = dialog;
-  state.refreshEditor = (doc) => {
+  state.refreshEditor = ({ doc }) => {
     const seg = selected(doc);
     if (segmentEditor && (!seg || seg.id !== segmentId)) {
       dialog.close();
@@ -848,21 +830,13 @@ function openEditor(ui, title, openerKey) {
       body.replaceChildren(...view(ui, doc, seg));
     }
     if (revising) body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
-    if (revising || title === LIBRARY || title === AUDIO) {
+    if (revising || title === LIBRARY) {
       const audio = audioAnalysis(state, voiceSources(doc, revising ? seg : null));
       const analyze = () => {
-        // Notes and clip overrides can change without rebuilding the editor.
-        const current = read(node);
-        const segment = revising ? current.segments.find((s) => s.id === seg.id && s.uid === seg.uid) : null;
-        if (revising && !segment) return;
         dialog.close();
-        return sessions.analyze(node, 'director', voiceSources(current, segment), verifyVoice(current, segment));
+        return analyzeAudio(node, revising ? seg : null);
       };
-      const controls = audio.controls(() => render(node), analyze, { segmentOnly: revising, showWriting: revising });
-      if (title === AUDIO) {
-        if (!controls.length) return dialog.close();
-        body.replaceChildren(...controls);
-      } else body.append(...controls);
+      body.append(...audio.controls(() => render(node), analyze, { segmentOnly: revising, showWriting: revising }));
     }
     if (agents) {
       const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
@@ -913,8 +887,6 @@ function openEditor(ui, title, openerKey) {
     if (planOpen && doc.outline) body.querySelector('details').open = true;
     body.scrollTop = top;
     restore();
-    // Removing a saved result can also remove the focused button.
-    if (title === AUDIO && dialog.open && document.activeElement === document.body) focusEditor();
   };
   dialog.onclose = () => {
     dialog.remove();
@@ -926,19 +898,14 @@ function openEditor(ui, title, openerKey) {
     const opener =
       (openerKey ? Array.from(state.body.querySelectorAll('[data-focus]')).find((button) => button.dataset.focus === openerKey) : null) ??
       state.body.querySelector(`[data-editor="${title}"]`) ??
-      (title === AUDIO ? state.body.querySelector(`[data-editor="${LIBRARY}"]`) : null) ??
       state.body.querySelector('.timeline-head button');
     opener?.focus({ preventScroll: true });
   };
-  state.refreshEditor(ui.read());
+  state.refreshEditor({ doc: ui.read() });
   document.body.append(dialog);
   dialog.showModal();
-  focusEditor();
-
-  function focusEditor() {
-    const first = browse && !browse.disabled ? browse : body.querySelector('input,textarea,button:enabled,select,summary');
-    (first ?? close).focus({ preventScroll: true });
-  }
+  const first = browse && !browse.disabled ? browse : body.querySelector('input,textarea,button:enabled,select,summary');
+  (first ?? close).focus({ preventScroll: true });
 }
 
 function sequenceView(ui, doc, times) {
@@ -1078,14 +1045,16 @@ function render(node) {
   const library = launcher(ui, LIBRARY);
   library.ariaLabel = LIBRARY;
   library.append(text('span', String(doc.assets.length), 'count'));
-  const editors = row([launcher(ui, FILM), library]);
-  if (audioAnalysis(state, doc.assets).hasControls()) {
-    const audio = launcher(ui, AUDIO);
-    audio.className = 'audio-launcher';
-    audio.innerHTML = AUDIO_ICON;
-    audio.append(label(AUDIO));
-    editors.append(audio);
-  }
+  const audio = audioAnalysis(state, doc.assets);
+  const editors = row([
+    launcher(ui, FILM),
+    library,
+    ...audioLauncher(state, audio, {
+      refresh: () => render(node),
+      analyze: () => analyzeAudio(node),
+      fallback: `[data-editor="${LIBRARY}"]`,
+    }),
+  ]);
   const agents = directorAgents(node, state);
   const message = state.message || ((run.running || run.hasOutput) && run.directorSubmission?.context);
   const feedback = el('div', { className: 'status', role: 'status' }, [
@@ -1121,7 +1090,7 @@ function render(node) {
   }
   state.selected = doc.selected;
   restore();
-  if (state.dialog?.open) state.refreshEditor(doc);
+  if (state.dialog?.open) state.refreshEditor({ doc, audio });
 }
 async function refresh(node) {
   const state = nodes.get(node);
@@ -1174,7 +1143,7 @@ app.registerExtension({
   name: 'Arisu.MiniMaxH3.DirectorWorkbench',
   init: installSelectionGuards,
   setup() {
-    document.head.append(el('style', { textContent: DIRECTOR_STYLE }));
+    installWorkbenchStyles();
     installDirectorQueue(sessions.views);
   },
   beforeRegisterNodeDef(nodeType, nodeData) {

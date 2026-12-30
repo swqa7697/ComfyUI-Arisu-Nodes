@@ -214,6 +214,7 @@ export function audioAnalysis(state, sources) {
           run.hasAudioCache = false;
           if (run.analysis?.running) run.analysis.cacheCleared = true;
           result.textContent = 'Cache cleared. Saved results, notes and current reviews are unchanged.';
+          if (!hasControls(segmentOnly)) refresh();
         } catch (failure) {
           result.textContent = failure.message;
         } finally {
