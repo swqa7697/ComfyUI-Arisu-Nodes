@@ -613,6 +613,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
 
     // The actual frontend reloads nodes during Undo/Redo and when switching tabs.
     const saved = () => ({
+      properties: structuredClone(node.properties),
       widgets: node.widgets.filter((item) => !item.element).map(({ name, value }) => ({ name, value })),
       inputs: node.inputs.map((item) => ({ ...item })),
     });
@@ -623,6 +624,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       app.extensionManager.workflow.activeWorkflow = owner ?? { isPersisted: false };
       if (!data) return;
       node = makeNode({ id: 1, type: TYPE, graph: inner, ...data });
+      node.properties = structuredClone(data.properties);
       definition.prototype.onNodeCreated.call(node);
       definition.prototype.onConfigure.call(node);
     };
@@ -916,8 +918,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert.equal(analysisOptions.agent, 'codex');
     assert.deepEqual(analysisOptions.audio_analysis, { mode: 'voice_profile', selection_id: 'listener', revision: 'v2' });
     assert(!find(body, 'Upload hit.wav') && !find(body, 'CLI task limit'));
-    const tick = (name) => {
-      const box = find(body, name);
+    const tick = (name, root = body) => {
+      const box = find(root, name);
       assert(!box.checked);
       box.checked = true;
       box.onchange();
@@ -950,7 +952,6 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert(staleApproval.disabled);
     const corrected = {
       ...voice,
-      suggested_note: 'The lead · warm',
       voice_profile: { pitch: null, timbre: 'warm' },
       delivery_keys: ['pace'],
       analysis: { voice_profile: { timbre: 'warm' }, observed_delivery: { pace: 'slow' } },
@@ -964,35 +965,36 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     const preview = descendants(body).find((item) => item.className === 'voice-preview');
     assert(preview.textContent.includes('warm') && preview.textContent.includes('slow') && !preview.textContent.includes('calm'));
     assert(!JSON.stringify(saved()).includes('warm') && !JSON.stringify(saved()).includes('listener'));
-    find(body, 'Save as voice note').onclick();
-    const saveNote = find(body, 'Confirm save');
-    const merged = find(body, 'Merged voice note');
     const beforeSave = changes;
-    merged.value = 'a'.repeat(4097);
-    await saveNote.onclick();
-    merged.value = corrected.suggested_note;
+    const record = {
+      version: 1,
+      id: sample.id,
+      sample_id: 'd'.repeat(64),
+      ...sample.clip,
+      voice_profile: { ...corrected.voice_profile, texture: null, resonance: null, articulation: null, accent: null },
+      observed_delivery: { ...voice.observed_delivery, intensity: null },
+    };
+    const saveResult = find(body, 'Save analysis result');
     for (const changed of [
       { ...sample, muted: true },
       { ...sample, clip: { start: 2, end: 4 } },
     ]) {
       resources(changed);
-      api.responses.push(jsonResponse(200, { accepted: true }));
-      await saveNote.onclick();
+      api.responses.push(jsonResponse(200, { accepted: true, result: record }));
+      await saveResult.onclick();
       assert.equal(changes, beforeSave);
     }
     resources(sample);
-    const originalNotes = widget(node, 'reference_notes').value;
+    const editedNotes = widget(node, 'reference_notes').value.replace('The lead', 'New edit');
     api.responses.push(() => {
-      widget(node, 'reference_notes').value = originalNotes.replace('The lead', 'New edit');
-      return jsonResponse(200, { accepted: true });
+      widget(node, 'reference_notes').value = editedNotes;
+      return jsonResponse(200, { accepted: true, result: record });
     });
-    await saveNote.onclick();
-    assert(widget(node, 'reference_notes').value.includes('New edit'));
-    widget(node, 'reference_notes').value = originalNotes;
-    api.responses.push(jsonResponse(200, { accepted: true }));
-    await saveNote.onclick();
+    await saveResult.onclick();
     assert.equal(changes, beforeSave + 1);
-    assert.equal(find(panel(node), 'Notes for lead.wav').value, corrected.suggested_note);
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [record]);
+    assert.equal(widget(node, 'reference_notes').value, editedNotes);
+    assert.equal(find(panel(node), 'Notes for lead.wav').value, 'New edit');
     assert.equal(widget(node, 'finalized_prompt').value, 'Reviewed API result');
     api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'complete', draft: 'New line' }));
     await staleApproval.onclick();
@@ -1012,8 +1014,58 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await settle();
     const reused = posted('generate').options;
     assert(!('audio_analysis' in reused));
-    assert(Object.values(reused.reference_notes).includes(corrected.suggested_note));
+    assert(Object.values(reused.reference_notes).includes('New edit'));
     select('Audio Analysis', 'voice_profile');
+    tick('Reanalyze saved clips', panel(node));
+    api.responses.push(jsonResponse(202, { id: 'reanalyze' }), jsonResponse(200, { state: 'cancelled' }));
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    assert.deepEqual(posted('generate').options.audio_analysis, { ...analysisOptions.audio_analysis, saved: [record], reanalyze: true });
+    assert(!find(panel(node), 'Reanalyze saved clips').checked);
+
+    // A fresh editor can reuse saved traits with neither its original session nor the audio service.
+    const withVoice = saved();
+    currentStatus = { ...currentStatus, profiles: [] };
+    await app.loadGraphData(withVoice, false, false, background);
+    await settle();
+    assert.equal(find(panel(node), 'Audio Analysis').value, 'voice_profile');
+    assert.equal(find(panel(node), 'Audio service').value, '');
+    const reopened = {
+      ...corrected,
+      ...record,
+      saved: true,
+      delivery_keys: [],
+      note: 'New edit',
+      analysis: { voice_profile: { timbre: 'warm' } },
+    };
+    const savedReview = { ...initial, revision: 'again', audio: [reopened] };
+    api.responses.push(jsonResponse(202, { id: 'restored' }), jsonResponse(200, { state: 'awaiting_approval', review: savedReview }));
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    const restored = posted('generate');
+    assert.notEqual(restored.owner, captured.owner);
+    assert.deepEqual(restored.options.audio_analysis, { mode: 'voice_profile', saved: [record] });
+    const editTrait = find(body, 'Timbre');
+    editTrait.value = 'darker';
+    editTrait.oninput();
+    const replacement = { ...record, voice_profile: { ...record.voice_profile, timbre: 'darker' } };
+    const revised = { ...reopened, ...replacement, analysis: { voice_profile: { timbre: 'darker' } } };
+    api.responses.push(jsonResponse(200, { review: { ...savedReview, revision: 'new', audio: [revised] } }));
+    await find(body, 'Update preview').onclick();
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [record]);
+    api.responses.push(jsonResponse(200, { accepted: true, result: replacement }));
+    await find(body, 'Save analysis result').onclick();
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [replacement]);
+    assert.equal(widget(node, 'reference_notes').value, editedNotes);
+    api.responses.push(jsonResponse(200, { state: 'cancelled' }));
+    t.mock.timers.tick(750);
+    await settle();
+    const removeResult = find(panel(node), 'Remove saved analysis for lead.wav · 1–4 s');
+    removeResult.onclick();
+    assert(!saved().properties.arisuVoiceProfiles);
+    assert.equal(find(panel(node), 'Notes for lead.wav').value, 'New edit');
+    assert.equal(find(panel(node), 'Audio Analysis').value, 'notes');
+    await app.loadGraphData(withVoice, false, false, workflow);
     t.mock.timers.reset();
 
     // Same IDs in an imported workflow cannot inherit a previous session.
@@ -1021,9 +1073,14 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert(!find(panel(node), 'Apply Output'));
     assert.equal(find(panel(node), 'Audio Analysis').value, 'notes');
     app.extensionManager.workflow.openWorkflows = [app.extensionManager.workflow.activeWorkflow];
-    api.responses.push(jsonResponse(200, { released: true }));
+    api.responses.push(jsonResponse(200, { released: true }), jsonResponse(200, { released: true }));
     await new Promise((resolve) => setTimeout(resolve, 1550));
-    assert.equal(releases(), beforeEdits + 3);
+    const closed = api.calls
+      .filter((call) => call.route.endsWith('/release'))
+      .slice(-2)
+      .map((call) => JSON.parse(call.init.body));
+    assert.deepEqual(new Set(closed.map((row) => row.owner)), new Set([captured.owner, restored.owner]));
+    assert.equal(releases(), beforeEdits + 4);
     api.responses.push(
       jsonResponse(202, { id: 'removed-job' }),
       () =>
@@ -1037,7 +1094,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     definition.prototype.onRemoved.call(node);
     finish(jsonResponse(200, { state: 'complete', draft: 'Must not appear after deletion' }));
     await settle();
-    assert.equal(releases(), beforeEdits + 4);
+    assert.equal(releases(), beforeEdits + 5);
     assert(!find(body, 'Must not appear after deletion'));
   } finally {
     api.responses.push(jsonResponse(200, { released: true }));

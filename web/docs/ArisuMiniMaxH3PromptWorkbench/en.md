@@ -21,7 +21,7 @@ Generation prepares only the selected dependency graph. It never queues a
 downstream sampler or save node. Generate captures the current contexts once. Editing video
 settings, Resource Studio, Workbench fields, connections, or Finalized prompt does not cancel
 the job or clear its results. Those edits affect the next Generate. Contexts, finalized output,
-and the generation job are independent. **Save as voice note** is a separate edit to a reference note.
+and the generation job are independent. You can save a voice analysis or edit a reference note independently of applying a draft.
 Apply replaces the current finalized text even when the contexts have changed; Undo restores
 that text. A result matching Finalized prompt is shown as Applied.
 
@@ -135,7 +135,7 @@ and start a new generation. **Approve retry** repeats the failed call with the o
 
 ### Audio Analysis
 
-**Notes only** is the default. Add a standalone audio clip in Resource Studio and identify the speaker in **Reference Notes**. For example, write “This is Mei’s voice” and ask for “Mei shouts ‘Run!’ in panic” in **Requirements**. A calm sample can supply a voice for a new line. The bundled guides leave the words and performance to the new scene. Select a clean sentence from one speaker. Trim different speakers separately.
+New references start with **Notes only**. Add a standalone audio clip in Resource Studio and identify the speaker in **Reference Notes**. For example, write “This is Mei’s voice” and ask for “Mei shouts ‘Run!’ in panic” in **Requirements**. A calm sample can supply a voice for a new line. The bundled guides leave the words and performance to the new scene. Select a clean sentence from one speaker. Trim different speakers separately.
 
 To get suggested voice traits, open **Settings → Arisu Nodes → Prompt Workbench → Agents → Audio Analysis**. Both Workbenches use this list. Add a public HTTPS Chat Completions service and model that accept WAV through `input_audio` and return a single non-streaming JSON object. Choose `json_object` or strict `json_schema`, the model's token parameter and the service limits. Use `auto` or a language hint such as `zh-CN`. Set the optional currency and price per minute to estimate audio costs. Missing rates mean the cost is unknown. Check the provider's billing and retention terms before sending recordings.
 
@@ -144,11 +144,19 @@ To get suggested voice traits, open **Settings → Arisu Nodes → Prompt Workbe
 3. In **Review inputs**, check the original note and edit or remove voice traits. Turn off **Use voice profile** for an individual reference to rely on its note. **Use sample delivery** lets you opt into individual observations such as pace. Leave this off for a different performance. Choose **Update preview** after changes. This replaces the previous approval and makes no model call.
 4. Check the writing destination and preview before **Approve and generate**. All writers, including Codex and Grok, require approval with this mode enabled, even when no clips were uploaded. They receive reviewed text and the usual context and attachments. The recording stays out of writing requests. Excluding a voice description keeps the original Hybrid audio binding.
 
-**Save as voice note** opens a proposed merge of the original note and reviewed voice traits without sample delivery. Edit the single line if needed (up to 4,096 characters), then **Confirm save**. Undo restores the previous note. Saving and applying a draft are independent. The running job keeps its original note. If the source, selection or note changed, copy the text and reconcile it manually. Saved notes travel with the workflow and can reach future writing providers. Check them after replacing or trimming audio. Choose **Notes only** to reuse them without analysis.
+#### Keep a voice for another shot
 
-Workbench processes up to 16 distinct selections, at most 150 seconds each and 600 seconds total. It sends each approved selection once as mono 16 kHz, 16-bit PCM WAV. The complete request must fit the configured limit and 64 MiB. If speech is unclear, use notes or choose a better sample. After a failed request, you can retry eligible clips explicitly, continue with other results or cancel. Audio and writing share the five-minute limit per review, three retries and one 60-minute generation window. Earlier attempts may have been billed.
+In **Review inputs**, choose **Save analysis result** for the recording, then save the workflow. This undoable edit stores the reviewed voice traits and all sample delivery observations separately from your reference note. Anyone with the workflow can read them. Updating the preview, approving writing and applying a draft leave the stored result unchanged.
 
-The session cache holds up to 64 validated results for 30 minutes of inactivity. Changing writers reuses matching clips and analysis settings. Check the text again for the new recipient. **Clear audio cache** leaves the current review, saved notes and previously sent data alone. Workflow files omit the analysis selection, raw results, edits in progress and approvals. For custom guides, each reviewed audio reference can include `audio_analysis.voice_profile` and optional `audio_analysis.observed_delivery`. Treat these as descriptions of a sample. Use the user's notes to assign speakers.
+When you reopen the workflow, **Voice profile** defaults to **Use saved results** for references with saved analysis. You can review, edit or exclude the matching traits without the old audio service. **Use sample delivery** starts off for every job. The host checks the source, file version and exact selection. If a result no longer matches, **Use saved results** falls back to notes. To request a fresh analysis, choose an audio service, check **Reanalyze saved clips this time** and approve the individual uploads. Save the new result explicitly to replace the old one.
+
+Each Workbench can hold 64 saved results, including different selections of one recording. Open **Saved analysis** and use **Remove** to delete an entry without changing its note. Cancelling writing leaves saved results intact.
+
+#### Limits and session cache
+
+Workbench can analyze up to 16 distinct selections per job, at most 150 seconds each and 600 seconds total. It sends each approved selection once as mono 16 kHz, 16-bit PCM WAV. The complete request must fit the configured limit and 64 MiB. If speech is unclear, use notes or choose a better sample. After a failed request, you can retry eligible clips explicitly, continue with other results or cancel. Audio and writing share the five-minute limit per review, three retries and one 60-minute generation window. Earlier attempts may have been billed.
+
+The temporary session cache holds up to 64 validated service results for 30 minutes of inactivity. Saved workflow results take priority over cache hits. **Clear audio cache** leaves saved analysis, notes and the current review intact. Workflow files omit recordings, audio service credentials, raw responses, unsaved edits and approvals. For custom guides, each reviewed audio reference can include `audio_analysis.voice_profile` and optional `audio_analysis.observed_delivery`. Treat these as descriptions of a sample. Use the user's notes to assign speakers.
 
 ### Local Models
 

@@ -206,7 +206,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     return result;
   }
 
-  async function generate(node, capture) {
+  async function generate(node, capture, sources) {
     bindSession(node);
     const run = nodes.get(node)?.run;
     if (!run || run.running) return;
@@ -218,7 +218,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.accepted = null;
     run.hasAudio = false;
     run.voiceEdits = null;
-    run.setVoiceNote = null;
+    run.verifyVoiceSource = run.submittedVoices = run.refreshVoices = null;
     run.backend = null;
     run.usage = '';
     run.activity?.close();
@@ -232,9 +232,14 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     let terminal = false;
     try {
       // Capture everything in one synchronous turn. Edits after this point belong to the next Generate.
-      const audio = audioAnalysis(nodes.get(node));
+      const audio = audioAnalysis(nodes.get(node), sources);
       if (audio.error) throw new Error(audio.error);
       run.hasAudio = !!audio.options;
+      if (run.hasAudio) {
+        run.submittedVoices = audio.options.saved ?? [];
+        run.refreshVoices = () => updateRun(run);
+        run.reanalyze = false;
+      }
       const captured = capture(node, run);
       updateRun(run);
       const payload = captured?.then ? await captured : captured;
@@ -336,7 +341,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         run.running = false;
         run.preview?.close();
         run.review = null;
-        run.setVoiceNote = null;
+        run.verifyVoiceSource = run.submittedVoices = run.refreshVoices = null;
         run.voiceEdits = null;
         run.job = null;
         updateRun(run);

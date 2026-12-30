@@ -1,25 +1,25 @@
-// Only the review dialog handles analysis results. No sample, draft or upload choice enters a widget.
+// Only an explicit save copies reviewed analysis into the workflow.
 import { el } from '../common/dom.js';
 import { workbenchRequest } from './agent_settings.js';
-import { saveVoiceNote } from './voice_profile.js';
+import { saveReviewedVoice } from './voice_profile.js';
 
 export const VOICE_STYLE = `
 .delivery [hidden]{display:none!important}
-.delivery .voice-list,.delivery .voice-card,.delivery .note-editor{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0}
+.delivery .voice-list,.delivery .voice-card{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;min-width:0}
 .delivery .voice-list{padding:0;border:0;margin:0}
 .delivery .voice-card{border:1px solid var(--border-color,#555);border-inline-start:3px solid var(--arisu-audio);border-radius:5px;padding:10px 12px;overflow-wrap:anywhere}
 .delivery .voice-card input[type=checkbox]{width:17px;height:17px;min-height:0;flex:none;accent-color:var(--arisu-accent)}
 .delivery .voice-card label:has(input[type=checkbox]){min-height:28px;cursor:pointer}
 .delivery .voice-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:6px 10px}
 .delivery .voice-fields label{display:grid;gap:3px;width:100%;min-width:0}
-.delivery .voice-fields input,.delivery .note-editor textarea{width:100%;min-width:0}
-.delivery .note-editor textarea{line-height:1.5;resize:vertical}
+.delivery .voice-fields input{width:100%;min-width:0}
 .delivery .voice-card button{justify-self:start}
 .delivery .delivery-choices{display:flex;flex-wrap:wrap;gap:4px 10px}
 .delivery .delivery-choices label{margin:0}
+.delivery .save-actions p{margin-top:5px;color:var(--descrip-text,#bbb);font-size:12px}
+.delivery .voice-card .warning:empty{display:none}
 .delivery .voice-preview{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--comfy-input-bg,#222);padding:8px 10px;border-radius:4px}
-.delivery .voice-card:has(.note-editor:not([hidden])) .save-note{display:none}
-.delivery .voice-list.dirty :is(.voice-view,.save-note,.note-editor){display:none}
+.delivery .voice-list.dirty :is(.voice-view,.save-actions){display:none}
 .delivery .voice-card p{white-space:pre-wrap}
 .delivery .review-error{max-height:14dvh;overflow:auto}
 @media(pointer:coarse){.delivery .voice-card label:has(input[type=checkbox]){min-height:44px}}
@@ -39,7 +39,10 @@ export const audioCost = (amount, currency) =>
 function source(item) {
   return el('div', { className: 'voice-card', role: 'group', ariaLabel: item.name || item.id }, [
     text('strong', [item.name, item.id].filter(Boolean).join(' · ')),
-    text('p', `${time(item.start)}–${time(item.end)} s · ${time(item.seconds)} s${item.cached ? ' · Cached in this session' : ''}`),
+    text(
+      'p',
+      `${time(item.start)}–${time(item.end)} s · ${time(item.seconds)} s${item.saved ? ' · From saved analysis' : item.cached ? ' · Cached in this session' : ''}`,
+    ),
     text('p', item.note || 'No speaker note. The writer needs a note or direction to identify the character.'),
   ]);
 }
@@ -86,11 +89,11 @@ export function uploadReview(review, retry, approve) {
   const element = el('fieldset', { className: 'voice-list' }, [
     text(
       'p',
-      'Only checked clips go to this service, one request per unique selection. Unchecked clips keep their notes. This does not mute audio in Hybrid.',
+      'Only checked clips go to this service, one request per unique selection. Unchecked clips keep their notes and matching saved results. Hybrid audio is unchanged.',
     ),
     text('p', `Review writing separately · ${review.writing_model} · ${review.writing_destination}`),
     ...rows,
-    ...(retry ? [text('p', `Choose up to ${review.remaining_retries} retries.`, 'warning')] : []),
+    ...(retry ? [text('p', `Up to ${review.remaining_retries} retries remain across audio and writing.`, 'warning')] : []),
   ]);
   return { element, estimate, ids: () => [...selected.keys()] };
 }
@@ -104,53 +107,34 @@ export function voicePreview(item) {
   return text('p', preview.join('\n'), 'voice-preview');
 }
 
-function saveEditor(item, run, revision, valid, busy) {
-  const open = el('button', { className: 'save-note', textContent: 'Save as voice note' });
-  const input = el('textarea', { ariaLabel: 'Merged voice note', rows: 3, value: item.suggested_note });
-  const confirm = el('button', { textContent: 'Confirm save' });
+function saveAnalysis(item, run, revision, valid, busy) {
+  const save = el('button', { textContent: 'Save analysis result' });
   const error = el('p', { role: 'alert', className: 'warning' });
-  const close = el('button', { textContent: 'Cancel save' });
-  const editor = el('div', { className: 'note-editor', hidden: true }, [
-    text(
-      'p',
-      'Review the merged note. Anyone with the workflow can read it. Future writing providers, including CLI providers, receive it. This job keeps the original note.',
-    ),
-    input,
-    error,
-    el('div', { className: 'delivery-choices' }, [close, confirm]),
-  ]);
-  open.onclick = () => {
-    editor.hidden = false;
-    input.focus();
-  };
-  close.onclick = () => {
-    editor.hidden = true;
-    open.focus();
-  };
-  confirm.onclick = async () => {
-    if (!valid() || busy() || editor.hidden || run.voiceEdits.dirty) return;
-    const value = input.value;
-    if (!value.trim() || [...value].length > 4096 || /[\r\n]/.test(value)) {
-      error.textContent = 'Use a single line of 1–4,096 characters. Shorten the note before saving.';
-      return;
-    }
+  save.onclick = async () => {
+    if (!valid() || busy() || run.voiceEdits.dirty) return;
+    error.textContent = '';
     busy(true);
     try {
-      const result = await workbenchRequest(`/jobs/${run.job}/check-audio`, { revision, id: item.id }, run.authorization);
+      const check = await workbenchRequest(`/jobs/${run.job}/check-audio`, { revision, id: item.id }, run.authorization);
       if (!valid()) return;
-      if (!result.accepted) throw new Error('Cannot verify the source. Copy the text instead.');
-      saveVoiceNote(run, item, value);
-      editor.hidden = true;
-      open.textContent = 'Voice note saved';
-      open.disabled = true;
+      if (!check.accepted) throw new Error('Cannot verify the source. Generate again.');
+      saveReviewedVoice(run, item, check.result);
+      save.textContent = 'Analysis saved';
+      save.disabled = true;
     } catch (failure) {
       error.textContent = failure.message;
-      input.select?.();
     } finally {
       busy(false);
     }
   };
-  return [open, editor];
+  return el('div', { className: 'save-actions' }, [
+    save,
+    text(
+      'p',
+      'Anyone with the workflow can read the saved traits and all sample delivery observations. Your note stays separate. Delivery choices reset each time.',
+    ),
+    error,
+  ]);
 }
 
 export function voiceReview(run, review, valid, approve, refresh) {
@@ -250,7 +234,7 @@ export function voiceReview(run, review, valid, approve, refresh) {
       traits,
       el('div', { className: 'voice-view' }, [text('strong', 'Writing preview'), voicePreview(item)]),
     );
-    if (item.suggested_note) card.append(...saveEditor(item, run, review.revision, valid, busy));
+    if (item.analysis) card.append(saveAnalysis(item, run, review.revision, valid, busy));
   }
   busy(false);
   return { element, update };

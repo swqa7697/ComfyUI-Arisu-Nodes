@@ -53,6 +53,8 @@ export const DIRECTOR_STYLE = `
 .arisu-director .segment-card button.segment-select{display:grid;grid-template-columns:28px minmax(0,1fr);align-content:start;text-align:left;gap:5px 10px;padding:0;border:0;background:transparent;filter:none;outline:0}
 .arisu-director .segment-select::after{content:'';position:absolute;inset:0;border-radius:8px}
 .arisu-director .segment-select:focus-visible::after{outline:2px solid var(--accent);outline-offset:2px}
+.arisu-director-dialog .saved-voices{overflow-wrap:anywhere}
+.arisu-director-dialog .saved-voices>.field{padding:8px 0;border-top:1px solid var(--line)}
 .arisu-director-dialog video{display:block;width:100%;max-height:240px;margin-top:6px}
 @container(max-width:565px){
  .arisu-director .timeline{padding:12px}

@@ -613,6 +613,12 @@ async function startRender(ui, remaining) {
   }
 }
 
+function voiceSources(doc, segment) {
+  if (!segment) return doc.assets;
+  const bound = new Set(segment.bindings.filter((binding) => binding.role === 'audio').map((binding) => binding.asset_id));
+  return doc.assets.filter((asset) => bound.has(asset.id));
+}
+
 async function generate(ui, task) {
   const { state, node } = ui;
   const doc = read(node);
@@ -620,46 +626,49 @@ async function generate(ui, task) {
   const refine = task === 'refine';
   const draft = refine ? state.revisions.get(doc.selected) : null;
   let submittedRun;
-  await sessions.generate(node, async (_, run) => {
-    submittedRun = run;
-    const previousSegment = index > 0 && doc.segments[index].transition === 'continuation' ? index : null;
-    const submitted = refine ? { request: draft.request, previousSegment, uid: doc.segments[index].uid } : { brief: doc.film.brief };
-    submitted.assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
-    run.directorSubmission = submitted;
-    if (run.hasAudio)
-      run.setVoiceNote = (current, item, text) =>
-        change(current, (next) => {
+  await sessions.generate(
+    node,
+    async (_, run) => {
+      submittedRun = run;
+      const previousSegment = index > 0 && doc.segments[index].transition === 'continuation' ? index : null;
+      const submitted = refine ? { request: draft.request, previousSegment, uid: doc.segments[index].uid } : { brief: doc.film.brief };
+      submitted.assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
+      run.directorSubmission = submitted;
+      if (run.hasAudio)
+        run.verifyVoiceSource = (current, item) => {
+          const next = read(current);
           const asset = next.assets.find((row) => row.id === item.id);
-          checkVoiceSource(submitted.assets.get(item.id), asset, asset?.note ?? '', item.note);
+          checkVoiceSource(submitted.assets.get(item.id), asset);
           if (refine) {
             const prior = doc.segments[index];
             const segment = next.segments.find((s) => s.id === prior.id && s.uid === prior.uid);
             const bound = (seg) => seg?.bindings.find((binding) => binding.asset_id === item.id && binding.role === 'audio');
             if (!bound(segment) || JSON.stringify(bound(segment)) !== JSON.stringify(bound(prior)))
-              throw new Error('The segment binding changed. Copy the text instead.');
+              throw new Error('The segment binding changed. Generate again.');
           }
-          asset.note = text;
-        });
-    state.message = '';
-    const target = executionTarget(node);
-    if (!target) throw new Error('The Director is absent from this workflow.');
-    const { options, error } = directorAgents(node, state);
-    if (error) throw new Error(error);
-    const reselect = !!draft?.reselect && !doc.segments[index]?.skill_locked;
-    const predecessor = refine && (await revisionFootage(node, doc, index));
-    if (refine) submitted.context = predecessor ? `Requested tail frames from segment ${index}.` : 'Using the film plan.';
-    return {
-      node_id: target.id,
-      prompt: { [target.id]: { class_type: TYPE, inputs: { film_json: JSON.stringify(doc) } } },
-      director: {
-        task,
-        request: submitted.request ?? '',
-        reselect_skill: reselect,
-        ...(predecessor && { predecessor }),
-      },
-      options,
-    };
-  });
+        };
+      state.message = '';
+      const target = executionTarget(node);
+      if (!target) throw new Error('The Director is absent from this workflow.');
+      const { options, error } = directorAgents(node, state);
+      if (error) throw new Error(error);
+      const reselect = !!draft?.reselect && !doc.segments[index]?.skill_locked;
+      const predecessor = refine && (await revisionFootage(node, doc, index));
+      if (refine) submitted.context = predecessor ? `Requested tail frames from segment ${index}.` : 'Using the film plan.';
+      return {
+        node_id: target.id,
+        prompt: { [target.id]: { class_type: TYPE, inputs: { film_json: JSON.stringify(doc) } } },
+        director: {
+          task,
+          request: submitted.request ?? '',
+          reselect_skill: reselect,
+          ...(predecessor && { predecessor }),
+        },
+        options,
+      };
+    },
+    voiceSources(doc, refine ? doc.segments[index] : null),
+  );
   // Keep failed requests for a retry, and preserve edits made while the submitted revision was running.
   if (draft && submittedRun?.hasOutput && state.revisions.get(doc.selected) === draft) {
     state.revisions.delete(doc.selected);
@@ -814,7 +823,7 @@ function openEditor(ui, title, openerKey) {
       browse.disabled = doc.assets.length >= 256;
     }
     const top = body.scrollTop;
-    const planOpen = body.querySelector('details')?.open;
+    const planOpen = planning && body.querySelector('details:not(.saved-voices)')?.open;
     const revising = segmentEditor && tab === REVISION;
     const agents = planning || revising ? directorAgents(node, state) : null;
     if (planning) body.replaceChildren(...filmView(ui, doc, agents));
@@ -825,14 +834,8 @@ function openEditor(ui, title, openerKey) {
     }
     if (agents) {
       if (revising) body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
-      const audio = audioAnalysis(state);
-      const available = doc.assets.some(
-        (asset) =>
-          asset.kind === 'audio' &&
-          !asset.muted &&
-          (planning || seg.bindings.some((binding) => binding.asset_id === asset.id && binding.role === 'audio')),
-      );
-      body.append(...audio.controls(available, () => render(node)));
+      const audio = audioAnalysis(state, voiceSources(doc, revising ? seg : null));
+      body.append(...audio.controls(() => render(node), revising));
       const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
       if (clearSegments) {
         const records = node.properties?.directorRenders;
@@ -878,7 +881,8 @@ function openEditor(ui, title, openerKey) {
       );
     else foot.replaceChildren();
     foot.hidden = !planning && !segmentEditor;
-    if (planOpen && body.querySelector('details')) body.querySelector('details').open = true;
+    const plan = body.querySelector('details:not(.saved-voices)');
+    if (planOpen && plan) plan.open = true;
     body.scrollTop = top;
     restore();
   };

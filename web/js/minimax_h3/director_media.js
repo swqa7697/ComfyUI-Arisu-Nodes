@@ -282,7 +282,7 @@ export function libraryView(ui, doc) {
       ? [
           el('p', {
             className: 'meta',
-            textContent: 'Name each speaker in Asset Notes. Check saved descriptions after replacing or trimming audio.',
+            textContent: 'Name each speaker in Asset Notes. Saving an analysis leaves these notes unchanged.',
           }),
         ]
       : []),

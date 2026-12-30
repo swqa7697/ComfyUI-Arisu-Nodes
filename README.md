@@ -84,7 +84,7 @@ Enter text in **Finalized prompt** on **Prompt Workbench**, or generate a draft.
 2. In **Prompt Workbench**, choose your agent and writing skill. Enter your **Requirements**. Connect **Video Settings** and **Resource Studio** to supply clip settings and references. For a continuation, the agent uses the previous clip’s final frames and its saved prompt when available. Describe what happens next in **Requirements**.
 3. Click **Generate prompt**. For API and local models, review the destination, images and call limit, then approve generation. Review the **Output Prompt** in **Generation results**, then select **Apply to Workbench** to use it.
 
-Both Workbenches default to **Notes only** for audio. Identify the speaker in the reference or asset note and give the new line in your requirements. For suggested voice traits, [set up **Audio Analysis**](web/docs/ArisuMiniMaxH3PromptWorkbench/en.md#audio-analysis) and select **Voice profile**. Approve standalone clip uploads separately from writing, even with a local writer. You can save reviewed traits in the note for future use.
+Both Workbenches start with **Notes only** for new audio. Identify the speaker in the reference or asset note and give the new line in your requirements. For suggested voice traits, [set up **Audio Analysis**](web/docs/ArisuMiniMaxH3PromptWorkbench/en.md#audio-analysis) and select **Voice profile**. Approve standalone clip uploads separately from writing, even with a local writer. Choose **Save analysis result** and save the workflow to reuse editable traits for the same recording and selection. Reopening the workflow requires no audio service for saved results.
 
 ### Direct a multi-segment film
 

@@ -45,7 +45,10 @@ const STYLE = `
 .arisu-workbench .field:focus-within>.label,.arisu-workbench .final:focus-within>.label{color:var(--accent);}
 .arisu-workbench .selectors{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;}
 .arisu-workbench .voice-settings{overflow-wrap:anywhere}
-.arisu-workbench .voice-settings .actions{justify-content:start}
+.arisu-workbench .voice-settings .actions{justify-content:start;align-items:center;flex-wrap:wrap}
+.arisu-workbench .voice-settings input[type=checkbox]{width:16px;min-height:16px;margin:0}
+.arisu-workbench .saved-voices summary{cursor:pointer}
+.arisu-workbench .saved-voices>.field{padding:6px 0;border-top:1px solid var(--line)}
 .arisu-workbench .voice-settings .selectors{grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr))}
 .arisu-workbench .section-title{font-size:12px;line-height:20px;color:var(--text);font-weight:600;}
 .arisu-workbench .final>.label{font-weight:600;color:var(--text);}
@@ -95,15 +98,13 @@ function linked(node, name) {
   return node.inputs?.some((item) => item.name === name && item.link != null);
 }
 
-function notes(node, strict = false) {
+function notes(node) {
   try {
     const result = JSON.parse(value(node, 'reference_notes') || '{}');
-    if (result && typeof result === 'object' && !Array.isArray(result)) return result;
+    return result && typeof result === 'object' && !Array.isArray(result) ? result : {};
   } catch {
-    // Leave unreadable notes intact on a reviewed save.
+    return {};
   }
-  if (strict) throw new Error('Cannot read Reference Notes. Copy the text instead.');
-  return {};
 }
 
 function upstreamSignature(node) {
@@ -207,33 +208,33 @@ function applyOutput(node) {
 }
 
 function generate(node) {
-  return startGeneration(node, (_, run) => {
-    const snapshot = sourceSnapshot(node);
-    const prompt = captureWorkbenchPrompt(node);
-    const options = Object.fromEntries(
-      ['agent', 'skill', 'context_length', 'trigger_words', 'requirements', 'motion_enabled'].map((name) => [name, value(node, name)]),
-    );
-    Object.assign(options, nodes.get(node).agentOptions);
-    options.reference_notes = notes(node);
-    options.source_id = snapshot.sourceId;
-    options.frame_picture_tags = prompt.framePictureTags;
-    if (run.hasAudio)
-      run.setVoiceNote = (current, item, text) => {
-        const source = sourceSnapshot(current);
-        const original = snapshot.resources.find((row) => row.id === item.id);
-        const match = source.sourceId === snapshot.sourceId && source.resources.find((row) => row.id === item.id);
-        const saved = notes(current, true);
-        const key = match && noteKey(source.sourceId, match);
-        checkVoiceSource(original, match, saved[key] ?? '', item.note);
-        edit(current, 'reference_notes', JSON.stringify({ ...saved, [key]: text }));
-        render(current);
+  const snapshot = sourceSnapshot(node);
+  return startGeneration(
+    node,
+    (_, run) => {
+      const prompt = captureWorkbenchPrompt(node);
+      const options = Object.fromEntries(
+        ['agent', 'skill', 'context_length', 'trigger_words', 'requirements', 'motion_enabled'].map((name) => [name, value(node, name)]),
+      );
+      Object.assign(options, nodes.get(node).agentOptions);
+      options.reference_notes = notes(node);
+      options.source_id = snapshot.sourceId;
+      options.frame_picture_tags = prompt.framePictureTags;
+      if (run.hasAudio)
+        run.verifyVoiceSource = (current, item) => {
+          const source = sourceSnapshot(current);
+          const original = snapshot.resources.find((row) => row.id === item.id);
+          const match = source.sourceId === snapshot.sourceId && source.resources.find((row) => row.id === item.id);
+          checkVoiceSource(original, match);
+        };
+      return {
+        prompt: prompt.output,
+        node_id: prompt.nodeId,
+        options,
       };
-    return {
-      prompt: prompt.output,
-      node_id: prompt.nodeId,
-      options,
-    };
-  });
+    },
+    snapshot.resources,
+  );
 }
 
 function render(node) {
@@ -263,7 +264,7 @@ function render(node) {
   );
   state.agentOptions = choice.options;
   const provider = choice.current;
-  const audio = audioAnalysis(state);
+  const audio = audioAnalysis(state, source.resources);
   const ready = provider.ready;
   function textField(name, label, multiline = false, placeholder = '') {
     const input = el(multiline ? 'textarea' : 'input', {
@@ -450,10 +451,7 @@ function render(node) {
       textField('trigger_words', 'LoRA Trigger Words', false, 'e.g. aiko_style, filmgrain'),
       state.motionContext,
       references,
-      ...audio.controls(
-        source.resources.some((row) => row.kind === 'audio'),
-        () => render(node),
-      ),
+      ...audio.controls(() => render(node)),
     ]),
     el('div', { className: 'footer' }, [statusRow, el('div', { className: 'actions' }, actions)]),
   ]);
