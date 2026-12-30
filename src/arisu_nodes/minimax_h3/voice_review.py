@@ -1,9 +1,10 @@
-"""Private, session-scoped voice analysis and per-assignment text selection."""
+"""Bind saved and session-only voice descriptions to a verified selection for review."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -12,7 +13,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import voice_media, voice_service
-from .core import Resource
+from .core import Resource, clip_interval
 from .director import segment_bindings
 
 MAX_CLIPS = 16
@@ -20,6 +21,7 @@ MAX_SECONDS = 600
 CACHE_SECONDS = 1800
 # At most 64 validated 32 KiB results, comfortably below the 8 MiB text budget.
 MAX_RESULTS = 64
+PROCESSING = "pcm16-mono-16k-v1"
 CacheKey = Tuple[Any, ...]
 
 
@@ -65,17 +67,52 @@ class Sample:
     selection: voice_media.Selection
     key: CacheKey
 
+    @property
+    def sample_id(self) -> str:
+        """Match one logical source and sample grid without exposing a path or session."""
+        item = self.item
+        identity = [PROCESSING, item.id, item.root, item.path, item.revision, self.selection.description()]
+        return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
-def _note(original: str, profile: Dict[str, str]) -> str:
-    traits = ", ".join(dict.fromkeys(profile.values()))
-    suffix = f"Voice reference only ({traits}). Follow the current scene for dialogue and delivery."
-    if suffix in original:
-        return original
-    return f"{original} {suffix}" if original else suffix
+    def matches(self, clip: Tuple[float, float]) -> bool:
+        """Treat an out-of-range saved interval as stale, even with a copied sample ID."""
+        try:
+            return self.selection.bounds(clip) == (self.selection.start, self.selection.end)
+        except ValueError:
+            return False
+
+
+def _saved_results(entries: List[Any]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Read untrusted workflow text without accepting any permissions or media locations."""
+    saved = {}
+    for entry in entries:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"version", "id", "sample_id", "start", "end", "voice_profile", "observed_delivery"}
+            or type(entry["version"]) is not int
+            or entry["version"] != 1
+            or not isinstance(entry["id"], str)
+            or not 1 <= len(entry["id"]) <= 128
+            or not isinstance(entry["sample_id"], str)
+            or not re.fullmatch("[0-9a-f]{64}", entry["sample_id"])
+        ):
+            raise ValueError("Invalid saved voice result.")
+        key = entry["id"], entry["sample_id"]
+        if key in saved:
+            raise ValueError("Duplicate saved voice result.")
+        try:
+            clip = clip_interval({"start": entry["start"], "end": entry["end"]})
+        except OverflowError:
+            raise ValueError("Invalid saved audio interval.") from None
+        result = voice_service.validate_result(
+            {"status": "ok", "reason": None, "voice_profile": entry["voice_profile"], "observed_delivery": entry["observed_delivery"]}
+        )
+        saved[key] = {"clip": clip, "result": result}
+    return saved
 
 
 def _preview(row: Dict[str, Any], selected: bool, profile: Dict[str, Any], keys: List[str]) -> Dict[str, Any]:
-    """Project only chosen nonempty text. Delivery is always opt-in and never saved."""
+    """Project only chosen nonempty text. Delivery choices apply to this task alone."""
     traits = {k: v for k, v in profile.items() if v}
     delivery = {k: v for k, v in row["observed_delivery"].items() if v and k in keys}
     analysis = None
@@ -89,16 +126,17 @@ def _preview(row: Dict[str, Any], selected: bool, profile: Dict[str, Any], keys:
         "delivery_keys": keys,
         "voice_profile": profile,
         "analysis": analysis,
-        "suggested_note": _note(row["note"], traits) if analysis else "",
     }
 
 
 class VoiceReview:
     """Own analysis settings, upload choices and editable copies for one task."""
 
-    def __init__(self, options: Dict[str, Any], profile: Dict[str, Any]):
+    def __init__(self, options: Dict[str, Any], profile: Dict[str, Any], saved: List[Any], *, reanalyze: bool):
         self.options = options
         self.profile = profile
+        self.saved = _saved_results(saved)
+        self.reanalyze = reanalyze
         self.cache_results = True
         self.rows: Dict[str, Dict[str, Any]] = {}
         self.samples: Dict[str, Sample] = {}
@@ -131,7 +169,7 @@ class VoiceReview:
         }
 
     def prepare(self, job: Any, context: Dict[str, Any], cache: VoiceCache):
-        """Verify every active interval before looking up an owner-bound result."""
+        """Check active sources and match workflow results before consulting the session cache."""
         if not job.owner_token or not job.submission_id:
             raise ValueError("Audio analysis requires an owned submission.")
         scope = (job.workflow, job.node_id, job.owner_token, bool(job.director))
@@ -151,6 +189,7 @@ class VoiceReview:
                 "name": ref["name"],
                 "note": ref["note"],
                 "cached": False,
+                "saved": False,
                 "status": "excluded",
                 "reason": None,
                 "error": "",
@@ -172,7 +211,18 @@ class VoiceReview:
                 continue
             except (OSError, ValueError):
                 raise ValueError("Cannot verify the audio selection. Reselect the source and clip.") from None
-            key = (scope, item.root, item.path, item.revision, selection, "voice_profile", "pcm16-mono-16k-v1", settings, 1)
+            key = (scope, item.root, item.path, item.revision, selection, "voice_profile", PROCESSING, settings, 1)
+            sample = Sample(item, selection, key)
+            self.samples[item.id] = sample
+            row["seconds"] = selection.duration
+            saved = self.saved.get((item.id, sample.sample_id))
+            if saved and sample.matches(saved["clip"]):
+                row.update(saved=True, **saved["result"])
+                if not self.reanalyze:
+                    continue
+            elif not self.profile:
+                row.update(error="No saved result matches this source and clip. Using notes only.")
+                continue
             if key not in groups:
                 seconds += selection.duration
                 if len(groups) >= MAX_CLIPS or selection.duration > voice_media.MAX_SECONDS or seconds > MAX_SECONDS:
@@ -181,19 +231,32 @@ class VoiceReview:
             size = voice_service.request_size(self.profile, selection.wav_bytes)
             row.update(
                 group=groups[key],
-                seconds=selection.duration,
                 bytes=size,
                 amount=self._price(selection.duration),
                 currency=(self.profile.get("pricing") or {}).get("currency"),
             )
-            self.samples[item.id] = Sample(item, selection, key)
-            cached = cache.get(key)
+            cached = None if row["saved"] else cache.get(key)
             if cached:
                 row.update(cached=True, **cached)
             elif size > self.profile["capabilities"]["max_request_bytes"]:
                 row.update(error="Clip exceeds the service request limit. Shorten it or use notes.")
             else:
                 row["status"] = "pending"
+
+    def export(self, identifier: str) -> Dict[str, Any]:
+        """Export validated text and sample identity without notes, service data or approvals."""
+        row = self.rows.get(identifier)
+        if not row or not row["analysis"]:
+            raise ValueError("No reviewed voice for this source.")
+        return {
+            "version": 1,
+            "id": identifier,
+            "sample_id": self.samples[identifier].sample_id,
+            "start": row["start"],
+            "end": row["end"],
+            "voice_profile": row["voice_profile"],
+            "observed_delivery": row["observed_delivery"],
+        }
 
     def approve(self, ids: Any, retry: bool, remaining: int) -> int:
         """Freeze a subset and reserve one call per unique authorized interval."""
@@ -209,9 +272,12 @@ class VoiceReview:
             raise ValueError("Choose fewer retries.")
         self.pending = list(groups.values())
         self.maximum = self.started + len(groups)
-        for row in self.rows.values():
+        for identifier, row in self.rows.items():
             if row["status"] == "pending":
-                row["status"] = "excluded"
+                if row["saved"] and identifier in ids:
+                    row["saved"] = False
+                    del row["voice_profile"], row["observed_delivery"]
+                row["status"] = "ok" if row["saved"] else "excluded"
             row["retryable"] = False
         return len(groups)
 

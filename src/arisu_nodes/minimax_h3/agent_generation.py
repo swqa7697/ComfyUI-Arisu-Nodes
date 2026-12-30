@@ -195,7 +195,7 @@ class GenerationJob:
         roles = [(job.options, job.selection)]
         if job.phase != "write" and job.writer:
             roles.append(job.writer)
-        if job.phase == "audio":
+        if job.phase == "audio" and job.audio.profile:
             roles.append((job.audio.options, job.audio.profile))
         for options, selection in roles:
             agent = options["agent"]
@@ -319,9 +319,9 @@ class GenerationJob:
                 raise AgentBusy("This voice review is no longer current.")
             self._current()
             if action == "check-audio":
-                if set(value) != {"revision", "id"} or not audio.rows.get(value["id"], {}).get("analysis"):
+                if set(value) != {"revision", "id"} or not isinstance(value["id"], str):
                     raise ValueError("No reviewed voice for this source.")
-                return {"accepted": True}
+                return {"accepted": True, "result": audio.export(value["id"])}
             if set(value) != {"revision", "edits"}:
                 raise ValueError("Invalid voice edits.")
             original = audio.rows
@@ -542,7 +542,7 @@ class GenerationJob:
             # Let the owner reduce traits when the base request fits but the merged one does not.
             for row in job.audio.rows.values():
                 if row["analysis"]:
-                    row.update(analysis=None, selected=False, suggested_note="")
+                    row.update(analysis=None, selected=False)
             delivery = compile_current()
             body = self._body(delivery)
             reason = "The voice descriptions exceeded the request budget. Select fewer traits and update the preview."

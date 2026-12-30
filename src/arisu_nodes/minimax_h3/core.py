@@ -1341,13 +1341,21 @@ def writer_prompt(text: str, skill: str) -> str:
     return prompt
 
 
-def audio_options(value: Any) -> Dict[str, str]:
-    """Allow only a saved audio profile and the fixed voice task."""
-    if not isinstance(value, dict) or set(value) != {"mode", "selection_id", "revision"} or value["mode"] != "voice_profile":
+def audio_options(value: Any) -> Dict[str, Any]:
+    """Accept saved voice results, an explicit analysis service, or both."""
+    if (
+        not isinstance(value, dict)
+        or value.get("mode") != "voice_profile"
+        or set(value) - {"mode", "selection_id", "revision", "saved", "reanalyze"}
+    ):
         raise ValueError("Select Voice profile or omit audio analysis.")
-    for key in ("selection_id", "revision"):
-        if not isinstance(value[key], str) or not 1 <= len(value[key]) <= 256 or "\x00" in value[key]:
-            raise ValueError("Choose a saved audio analysis service.")
+    saved = value.get("saved", [])
+    if not isinstance(saved, list) or len(saved) > 64 or type(value.get("reanalyze", False)) is not bool:
+        raise ValueError("Invalid saved voice selection.")
+    if not saved or value.get("reanalyze") or "selection_id" in value or "revision" in value:
+        for key in ("selection_id", "revision"):
+            if not isinstance(value.get(key), str) or not 1 <= len(value[key]) <= 256 or "\x00" in value[key]:
+                raise ValueError("Choose a saved audio analysis service.")
     return dict(value)
 
 

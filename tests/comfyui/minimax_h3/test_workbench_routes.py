@@ -1443,9 +1443,17 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     ]
     film = {"version": 1, "film": {"brief": "Warn"}, "assets": assets, "segments": []}
 
-    async def start(director: str, writer: str = "", task: str = "prompt", *, mixed: bool = False) -> str:
-        options = {**roles[director], "audio_analysis": audio}
-        value = {"workflow": "voices", "node_id": "w", "owner": token, "submission_id": uuid.uuid4().hex, "options": options}
+    async def start(
+        director: str,
+        writer: str = "",
+        task: str = "prompt",
+        *,
+        mixed: bool = False,
+        analysis: Optional[Dict[str, Any]] = None,
+        workflow: str = "voices",
+    ) -> str:
+        options = {**roles[director], "audio_analysis": analysis or audio}
+        value = {"workflow": workflow, "node_id": "w", "owner": token, "submission_id": uuid.uuid4().hex, "options": options}
         if task == "prompt":
             source = {k: v for k, v in assets[0].items() if k != "note"}
             refs = [source, {**source, "id": "copy"}, {**source, "id": "silent", "muted": True, "path": "absent.wav"}]
@@ -1463,6 +1471,16 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
             if director == "codex":
                 await post("/generate", {k: v for k, v in value.items() if k != "owner"}, 400)
                 await post("/generate", {**value, "options": {**options, "audio_analysis": {**audio, "mode": "transcribe"}}}, 400)
+            if analysis and director == "api" and "selection_id" not in analysis:
+                first = analysis["saved"][0]
+                for invalid in (
+                    {"reanalyze": True},
+                    {"saved": [first, first]},
+                    {"saved": [{**first, "voice_profile": {**traits, "pitch": "<Audio 1>"}}]},
+                    {"saved": [{**first, "revision": "other"}]},
+                ):
+                    bad = {**options, "audio_analysis": {**analysis, **invalid}}
+                    await post("/generate", {**value, "options": bad}, 400)
         else:
             if writer != director:
                 options["writer"] = roles[writer]
@@ -1507,9 +1525,11 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         await post(path + "/review-audio", {**update, "edits": [{**edits[0], "id": "silent"}, edits[1]]}, 400)
         revised = (await post(path + "/review-audio", update))["review"]
         await post(path + "/approve", {"revision": review["revision"], "maximum_calls": 1}, 409)
-        await post(path + "/check-audio", {"revision": revised["revision"], "id": "a"})
+        saved = (await post(path + "/check-audio", {"revision": revised["revision"], "id": "a"}))["result"]
+        await post(path + "/check-audio", {"revision": revised["revision"], "id": "copy"}, 400)
+        assert saved["voice_profile"] == edits[0]["voice_profile"] and saved["observed_delivery"]["tone"] == "calm"
         voice = revised["audio"][0]
-        assert voice["suggested_note"].startswith(note) and "calm" not in voice["suggested_note"]
+        assert voice["note"] == note and "note" not in saved
         assert voice["analysis"]["voice_profile"] == {"timbre": "warm", "texture": "slightly husky"}
         assert not calls and len(uploads) == 2
         await authorize(path, revised)
@@ -1575,6 +1595,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     path = await start("codex", "grok", "refine")
     review = await analyze(path, ["a"])
     assert len(uploads) == 5 and review["audio"][0]["start"] == 0.2
+    cropped = (await post(path + "/check-audio", {"revision": review["revision"], "id": "a"}))["result"]
     await post("/release", {"id": path.split("/")[-1]})
     await poll(path, "cancelled")
     path = await start("codex", mixed=True)
@@ -1588,19 +1609,64 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     movie, independent = mixed["references"]
     assert "audio_analysis" not in movie and independent["audio_analysis"] == voice["analysis"]
     calls.clear()
-    path = await start("api")
+    # A saved correction wins over a live raw cache hit. Reanalysis still requires an explicit upload.
+    for reanalyze, ids in ((False, []), (True, []), (True, ["a"])):
+        options = {**audio, "saved": [saved], "reanalyze": reanalyze}
+        path = await start("native", analysis=options)
+        review = await analyze(path, ids) if reanalyze else (await poll(path, "awaiting_approval"))["review"]
+        a, duplicate = review["audio"]
+        assert a["voice_profile"] == (traits if ids else saved["voice_profile"]) and a["saved"] == (not ids)
+        assert not duplicate["saved"] and not calls
+        await post("/release", {"id": path.split("/")[-1]})
+        await poll(path, "cancelled")
+    assert len(uploads) == 6
+    await post("/clear-audio-cache", {"workflow": "voices", "node_id": "w"})
+
+    # Reopen without selecting an analysis service. Match the effective trim of the selected segment.
+    persisted = {"mode": "voice_profile", "saved": [saved, cropped]}
+    path = await start("codex", "grok", "refine", analysis=persisted, workflow="reopened")
     review = (await poll(path, "awaiting_approval"))["review"]
+    [restored] = review["audio"]
+    assert restored["saved"] and restored["voice_profile"] == cropped["voice_profile"] and not calls
+    await authorize(path, review)
+    batch = (await poll(path, "awaiting_revised_approval"))["review"]
+    assert batch["segments"][0]["audio"][0]["analysis"] == restored["analysis"]
+    await authorize(path, batch)
+    await poll(path, "complete")
+    assert [context["references"][0]["audio_analysis"] for _, _, context in calls] == [restored["analysis"]] * 2
+    calls.clear()
+    stale = {"mode": "voice_profile", "saved": [{**saved, "end": 60}, {**saved, "id": "copy"}]}
+    path = await start("native", analysis=stale, workflow="reopened")
+    review = (await poll(path, "awaiting_approval"))["review"]
+    assert all(row["analysis"] is None and row["error"] for row in review["audio"])
+    await post("/release", {"id": path.split("/")[-1]})
+    await poll(path, "cancelled")
+    path = await start("api", analysis=persisted, workflow="reopened")
+    review = (await poll(path, "awaiting_approval"))["review"]
+    a, duplicate = review["audio"]
+    assert a["voice_profile"] == saved["voice_profile"] and "observed_delivery" not in a["analysis"]
+    assert not duplicate["analysis"] and duplicate["error"] and not calls
+    edited = {**a["voice_profile"], "timbre": "darker"}
+    update = {"revision": review["revision"], "edits": [{"id": "a", "selected": True, "voice_profile": edited, "delivery_keys": []}]}
+    review = (await post(path + "/review-audio", update))["review"]
+    replacement = (await post(path + "/check-audio", {"revision": review["revision"], "id": "a"}))["result"]
+    assert review["audio"][0]["note"] == note and replacement == {**saved, "voice_profile": edited}
     (root / "voice.wav").rename(root / "old.wav")
     make_audio(root / "voice.wav")
     await post(path + "/check-audio", {"revision": review["revision"], "id": "a"}, 409)
     await post(path + "/approve", {"revision": review["revision"], "maximum_calls": 1}, 409)
     await post("/release", {"id": path.split("/")[-1]})
     await poll(path, "cancelled")
+    path = await start("native", analysis=persisted, workflow="reopened")
+    review = (await poll(path, "awaiting_approval"))["review"]
+    assert all(row["analysis"] is None and row["error"] for row in review["audio"])
+    await post("/release", {"id": path.split("/")[-1]})
+    await poll(path, "cancelled")
     (root / "old.wav").replace(root / "voice.wav")
     await post("/clear-audio-cache", {"workflow": "voices", "node_id": "w"})
     path = await start("codex")
     review = await analyze(path, [])
-    assert all(row["analysis"] is None for row in review["audio"]) and len(uploads) == 5 and not calls
+    assert all(row["analysis"] is None for row in review["audio"]) and len(uploads) == 6 and not calls
     await post("/release", {"id": path.split("/")[-1]})
     await poll(path, "cancelled")
     for row in profiles:

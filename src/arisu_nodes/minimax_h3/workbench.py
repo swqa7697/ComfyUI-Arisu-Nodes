@@ -328,8 +328,15 @@ class Workbench:
         if isinstance(options, dict) and "audio_analysis" in options:
             options = dict(options)
             choice = audio_options(options.pop("audio_analysis"))
-            audio_selection = {"agent": "audio", "selection_id": choice["selection_id"], "revision": choice["revision"]}
-            audio = VoiceReview(audio_selection, self.profiles.resolve(audio_selection))
+            audio_selection = {}
+            if "selection_id" in choice:
+                audio_selection = {"agent": "audio", "selection_id": choice["selection_id"], "revision": choice["revision"]}
+            audio = VoiceReview(
+                audio_selection,
+                self.profiles.resolve(audio_selection) if audio_selection else {},
+                choice.get("saved", []),
+                reanalyze=choice.get("reanalyze", False),
+            )
         roles = _director_roles(options, director.document["film"]["director_skill"]) if director else [workbench_options(options)]
         options = roles[0]
         if options["skill"] not in skill_catalog(self.directory, directors=director is not None):
