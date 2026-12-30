@@ -613,6 +613,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
 
     // The actual frontend reloads nodes during Undo/Redo and when switching tabs.
     const saved = () => ({
+      properties: structuredClone(node.properties),
       widgets: node.widgets.filter((item) => !item.element).map(({ name, value }) => ({ name, value })),
       inputs: node.inputs.map((item) => ({ ...item })),
     });
@@ -623,6 +624,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       app.extensionManager.workflow.activeWorkflow = owner ?? { isPersisted: false };
       if (!data) return;
       node = makeNode({ id: 1, type: TYPE, graph: inner, ...data });
+      node.properties = structuredClone(data.properties);
       definition.prototype.onNodeCreated.call(node);
       definition.prototype.onConfigure.call(node);
     };
@@ -866,17 +868,332 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     find(body, 'Close').onclick();
     find(panel(node), 'Apply Output').onclick();
     assert.equal(widget(node, 'finalized_prompt').value, 'Reviewed API result');
-    currentStatus = { docker: true, agents: { codex: { ready: true } } };
+
+    // Analyze without a writer. Saving the result and writing with it each require another action.
+    const sample = { id: 'voice', root: 'input', path: 'lead.wav', kind: 'audio', clip: { start: 1, end: 4 } };
+    const resources = (item) => {
+      widget(studio, 'resources_json').value = JSON.stringify({ ...data, references: [...data.references, item] });
+    };
+    resources(sample);
+    const audioProfile = { kind: 'audio', id: 'listener', label: 'Voice', model: 'listen', revision: 'v2', ready: true };
+    currentStatus = { docker: true, agents: { codex: { ready: true } }, profiles: [audioProfile] };
     await refresh();
+    assert(!find(find(panel(node), 'Agent'), audioProfile.label));
+    const select = (name, value) => {
+      const input = find(panel(node), name);
+      input.value = value;
+      input.onchange();
+    };
+    assert(!find(panel(node), 'Generate Prompt').disabled);
+    assert(find(panel(node), 'Analyze audio').disabled);
+    const readyAgents = currentStatus;
+    currentStatus = { docker: false, profiles: [audioProfile] };
+    await refresh();
+    select('Audio service', audioProfile.id);
+    assert(find(panel(node), 'Generate Prompt').disabled);
+    assert(!find(panel(node), 'Analyze audio').disabled);
+    const noteInput = find(panel(node), 'Notes for lead.wav');
+    noteInput.value = 'The lead';
+    noteInput.oninput();
+    const row = {
+      id: 'voice',
+      name: 'lead.wav',
+      status: 'pending',
+      note: noteInput.value,
+      seconds: 3,
+      start: 1,
+      end: 4,
+      bytes: 1024,
+      group: 1,
+    };
+    const upload = {
+      revision: 'upload',
+      stage: 'audio',
+      model: 'listen',
+      destination: 'https://audio.example.org',
+      audio: [row, { ...row, id: 'cached', name: 'hit.wav', status: 'ok', cached: true }],
+    };
+    api.responses.push(jsonResponse(202, { id: 'voice' }), jsonResponse(200, { state: 'awaiting_approval', review: upload }));
+    find(panel(node), 'Analyze audio').onclick();
+    await settle();
+    const posted = (action) => JSON.parse(api.calls.findLast((call) => call.route.endsWith(`/${action}`)).init.body);
+    const analysis = posted('analyze-audio');
+    assert.equal(analysis.workbench, 'prompt');
+    assert(!('prompt' in analysis));
+    assert.deepEqual(analysis.sources, [{ ...sample, note: 'The lead' }]);
+    assert.deepEqual(analysis.options, { mode: 'voice_profile', selection_id: 'listener', revision: 'v2' });
+    assert(!find(body, 'Upload hit.wav') && !find(body, 'CLI task limit'));
+    const tick = (name, root = body) => {
+      const box = find(root, name);
+      assert(!box.checked);
+      box.checked = true;
+      box.onchange();
+    };
+    tick('Upload lead.wav');
+    const style = {
+      vocal_character: 'poised',
+      articulation: null,
+      prosody: null,
+      language: 'Mandarin',
+      dialect: 'uncertain',
+      accent: null,
+    };
+    const voice = {
+      ...row,
+      status: 'ok',
+      selected: true,
+      voice_profile: { pitch: 'mid', timbre: 'light' },
+      delivery_keys: [],
+      speaking_style: style,
+      observed_delivery: { pace: 'slow', tone: 'calm', emotion: 'delighted' },
+      analysis: {
+        voice_profile: { pitch: 'mid', timbre: 'light' },
+        speaking_style: { vocal_character: 'poised', language: 'Mandarin', dialect: 'uncertain' },
+      },
+    };
+    const initial = { ...upload, stage: 'audio_result', revision: 'first', audio: [voice] };
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'awaiting_approval', review: initial }));
+    await find(body, 'Approve upload').onclick();
+    assert.deepEqual(posted('approve'), { revision: 'upload', audio_ids: ['voice'] });
+    t.mock.timers.tick(750);
+    await settle();
+    const staleApproval = find(body, 'Done');
+    assert(!find(body, 'Approve and generate') && !find(body, 'Use sample delivery'));
+    const pitch = find(body, 'Pitch');
+    pitch.value = '';
+    pitch.oninput();
+    const timbre = find(body, 'Timbre');
+    timbre.value = 'warm';
+    timbre.oninput();
+    const dialect = find(body, 'Dialect');
+    dialect.value = '';
+    dialect.oninput();
+    const accent = find(body, 'Accent');
+    accent.value = 'Sichuan accent';
+    accent.oninput();
+    const editedStyle = { ...style, dialect: null, accent: accent.value };
+    const approvedStyle = { vocal_character: 'poised', language: 'Mandarin', accent: accent.value };
+    assert(staleApproval.disabled);
+    const corrected = {
+      ...voice,
+      voice_profile: { pitch: null, timbre: 'warm' },
+      speaking_style: editedStyle,
+      analysis: { voice_profile: { timbre: 'warm' }, speaking_style: approvedStyle },
+    };
+    api.responses.push(jsonResponse(200, { review: { ...initial, revision: 'second', audio: [corrected] } }));
+    await find(body, 'Update preview').onclick();
+    assert.deepEqual(posted('review-audio'), {
+      revision: 'first',
+      edits: [
+        {
+          id: 'voice',
+          selected: true,
+          voice_profile: { pitch: null, timbre: 'warm' },
+          speaking_style: editedStyle,
+          delivery_keys: [],
+        },
+      ],
+    });
+    assert(!JSON.stringify(saved()).includes('warm') && !JSON.stringify(saved()).includes('listener'));
+    const beforeSave = changes;
+    const record = {
+      version: 1,
+      id: sample.id,
+      sample_id: 'd'.repeat(64),
+      ...sample.clip,
+      voice_profile: { ...corrected.voice_profile, texture: null, resonance: null },
+      speaking_style: editedStyle,
+      observed_delivery: { ...voice.observed_delivery, intensity: null },
+    };
+    const saveResult = find(body, 'Save analysis result');
+    for (const changed of [
+      { ...sample, muted: true },
+      { ...sample, clip: { start: 2, end: 4 } },
+    ]) {
+      resources(changed);
+      api.responses.push(jsonResponse(200, { accepted: true, result: record }));
+      await saveResult.onclick();
+      assert.equal(changes, beforeSave);
+    }
+    resources(sample);
+    const editedNotes = widget(node, 'reference_notes').value.replace('The lead', 'New edit');
+    api.responses.push(() => {
+      widget(node, 'reference_notes').value = editedNotes;
+      return jsonResponse(200, { accepted: true, result: record });
+    });
+    await saveResult.onclick();
+    assert.equal(changes, beforeSave + 1);
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [record]);
+    assert.equal(widget(node, 'reference_notes').value, editedNotes);
+    assert.equal(find(panel(node), 'Notes for lead.wav').value, 'New edit');
+    assert.equal(widget(node, 'finalized_prompt').value, 'Reviewed API result');
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'complete', draft: '' }));
+    await staleApproval.onclick();
+    await find(body, 'Done').onclick();
+    assert.deepEqual(posted('approve'), { revision: 'second' });
+    t.mock.timers.tick(750);
+    await settle();
+    assert(find(panel(node), 'Applied'));
+    assert.deepEqual(posted('generate'), submissions.at(-1));
+    api.responses.push(jsonResponse(200, { cleared: true }));
+    await find(panel(node), 'Clear audio cache').onclick();
+    const clear = api.calls.at(-1);
+    assert(clear.route.endsWith('/clear-audio-cache') && clear.init.headers['X-Arisu-Owner'] === captured.owner);
+    assert.deepEqual(posted('clear-audio-cache'), { workflow: captured.workflow, node_id: captured.node_id });
+    // A writer only receives selected saved text, even while a working audio service is selected.
+    currentStatus = readyAgents;
+    await refresh();
+    assert(find(panel(node), 'Use saved analysis').checked);
+    const writing = { ...review, revision: 'write', audio: [{ ...corrected, saved: true }] };
+    api.responses.push(jsonResponse(202, { id: 'write' }), jsonResponse(200, { state: 'awaiting_approval', review: writing }));
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    const written = posted('generate');
+    assert.notEqual(written.submission_id, analysis.submission_id);
+    assert.equal(written.options.agent, 'codex');
+    assert.deepEqual(written.options.audio_analysis, { mode: 'voice_profile', saved: [record] });
+    tick('Use sample delivery');
+    tick('Pace · slow');
+    tick('Emotion · delighted');
+    assert(find(body, 'Approve and generate').disabled);
+    const includeDelivery = {
+      ...corrected,
+      delivery_keys: ['pace', 'emotion'],
+      analysis: { ...corrected.analysis, observed_delivery: { pace: 'slow', emotion: 'delighted' } },
+    };
+    api.responses.push(jsonResponse(200, { review: { ...writing, revision: 'edited', audio: [includeDelivery] } }));
+    await find(body, 'Update preview').onclick();
+    assert.deepEqual(posted('review-audio').edits[0].delivery_keys, ['pace', 'emotion']);
+    const preview = descendants(body).find((item) => item.className === 'voice-preview');
+    assert(preview.textContent.includes('warm') && preview.textContent.includes('slow') && !preview.textContent.includes('calm'));
+    assert(
+      preview.textContent.includes('Sichuan accent') &&
+        preview.textContent.includes('delighted') &&
+        !preview.textContent.includes('uncertain'),
+    );
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'complete', draft: 'New line' }));
+    find(body, 'CLI task limit').reportValidity = () => true;
+    await find(body, 'Approve and generate').onclick();
+    assert.deepEqual(posted('approve'), { revision: 'edited', maximum_calls: 1 });
+    t.mock.timers.tick(750);
+    await settle();
+    const useSaved = find(panel(node), 'Use saved analysis');
+    useSaved.checked = false;
+    useSaved.onchange();
+    api.responses.push(jsonResponse(202, { id: 'reused' }), jsonResponse(200, { state: 'complete', draft: 'Reused' }));
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    const reused = posted('generate').options;
+    assert(!('audio_analysis' in reused));
+    assert(Object.values(reused.reference_notes).includes('New edit'));
+    tick('Reanalyze saved or cached clips', panel(node));
+    api.responses.push(jsonResponse(202, { id: 'reanalyze' }), jsonResponse(200, { state: 'cancelled' }));
+    find(panel(node), 'Analyze audio').onclick();
+    await settle();
+    assert.deepEqual(posted('analyze-audio').options, { ...analysis.options, saved: [record], reanalyze: true });
+    assert(!find(panel(node), 'Reanalyze saved or cached clips').checked);
+
+    // A fresh editor can reuse saved traits with neither its original session nor the audio service.
+    const withVoice = saved();
+    const legacy = {
+      version: 1,
+      id: record.id,
+      start: 2,
+      end: record.end,
+      sample_id: 'e'.repeat(64),
+      voice_profile: { ...record.voice_profile, articulation: 'precise', accent: 'light' },
+      observed_delivery: { pace: 'slow', tone: 'calm', intensity: null },
+    };
+    withVoice.properties.arisuVoiceProfiles.push(legacy);
+    currentStatus = { ...currentStatus, profiles: [] };
+    await app.loadGraphData(withVoice, false, false, background);
+    await settle();
+    assert(find(panel(node), 'Use saved analysis').checked);
+    api.responses.push(jsonResponse(202, { id: 'edit-saved' }), jsonResponse(200, { state: 'cancelled' }));
+    find(panel(node), 'Review saved analysis').onclick();
+    await settle();
+    assert.deepEqual(posted('analyze-audio').options, { mode: 'voice_profile', saved: [record] });
+    assert.equal(find(panel(node), 'Audio service').value, '');
+    const reopened = {
+      ...corrected,
+      ...record,
+      saved: true,
+      delivery_keys: [],
+      note: 'New edit',
+      analysis: { voice_profile: { timbre: 'warm' }, speaking_style: approvedStyle },
+    };
+    const savedReview = { ...review, revision: 'again', audio: [reopened] };
+    api.responses.push(jsonResponse(202, { id: 'restored' }), jsonResponse(200, { state: 'awaiting_approval', review: savedReview }));
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    const restored = posted('generate');
+    assert.notEqual(restored.owner, captured.owner);
+    assert.deepEqual(restored.options.audio_analysis, { mode: 'voice_profile', saved: [record] });
+    const editTrait = find(body, 'Timbre');
+    assert.equal(find(body, 'Accent').value, 'Sichuan accent');
+    editTrait.value = '';
+    editTrait.oninput();
+    const replacement = { ...record, voice_profile: { ...record.voice_profile, timbre: null } };
+    const revised = { ...reopened, ...replacement, analysis: { speaking_style: approvedStyle } };
+    api.responses.push(jsonResponse(200, { review: { ...savedReview, revision: 'new', audio: [revised] } }));
+    await find(body, 'Update preview').onclick();
+    const styleOnly = descendants(body).find((item) => item.className === 'voice-preview').textContent;
+    assert(styleOnly.includes('poised') && !styleOnly.includes('warm') && !styleOnly.includes('delighted'));
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [record, legacy]);
+    api.responses.push(jsonResponse(200, { accepted: true, result: replacement }));
+    await find(body, 'Save analysis result').onclick();
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [replacement, legacy]);
+    assert.equal(widget(node, 'reference_notes').value, editedNotes);
+    api.responses.push(jsonResponse(200, { state: 'cancelled' }));
+    t.mock.timers.tick(750);
+    await settle();
+    const removeResult = find(panel(node), 'Remove saved analysis for lead.wav · 1–4 s');
+    removeResult.onclick();
+    // An incompatible entry stays visible. An empty selection still requests writing approval.
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [legacy]);
+    resources({ ...sample, clip: { start: 2, end: 4 } });
+    api.responses.push(jsonResponse(202, { id: 'no-match' }), jsonResponse(200, { state: 'cancelled' }));
+    find(panel(node), 'Generate Prompt').onclick();
+    await settle();
+    assert.deepEqual(posted('generate').options.audio_analysis, { mode: 'voice_profile', saved: [] });
+
+    // A new result for the same selection can replace the skipped record only on explicit save.
+    currentStatus = { ...currentStatus, profiles: [audioProfile] };
+    await refresh();
+    select('Audio service', audioProfile.id);
+    const fresh = { ...record, start: legacy.start, sample_id: legacy.sample_id };
+    const cachedReview = { ...initial, audio: [{ ...reopened, ...fresh, seconds: 2, saved: false, cached: true }] };
+    api.responses.push(jsonResponse(202, { id: 'replace' }), jsonResponse(200, { state: 'awaiting_approval', review: cachedReview }));
+    find(panel(node), 'Analyze audio').onclick();
+    await settle();
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [legacy]);
+    api.responses.push(jsonResponse(200, { accepted: true, result: fresh }));
+    await find(body, 'Save analysis result').onclick();
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [fresh]);
+    api.responses.push(jsonResponse(200, { state: 'cancelled' }));
+    t.mock.timers.tick(750);
+    await settle();
+    find(panel(node), 'Remove saved analysis for lead.wav · 2–4 s').onclick();
+    resources(sample);
+    assert(!saved().properties.arisuVoiceProfiles);
+    assert.equal(find(panel(node), 'Notes for lead.wav').value, 'New edit');
+    assert(!find(panel(node), 'Use saved analysis'));
+    await app.loadGraphData(withVoice, false, false, workflow);
     t.mock.timers.reset();
 
     // Same IDs in an imported workflow cannot inherit a previous session.
     await app.loadGraphData(original, true, true, null);
     assert(!find(panel(node), 'Apply Output'));
+    assert(!find(panel(node), 'Use saved analysis'));
     app.extensionManager.workflow.openWorkflows = [app.extensionManager.workflow.activeWorkflow];
-    api.responses.push(jsonResponse(200, { released: true }));
+    api.responses.push(jsonResponse(200, { released: true }), jsonResponse(200, { released: true }));
     await new Promise((resolve) => setTimeout(resolve, 1550));
-    assert.equal(releases(), beforeEdits + 3);
+    const closed = api.calls
+      .filter((call) => call.route.endsWith('/release'))
+      .slice(-2)
+      .map((call) => JSON.parse(call.init.body));
+    assert.deepEqual(new Set(closed.map((row) => row.owner)), new Set([captured.owner, restored.owner]));
+    assert.equal(releases(), beforeEdits + 4);
     api.responses.push(
       jsonResponse(202, { id: 'removed-job' }),
       () =>
@@ -890,7 +1207,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     definition.prototype.onRemoved.call(node);
     finish(jsonResponse(200, { state: 'complete', draft: 'Must not appear after deletion' }));
     await settle();
-    assert.equal(releases(), beforeEdits + 4);
+    assert.equal(releases(), beforeEdits + 5);
     assert(!find(body, 'Must not appear after deletion'));
   } finally {
     api.responses.push(jsonResponse(200, { released: true }));

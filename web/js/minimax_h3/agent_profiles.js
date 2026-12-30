@@ -4,7 +4,7 @@ import { el } from '../common/dom.js';
 export const API_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export const PROFILE_STYLE = `
-.arisu-agents .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));}
+.arisu-agents .tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));}
 .arisu-agents .tabs button{min-width:0;overflow-wrap:anywhere;}
 .arisu-agents .settings-area.profiles{max-height:none;min-height:0;flex:1;overscroll-behavior:contain}
 .arisu-agents .profiles :is(p,strong,span){overflow-wrap:anywhere}
@@ -30,7 +30,7 @@ export const PROFILE_STYLE = `
 .arisu-agents .profiles input[type=checkbox]{width:16px;height:16px;accent-color:var(--arisu-accent)}
 .arisu-agents .profiles [hidden]{display:none!important}
 .arisu-agents .profiles .address{color:var(--arisu-blue)}
-@media(max-width:520px){.arisu-agents .tabs{grid-template-columns:1fr 1fr}.arisu-agents .profiles .editor-actions{position:static}}
+@media(max-width:620px){.arisu-agents .tabs{grid-template-columns:repeat(3,minmax(0,1fr))}.arisu-agents .profiles .editor-actions{position:static}}
 @media(pointer:coarse){.arisu-agents .profiles input:not([type=checkbox]){min-height:44px}}
 `;
 
@@ -62,16 +62,17 @@ function readNumber(control) {
   return control.value === '' ? undefined : Number(control.value);
 }
 function priceText(pricing) {
+  if (pricing?.per_minute != null) return `${pricing.currency} ${pricing.per_minute} per minute`;
   return pricing
     ? `${pricing.currency} per million tokens · input ${pricing.input_per_million} · output ${pricing.output_per_million}${pricing.effective_date ? ` · ${pricing.effective_date}` : ''}`
     : 'Cost unavailable';
 }
 
-function connectionForm(saved, fetchModels) {
+function connectionForm(saved, fetchModels, audio) {
   const { auth = {}, capabilities: limits = {}, generation = {}, pricing } = saved;
   const model = input('Model ID', saved.model, { maxLength: 256, required: true });
   const base = input('Base URL', saved.base_url, { type: 'url', placeholder: 'https://…', required: true });
-  const chat = input('Chat path', saved.chat_path ?? 'chat/completions', { required: true });
+  const chat = input(audio ? 'Endpoint path' : 'Chat path', saved.chat_path ?? 'chat/completions', { required: true });
   const models = input('Models path', saved.models_path ?? '', { placeholder: 'Optional' });
   const mode = select(
     'Authentication',
@@ -134,9 +135,80 @@ function connectionForm(saved, fetchModels) {
       update();
     };
   update();
+  const connection = [
+    fields(field(base), field(chat), ...(audio ? [] : [field(models)])),
+    destination,
+    fields(field(mode), headerField, keyField),
+    keyHint,
+  ];
+  function readConnection() {
+    const secret = mode.value === 'none' ? '' : credential.value;
+    credential.value = '';
+    return {
+      profile: {
+        base_url: base.value.trim(),
+        chat_path: chat.value.trim(),
+        model: model.value.trim(),
+        auth: { mode: mode.value, ...(mode.value === 'header' && { header: header.value }) },
+      },
+      ...(secret && { secret }),
+    };
+  }
+  const bytes = numeric('Request limit (bytes)', limits.max_request_bytes ?? (audio ? 67108864 : ''), 1, 67108864);
+  const output = numeric(
+    audio ? 'Output limit (tokens)' : 'Requested tokens',
+    generation.output_tokens ?? (audio ? 2048 : ''),
+    1,
+    audio ? 8192 : 262144,
+  );
+  const tokenField = select('Token parameter', ['max_tokens', 'max_completion_tokens'], generation.max_tokens_field ?? 'max_tokens');
+  const structured = select(
+    'Structured output',
+    [
+      ...(audio ? [] : [{ id: 'fenced_json', label: 'Fenced JSON' }]),
+      { id: 'json_object', label: 'JSON object' },
+      { id: 'json_schema', label: 'Strict JSON Schema' },
+    ],
+    generation.structured_output ?? (audio ? 'json_object' : 'fenced_json'),
+  );
+  const timeout = numeric('Timeout (seconds)', generation.timeout_seconds ?? 120, 1, 3600);
+  const currency = input('Currency', pricing?.currency, { placeholder: '3-letter code', maxLength: 3 });
+  for (const control of [bytes, output, timeout]) control.required = true;
+  const readGeneration = () => ({
+    output_tokens: readNumber(output),
+    max_tokens_field: tokenField.value,
+    structured_output: structured.value,
+    timeout_seconds: readNumber(timeout),
+  });
+  if (audio) {
+    const language = input('Language hint', saved.language ?? 'auto', { placeholder: 'auto or e.g. zh-CN' });
+    const price = input('Price per minute', pricing?.per_minute, { inputMode: 'decimal' });
+    return {
+      content: [
+        note('Use a Chat Completions endpoint that accepts WAV input and returns structured voice descriptions. Saving sends no audio.'),
+        ...connection,
+        fields(field(model), field(language), field(structured)),
+        title('Limits'),
+        fields(field(bytes), field(output), field(tokenField), field(timeout)),
+        title('Pricing · optional'),
+        note('Enter a rate for a cost estimate, or leave both fields blank if the cost is unknown.'),
+        fields(field(currency), field(price)),
+      ],
+      read() {
+        const data = readConnection();
+        Object.assign(data.profile, {
+          protocol: 'audio_chat',
+          language: language.value.trim() || 'auto',
+          capabilities: { max_request_bytes: readNumber(bytes) },
+          generation: { ...readGeneration(), stream: false },
+        });
+        if (price.value || currency.value) data.profile.pricing = { currency: currency.value.toUpperCase(), per_minute: price.value };
+        return data;
+      },
+    };
+  }
   const context = numeric('Context window (tokens)', limits.context_tokens, 1, 4000000);
   const ceiling = numeric('Output limit (tokens)', limits.max_output_tokens, 1, 262144);
-  const bytes = numeric('Request limit (bytes)', limits.max_request_bytes, 1, 67108864);
   const vision = check('Send images', limits.vision);
   const count = numeric('Image limit', limits.max_images || '', 1, 2048);
   const webp = check('WebP', limits.image_types?.includes('image/webp'));
@@ -148,35 +220,19 @@ function connectionForm(saved, fetchModels) {
   };
   vision.control.onchange = updateVision;
   updateVision();
-  const output = numeric('Requested tokens', generation.output_tokens, 1, 262144);
-  const tokenField = select('Token parameter', ['max_tokens', 'max_completion_tokens'], generation.max_tokens_field ?? 'max_tokens');
   const effort = select('Reasoning effort', [{ id: '', label: 'Model default' }, ...API_EFFORTS], generation.reasoning_effort ?? '');
-  const structured = select(
-    'Structured output',
-    [
-      { id: 'fenced_json', label: 'Fenced JSON' },
-      { id: 'json_object', label: 'JSON object' },
-      { id: 'json_schema', label: 'Strict JSON Schema' },
-    ],
-    generation.structured_output ?? 'fenced_json',
-  );
   const stream = check('Stream responses', generation.stream);
-  const timeout = numeric('Timeout (seconds)', generation.timeout_seconds ?? 120, 1, 3600);
   const temperature = numeric('Temperature', generation.temperature ?? '', 0, 2, 'any');
   const topP = numeric('Top P', generation.top_p ?? '', 0, 1, 'any');
   const seed = numeric('Seed', generation.seed ?? '', 0, Number.MAX_SAFE_INTEGER);
-  const currency = input('Currency', pricing?.currency, { placeholder: '3-letter code', maxLength: 3 });
   const inputPrice = input('Input per million', pricing?.input_per_million, { inputMode: 'decimal' });
   const outputPrice = input('Output per million', pricing?.output_per_million, { inputMode: 'decimal' });
   const date = input('Effective date', pricing?.effective_date ?? '', { type: 'date' });
-  for (const control of [context, ceiling, bytes, output, timeout, count]) control.required = true;
+  for (const control of [context, ceiling, count]) control.required = true;
   for (const control of [temperature, topP, seed]) control.placeholder = 'Optional';
   return {
     content: [
-      fields(field(base), field(chat), field(models)),
-      destination,
-      fields(field(mode), headerField, keyField),
-      keyHint,
+      ...connection,
       discovery,
       title('Model limits'),
       fields(field(model), field(context), field(ceiling), field(bytes)),
@@ -200,12 +256,10 @@ function connectionForm(saved, fetchModels) {
     ],
     read() {
       const visionOn = vision.control.checked;
-      const profile = {
-        base_url: base.value.trim(),
-        chat_path: chat.value.trim(),
+      const data = readConnection();
+      const profile = data.profile;
+      Object.assign(profile, {
         models_path: models.value.trim() || null,
-        model: model.value.trim(),
-        auth: { mode: mode.value, ...(mode.value === 'header' && { header: header.value }) },
         capabilities: {
           context_tokens: readNumber(context),
           max_output_tokens: readNumber(ceiling),
@@ -215,17 +269,14 @@ function connectionForm(saved, fetchModels) {
           image_types: visionOn ? [...(webp.control.checked ? ['image/webp'] : []), ...(png.control.checked ? ['image/png'] : [])] : [],
         },
         generation: {
-          output_tokens: readNumber(output),
-          max_tokens_field: tokenField.value,
+          ...readGeneration(),
           reasoning_effort: effort.value || undefined,
-          structured_output: structured.value,
           stream: stream.control.checked,
-          timeout_seconds: readNumber(timeout),
           temperature: readNumber(temperature),
           top_p: readNumber(topP),
           seed: readNumber(seed),
         },
-      };
+      });
       if ([currency, inputPrice, outputPrice, date].some((control) => control.value))
         profile.pricing = {
           currency: currency.value.toUpperCase(),
@@ -233,9 +284,7 @@ function connectionForm(saved, fetchModels) {
           output_per_million: outputPrice.value,
           ...(date.value && { effective_date: date.value }),
         };
-      const secret = mode.value === 'none' ? '' : credential.value;
-      credential.value = '';
-      return { profile, ...(secret && { secret }) };
+      return data;
     },
   };
 }
@@ -285,7 +334,8 @@ function nativeForm(saved, native) {
 export function profilesPanel(kind, status, { request, refresh, choose }) {
   const panel = el('section', { id: `arisu-agent-${kind}`, role: 'tabpanel', className: 'catalog' });
   panel.setAttribute('aria-labelledby', `arisu-tab-${kind}`);
-  const api = kind === 'api';
+  const audio = kind === 'audio';
+  const remote = kind === 'api' || audio;
   const rows = (status.profiles ?? []).filter((item) => item.kind === kind);
   const message = note('');
   message.setAttribute('role', 'status');
@@ -323,13 +373,13 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
       note(
         remove
           ? 'Workflows that use this profile will require a new selection. ' +
-              (api ? 'Deleting the profile removes its stored key.' : 'Deleting the profile keeps the installed model.')
-          : api
+              (remote ? 'Deleting the profile removes its stored key.' : 'Deleting the profile keeps the installed model.')
+          : remote
             ? `Send one synthetic text request to ${saved.destination} using ${saved.model}? ` +
               `This call may incur charges. ${priceText(saved.pricing)}`
             : `Queue a synthetic text request on this ComfyUI server using ${saved.model}?`,
       ),
-      ...(api && !remove
+      ...(remote && !remove
         ? [
             note(
               `Up to ${saved.generation.output_tokens} output tokens · Reasoning effort set to ${saved.generation.reasoning_effort ?? 'Model default'}`,
@@ -372,18 +422,22 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
     const name = input('Display name', saved.label, {
       maxLength: 128,
       required: true,
-      placeholder: api ? 'Name this connection' : 'Name this local profile',
+      placeholder: remote ? 'Name this connection' : 'Name this local profile',
     });
-    const form = api
-      ? connectionForm(saved, async () => {
-          let models;
-          await execute(async () => {
-            const result = await request('/action', { agent: kind, action: 'models', id: saved.id, revision: saved.revision });
-            message.textContent = '';
-            models = result.models;
-          });
-          return models;
-        })
+    const form = remote
+      ? connectionForm(
+          saved,
+          async () => {
+            let models;
+            await execute(async () => {
+              const result = await request('/action', { agent: kind, action: 'models', id: saved.id, revision: saved.revision });
+              message.textContent = '';
+              models = result.models;
+            });
+            return models;
+          },
+          audio,
+        )
       : nativeForm(saved, status.native);
     const editor = el('form', { className: 'catalog', autoComplete: 'off', onsubmit: (event) => event.preventDefault() });
     const save = button(
@@ -415,10 +469,10 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
       }
     });
     editor.append(
-      title(saved.id ? 'Edit profile' : api ? 'Add API profile' : 'Add local profile'),
+      title(saved.id ? 'Edit profile' : audio ? 'Add audio profile' : remote ? 'Add API profile' : 'Add local profile'),
       field(name),
       ...form.content,
-      el('div', { className: 'editor-actions' }, [button('Back', list), actions(...(api ? [] : [test]), save)]),
+      el('div', { className: 'editor-actions' }, [button('Back', list), actions(...(remote ? [] : [test]), save)]),
     );
     show(editor);
     name.focus();
@@ -438,20 +492,22 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
         button('Delete', () => confirm(saved, true)),
       ];
       if (saved.ready) {
-        controls.push(button('Test', () => confirm(saved, false)));
+        if (!audio) controls.push(button('Test', () => confirm(saved, false)));
         if (choose) controls.push(button('Use profile', () => choose(kind, saved.id), 'review'));
       }
       const limits = saved.capabilities;
-      if (!saved.revision || (api && (!limits || !saved.auth)))
+      if (!saved.revision || (remote && (!limits || !saved.auth)))
         return el('article', {}, [note(saved.error || 'Profile unavailable.', 'error')]);
       return el('article', {}, [
         el('div', {}, [
           el('strong', { textContent: `${saved.label} · ${saved.model}` }),
-          ...(api
+          ...(remote
             ? [
                 note(saved.destination, 'address'),
                 note(
-                  `${limits.context_tokens} context · ${limits.max_output_tokens} output · ${limits.max_request_bytes} bytes · ${limits.vision ? `${limits.max_images} images` : 'Text only'}`,
+                  audio
+                    ? `Voice profile · ${saved.language} · ${saved.generation.output_tokens} output tokens · ${limits.max_request_bytes} bytes`
+                    : `${limits.context_tokens} context · ${limits.max_output_tokens} output · ${limits.max_request_bytes} bytes · ${limits.vision ? `${limits.max_images} images` : 'Text only'}`,
                 ),
                 note(
                   priceText(saved.pricing) +
@@ -466,11 +522,13 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
       ]);
     });
     show(
-      actions(add, ...(!api ? [refreshModels] : [])),
+      actions(add, ...(!remote ? [refreshModels] : [])),
       note(
-        api
-          ? 'Configure an OpenAI-compatible Chat Completions endpoint. Nothing is sent until you fetch models, approve a test or approve generation.'
-          : status.native?.reason ||
+        audio
+          ? 'Only the selected audio service receives approved clips. Writing models receive the notes and reviewed text. Even local writers can use a remote audio service.'
+          : remote
+            ? 'Configure an OpenAI-compatible Chat Completions endpoint. Nothing is sent until you fetch models, approve a test or approve generation.'
+            : status.native?.reason ||
               `${status.native?.models?.length ?? 0} installed models. Save a profile to use a model in either Workbench.`,
       ),
       ...cards,

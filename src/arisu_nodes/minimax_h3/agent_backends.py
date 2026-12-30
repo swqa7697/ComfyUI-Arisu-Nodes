@@ -21,7 +21,9 @@ from .agent_activity import AgentBusy
 
 MAX_REQUEST = 64 * 1024 * 1024
 MAX_IMAGES = 2048
-API_FIELDS = {"label", "model", "base_url", "chat_path", "models_path", "auth", "generation", "capabilities", "pricing"}
+REMOTE_FIELDS = {"label", "model", "base_url", "chat_path", "auth", "generation", "capabilities", "pricing"}
+API_FIELDS = REMOTE_FIELDS | {"models_path"}
+AUDIO_FIELDS = REMOTE_FIELDS | {"protocol", "language"}
 API_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
@@ -100,17 +102,13 @@ def _base_url(value: Any) -> str:
     return value.removesuffix("/")
 
 
-def api_profile(value: Any) -> Dict[str, Any]:
-    """Validate every transport field, including configuration read back from disk."""
-    data = dict(_fields(value, API_FIELDS))
+def _remote_profile(value: Any, fields: Set[str]) -> Dict[str, Any]:
+    """Apply the same transport and authentication policy to both remote purposes."""
+    data = dict(_fields(value, fields))
     _text(data.get("label"), 128)
     _text(data.get("model"), 256)
     data["base_url"] = _base_url(data.get("base_url"))
     _path(data.get("chat_path"))
-    if data.get("models_path") not in (None, ""):
-        _path(data["models_path"])
-    else:
-        data["models_path"] = None
     auth = _fields(data.get("auth"), {"mode", "header"})
     if auth.get("mode") not in ("none", "bearer", "header"):
         raise ValueError("Choose a supported authentication mode.")
@@ -144,6 +142,45 @@ def api_profile(value: Any) -> Dict[str, Any]:
             raise ValueError("Use a dedicated API key header.")
     else:
         data["auth"] = {"mode": auth["mode"]}
+    return data
+
+
+def audio_profile(value: Any) -> Dict[str, Any]:
+    """Accept only the single-clip, structured Chat Completions protocol."""
+    data = _remote_profile(value, AUDIO_FIELDS)
+    if data.get("protocol") != "audio_chat":
+        raise ValueError("Select the audio_chat protocol.")
+    language = data.setdefault("language", "auto")
+    if language != "auto" and (not isinstance(language, str) or not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}", language)):
+        raise ValueError("Choose auto or a language code such as zh-CN.")
+    limits = _fields(data.get("capabilities"), {"max_request_bytes"})
+    _integer(limits, "max_request_bytes", 1, MAX_REQUEST)
+    generation = _fields(data.get("generation"), {"max_tokens_field", "output_tokens", "structured_output", "timeout_seconds", "stream"})
+    _integer(generation, "output_tokens", 1, 8192)
+    _integer(generation, "timeout_seconds", 1, 3600)
+    if (
+        generation.get("max_tokens_field") not in ("max_tokens", "max_completion_tokens")
+        or generation.get("structured_output") not in ("json_object", "json_schema")
+        or generation.get("stream", False) is not False
+    ):
+        raise ValueError("Select a supported token field and a non-streaming JSON response.")
+    data["generation"] = {**generation, "stream": False}
+    if data.get("pricing") is not None:
+        prices = _fields(data["pricing"], {"currency", "per_minute"})
+        if not re.fullmatch("[A-Z]{3}", prices.get("currency", "")) or not re.fullmatch(
+            r"[0-9]{1,10}(?:\.[0-9]{1,10})?", prices.get("per_minute", "")
+        ):
+            raise ValueError("Enter a three-letter currency code and a price per minute, or omit pricing.")
+    return data
+
+
+def api_profile(value: Any) -> Dict[str, Any]:
+    """Validate every transport field, including configuration read back from disk."""
+    data = _remote_profile(value, API_FIELDS)
+    if data.get("models_path") not in (None, ""):
+        _path(data["models_path"])
+    else:
+        data["models_path"] = None
     limits = _fields(
         data.get("capabilities"), {"vision", "max_images", "image_types", "context_tokens", "max_output_tokens", "max_request_bytes"}
     )
@@ -203,8 +240,19 @@ def api_profile(value: Any) -> Dict[str, Any]:
     return data
 
 
+def _saved_remote(kind: str, row: Dict[str, Any]) -> Dict[str, Any]:
+    """Revalidate saved fields before use, keeping credentials out of public views."""
+    if kind == "audio":
+        return audio_profile({k: v for k, v in row.items() if k not in ("credential_ref", "revision")})
+    return api_profile({k: v for k, v in row.items() if k in API_FIELDS})
+
+
 def _binding(identifier: str, profile: Dict[str, Any]) -> str:
-    target = [identifier, *(profile[key] for key in ("base_url", "chat_path", "models_path", "auth"))]
+    # Preserve the existing writing-key binding. Audio uses a separate domain.
+    if profile.get("protocol") == "audio_chat":
+        target = ["audio", identifier, profile["protocol"], profile["base_url"], profile["chat_path"], profile["auth"]]
+    else:
+        target = [identifier, *(profile[key] for key in ("base_url", "chat_path", "models_path", "auth"))]
     return hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest()
 
 
@@ -252,8 +300,8 @@ class Profiles:
 
     def _public(self, kind: str, identifier: str, row: Dict[str, Any], models: Dict[str, str]) -> Dict[str, Any]:
         item = {"id": identifier, "kind": kind, "revision": row["revision"], "ready": True, "error": ""}
-        if kind == "api":
-            item.update(api_profile({k: v for k, v in row.items() if k in API_FIELDS}))
+        if kind in ("api", "audio"):
+            item.update(_saved_remote(kind, row))
             item["destination"] = item["base_url"] + "/" + item["chat_path"]
             configured = False
             if item["auth"]["mode"] != "none":
@@ -273,7 +321,7 @@ class Profiles:
         models = {m["id"]: m["revision"] for m in native["models"]}
         result = []
         with self.lock:
-            for kind in ("api", "native"):
+            for kind in ("api", "native", "audio"):
                 try:
                     rows = self._rows(kind)
                 except (ValueError, TypeError, OSError):
@@ -288,14 +336,14 @@ class Profiles:
     def change(self, value: Dict[str, Any]) -> Dict[str, Any]:
         """Apply an explicit revision-checked profile action with no network access."""
         action, kind = value.get("action"), value.get("kind")
-        if kind not in ("api", "native") or action not in ("create", "edit", "duplicate", "delete"):
+        if kind not in ("api", "native", "audio") or action not in ("create", "edit", "duplicate", "delete"):
             raise ValueError("Invalid profile action.")
         allowed = {"action", "kind"}
         if action != "create":
             allowed.update(("id", "revision"))
         if action in ("create", "edit"):
             allowed.add("profile")
-            if kind == "api":
+            if kind in ("api", "audio"):
                 allowed.add("secret")
         if action == "delete":
             allowed.add("confirm")
@@ -323,8 +371,8 @@ class Profiles:
                 if kind == "native":
                     models = {model["id"]: model["revision"] for model in self.native.catalog()["models"]}
             elif action != "delete":
-                if kind == "api":
-                    row = api_profile(value.get("profile"))
+                if kind in ("api", "audio"):
+                    row = (audio_profile if kind == "audio" else api_profile)(value.get("profile"))
                     if old and _binding(identifier, previous) == _binding(identifier, row):
                         row["credential_ref"] = old
                 else:
@@ -396,7 +444,7 @@ class Profiles:
                 if native["revision"] != row["model_revision"]:
                     raise ValueError("Local model changed. Select it again.")
                 return native
-            result = api_profile({k: v for k, v in row.items() if k in API_FIELDS})
+            result = _saved_remote(kind, row)
             result.update(id=identifier, revision=revision, credential_ref=row.get("credential_ref", ""))
             if result["auth"]["mode"] != "none":
                 ref = result["credential_ref"]

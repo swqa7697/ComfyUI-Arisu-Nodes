@@ -141,7 +141,8 @@ def generate(agent: str, options: Dict[str, Any]):
             text=True,
             start_new_session=True,
         )
-    display = ActivityStream()
+    private_tools = any("audio_analysis" in entry for entry in manifest.get("references", []))
+    display = ActivityStream(private_tools=private_tools)
     lines = pipe_lines(process, agent)
     pending_failure = ""
     event = None
@@ -154,10 +155,12 @@ def generate(agent: str, options: Dict[str, Any]):
                 continue
             line = raw.decode("utf-8")
             if source == "stderr":
-                # A carriage return from the CLI must stay inside its prefixed line.
-                print("[cli] " + line.rstrip().replace("\r", " "), flush=True)
                 adapter.check_stderr(line)
                 check_policy_hook(line)
+                # Native diagnostics can echo MCP results. Always validate them,
+                # even when the current assignment prevents forwarding them.
+                if not private_tools:
+                    print("[cli] " + line.rstrip().replace("\r", " "), flush=True)
                 continue
             event = None
             try:

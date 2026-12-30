@@ -100,6 +100,10 @@ class InvalidResponse(ValueError):
     usage: Optional[Dict[str, int]] = None
 
 
+class Refusal(InvalidResponse):
+    """The service explicitly declined this task."""
+
+
 class OutputTokenLimit(InvalidResponse):
     """The provider finished the request but ran out of tokens for the answer."""
 
@@ -154,7 +158,7 @@ class _Answer:
         if any(message.get(key) for key in ("tool_calls", "function_call", "audio", "tool_call_id")):
             raise InvalidResponse("The API attempted an unsupported tool or audio response.")
         if message.get("refusal") or choice.get("finish_reason") == "content_filter":
-            raise InvalidResponse("The API declined the request.")
+            raise Refusal("The API declined the request.")
         text = message.get("content")
         if text is not None:
             if not isinstance(text, str):

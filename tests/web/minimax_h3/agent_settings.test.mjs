@@ -179,6 +179,34 @@ test('settings manage shared accounts, model options, logs and confirmed removal
     const removed = descendants(dialog).find((item) => item.id === 'arisu-agent-codex');
     assert.equal(find(removed, 'Login').disabled, true);
     assert.equal(find(removed, 'Build Image').disabled, false);
+
+    // An audio connection has its own destination and secret, independent of any writing profile.
+    find(dialog, 'Audio Analysis').onclick();
+    find(dialog, 'Add profile').onclick();
+    const field = (name) => descendants(dialog).find((item) => item.ariaLabel === name);
+    const editor = descendants(dialog).find((item) => item.tagName === 'FORM');
+    editor.reportValidity = () => true;
+    field('Display name').value = 'Audio';
+    field('Model ID').value = 'listen';
+    field('Base URL').value = 'https://audio.example.org/v1';
+    field('Authentication').value = 'bearer';
+    field('Authentication').oninput();
+    field('API key').value = 'old';
+    field('Endpoint path').value = 'chat';
+    field('Endpoint path').oninput();
+    assert.equal(field('API key').value, '');
+    field('API key').value = 'new';
+    field('Price per minute').value = '0.03';
+    field('Currency').value = 'usd';
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, status));
+    await find(dialog, 'Save profile').onclick();
+    const save = api.calls.findLast((call) => call.route.endsWith('/profiles'));
+    const { kind, profile, secret } = JSON.parse(save.init.body);
+    assert.equal(kind, 'audio');
+    assert.equal(secret, 'new');
+    assert.equal(profile.chat_path, 'chat');
+    assert.deepEqual(profile.pricing, { currency: 'USD', per_minute: '0.03' });
+    assert(!JSON.stringify(profile).includes('new') && !('vision' in profile.capabilities));
   } finally {
     dialog.close();
   }

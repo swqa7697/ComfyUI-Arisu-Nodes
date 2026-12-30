@@ -278,6 +278,14 @@ export function libraryView(ui, doc) {
     ),
   );
   return [
+    ...(doc.assets.some((asset) => asset.kind === 'audio')
+      ? [
+          el('p', {
+            className: 'meta',
+            textContent: 'Name each speaker in Asset Notes. Saving an analysis leaves these notes unchanged.',
+          }),
+        ]
+      : []),
     ...(rows.length
       ? [list]
       : [el('p', { className: 'empty-library meta', textContent: 'Browse images, video or audio to add your first asset.' })]),

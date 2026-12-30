@@ -16,7 +16,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
@@ -36,6 +36,8 @@ from .core import (
     MotionFootageError,
     ResourceBundle,
     VideoSettings,
+    audio_options,
+    audio_sources,
     validate_bundle,
     validate_masked_overlap,
     workbench_options,
@@ -44,6 +46,7 @@ from .director import segment_frames
 from .director_media import verify_director_video
 from .director_task import DirectorTask, copy_documents
 from .media import validate_workbench_source
+from .voice_review import VoiceCache, VoiceReview
 from .workbench_context import context_inputs
 from .workbench_images import IMAGE_LIMIT, PROCESSING, encode_image
 
@@ -151,6 +154,8 @@ class Generation:
     finished_at: Optional[float] = None
 
     generation: Optional[GenerationJob] = None
+    audio: Optional[VoiceReview] = None
+    analysis_workbench: str = ""
     phase: str = "prepare"
     owner_token: str = ""
     submission_id: str = ""
@@ -310,6 +315,7 @@ class Workbench:
         self.temp = temp
         self.agents = DockerAgents(directory)
         self.profiles = Profiles(directory)
+        self.voices = VoiceCache()
         self.server: Any = None
         self.jobs: Dict[str, Generation] = {}
         self.cache: Dict[str, Dict[str, Any]] = {}
@@ -320,6 +326,11 @@ class Workbench:
         self, node_id: str, workflow: str, options: Any, graph: Dict[str, Any], director: Optional[DirectorTask] = None
     ) -> Generation:
         """Reserve the shared agent guard and issue a fresh preparation capability."""
+        audio = None
+        if isinstance(options, dict) and "audio_analysis" in options:
+            options = dict(options)
+            choice = audio_options(options.pop("audio_analysis"))
+            audio = VoiceReview(choice["saved"])
         roles = _director_roles(options, director.document["film"]["director_skill"]) if director else [workbench_options(options)]
         options = roles[0]
         if options["skill"] not in skill_catalog(self.directory, directors=director is not None):
@@ -330,9 +341,54 @@ class Workbench:
         with self.agents.discovery:
             status = self.agents.status() if cli_agents else {}
             selections = [cli_selection(status, role) if role["agent"] in AGENT_IDS else self.profiles.resolve(role) for role in roles]
+            identifier = uuid.uuid4().hex
+            job = Generation(
+                identifier,
+                node_id,
+                workflow,
+                options,
+                selections[0],
+                self.temp / identifier,
+                graph,
+                director=director,
+                audio=audio,
+                writer=(roles[1], selections[1]) if len(roles) > 1 and roles[1] != options else None,
+            )
             if not self.agents.guard.acquire(blocking=False):
                 raise AgentBusy("Workbench is busy")
-        destination: Optional[Path] = None
+        return self._register(job, cli_agents)
+
+    def create_audio(self, node_id: str, workflow: str, workbench: str, options: Any, sources: Any, roots: Dict[str, str]) -> Generation:
+        """Reserve an audio-only job without resolving a writing role or issuing a preparation capability."""
+        items, notes = audio_sources(sources)
+        choice = audio_options(options, analyze=True)
+        settings = {"agent": "audio"}
+        profile = {}
+        if "selection_id" in choice:
+            settings.update(selection_id=choice["selection_id"], revision=choice["revision"])
+            profile = self.profiles.resolve(settings)
+        audio = VoiceReview(choice.get("saved", []), profile=profile, reanalyze=choice.get("reanalyze", False))
+        identifier = uuid.uuid4().hex
+        job = Generation(
+            identifier,
+            node_id,
+            workflow,
+            {**settings, "reference_notes": notes},
+            profile,
+            self.temp / identifier,
+            {},
+            analysis_workbench=workbench,
+            audio=audio,
+            resources=ResourceBundle(audios=items),
+            roots=roots,
+        )
+        if not self.agents.guard.acquire(blocking=False):
+            raise AgentBusy("Workbench is busy")
+        return self._register(job, set())
+
+    def _register(self, job: Generation, cli_agents: Set[str]) -> Generation:
+        """Publish one guarded job and release the guard on any admission failure."""
+        created = False
         try:
             # A cached Ready response can outlive the image or its local build inputs.
             for agent in cli_agents:
@@ -341,36 +397,29 @@ class Workbench:
             if self.temp.is_symlink():
                 raise ValueError("invalid cache destination")
             self.reap()
-            with self.lock:
-                if workflow in self.released:
-                    raise ValueError("workflow was closed during preparation")
-            identifier = uuid.uuid4().hex
-            destination = self.temp / identifier
-            destination.mkdir(mode=0o700)
-            job = Generation(
-                identifier,
-                node_id,
-                workflow,
-                options,
-                selections[0],
-                destination,
-                graph,
-                director=director,
-                writer=(roles[1], selections[1]) if len(roles) > 1 and roles[1] != options else None,
-            )
+            if job.analysis_workbench:
+                try:
+                    job.resources = ResourceBundle(
+                        audios=tuple(validate_workbench_source(job.roots, item) for item in job.resources.audios)
+                    )
+                except (OSError, ValueError, KeyError):
+                    raise ValueError("Cannot verify the selected audio sources. Reselect them and try again.") from None
+            job.directory.mkdir(mode=0o700)
+            created = True
             job.generation = GenerationJob(self, job)
-            if not director:
-                graph[node_id]["inputs"]["prepare_job"] = identifier
+            if not job.director and not job.analysis_workbench:
+                job.graph[job.node_id]["inputs"]["prepare_job"] = job.id
             with self.lock:
-                if workflow in self.released:
+                if job.workflow in self.released:
                     raise ValueError("workflow was closed during preparation")
-                self.jobs[identifier] = job
-            self.agents.begin_logs(options["agent"], "generate", job.id)
-            self.agents.log("[prepare] Preparing workflow and selected references…")
+                self.jobs[job.id] = job
+            self.agents.begin_logs(job.options["agent"], "analyze-audio" if job.analysis_workbench else "generate", job.id)
+            message = "Checking audio selections…" if job.analysis_workbench else "Preparing workflow and selected references…"
+            self.agents.log("[prepare] " + message)
             return job
         except BaseException:
-            if destination is not None:
-                shutil.rmtree(destination, ignore_errors=True)
+            if created:
+                shutil.rmtree(job.directory, ignore_errors=True)
             self.agents.guard.release()
             raise
 
@@ -385,7 +434,7 @@ class Workbench:
     def preparation(self, identifier: str, node_id: Optional[str] = None) -> Generation:
         """Require a current, matching, unconsumed preparation job."""
         job = self.get(identifier)
-        if job.state != "preparing" or job.prepared.is_set():
+        if job.analysis_workbench or job.state != "preparing" or job.prepared.is_set():
             raise ValueError("Workbench preparation expired")
         job.check_preparation_time()
         if node_id is not None and str(node_id) != job.node_id:
@@ -476,6 +525,7 @@ class Workbench:
 
     def reap(self, workflow: Optional[str] = None):
         """Expire idle caches and finished jobs, or release a closed workflow."""
+        self.voices.clear(workflow)
         if self.temp.is_symlink():
             return
         now = time.monotonic()
@@ -523,10 +573,16 @@ class Workbench:
             job.check_preparation_time()
             if job.error:
                 raise ValueError(job.error)
+            if job.analysis_workbench:
+                if job.generation is None or job.resources is None:
+                    raise ValueError("Audio analysis is unavailable.")
+                job.generation.analyze()
+                terminal_state = "complete"
+                return
             if job.director:
                 job.resources = job.director.prepare_resources(job.roots)
             elif job.cpu_context:
-                values = context_inputs(job.context_graph, job.node_id, job.roots)
+                values = context_inputs(job.context_graph, job.node_id, job.roots, defer_audio=bool(job.audio))
                 job.settings = values.get("video_settings")
                 job.resources = values.get("resources")
             else:
@@ -624,12 +680,13 @@ class Workbench:
         except Exception as error:
             if job.cancelled.is_set():
                 logger.info("Workbench generation cancelled")
-                job.error = "generation cancelled"
+                job.error = "Audio analysis cancelled" if job.analysis_workbench else "generation cancelled"
                 terminal_state = "cancelled"
             else:
-                if not job.generation or job.generation.cli:
+                if not job.audio and (not job.generation or job.generation.cli):
                     logger.exception("Workbench generation failed")
-                job.error = str(error) if isinstance(error, ValueError) else "Prompt generation failed; see server logs."
+                operation = "Audio analysis" if job.analysis_workbench else "Prompt generation"
+                job.error = str(error) if isinstance(error, ValueError) else f"{operation} failed; see server logs."
         finally:
             if job.generation:
                 job.generation.finish()
@@ -651,6 +708,7 @@ class Workbench:
                 job.director = job.writer = job.resources = job.settings = job.motion_source = job.previous_prompt = job.queue_finished = (
                     None
                 )
+                job.audio = None
                 job.motion = []
                 job.graph, job.context_graph, job.roots, job.selection, job.options = {}, {}, {}, {}, {}
             job.finished_at = time.monotonic()

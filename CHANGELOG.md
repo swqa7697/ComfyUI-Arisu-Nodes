@@ -12,13 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use saved profiles for Chat Completions APIs or local ComfyUI models to draft prompts in Prompt Workbench and to plan films or revise segments in Director Workbench. Set reasoning effort for supported API models and test each connection with its saved token budget. Director Workbench matches attached images and video stills to their original library assets when a model cites an attachment ID. Follow API replies and provider reasoning in Activity. Both Workbenches accept API streams up to 64 MiB and continue receiving the answer after the reasoning preview fills up. Incoming stream data resets the profile timeout within the 60-minute generation limit.
 - Choose separate agents, models and reasoning settings for the director and writer in Director Workbench. Combine API profiles, local models, Codex and Grok Build, or use one model with different reasoning effort for each role. Compact controls in Film Setup leave more room for Film Requirements. Manage shared profiles from Settings at the bottom left.
 - Review the destination, guides and their linked documents, selected frames, estimated cost and call limit before API or local generation. Approve segment writing after planning or revision, including when switching providers. Workbench applies each API profile’s rates to its own reported usage.
+- Use **Analyze audio** independently of writing in either Workbench. Approve clip uploads, review voice qualities and speaking style including language, dialect and accent, and save editable results alongside speaker notes in the workflow. Writing reuses matching results by default without uploading audio. Choose which details of the sample’s performance to include in each draft.
 - Choose a custom director independently of the film and segment writers. Add guides under `user/__arisu_nodes/skills/director/` and `user/__arisu_nodes/skills/writing/`. Existing custom writers remain available.
 
 ### Changed
 
 - Mark **After references** as the default for **Keyframe Picture Tags** in Director Workbench’s Film Setup.
 - Run Codex and Grok film planning and revision in separate Docker tasks for the director and each assigned writer. Retry a failed step without repeating completed work. Use **Update CLI** for each installed provider.
-- Have the bundled writers analyze references and plan shots in Prompt Workbench or follow an assigned segment in Director Workbench. Check each draft's required fields, media tags and 7,000-character limit before accepting it.
+- Have the bundled writers analyze references and plan shots in Prompt Workbench or follow an assigned segment in Director Workbench. Use a character note to keep a reference voice while changing the dialogue and performance. Check each draft's required fields, media tags and 7,000-character limit before accepting it.
 
 ## [1.5.0] - 2026-12-15
 

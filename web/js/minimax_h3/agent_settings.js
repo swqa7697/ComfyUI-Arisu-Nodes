@@ -125,9 +125,10 @@ export function openAgentSettings(selected = 'codex', parent = document.body, ch
   const content = el('div', { className: 'content' });
   const error = el('p', { className: 'error', role: 'status', ariaLive: 'polite' });
   const activity = createActivity();
-  const categories = ['codex', 'grok', 'api', 'native'];
+  const categories = ['codex', 'grok', 'api', 'native', 'audio'];
+  const chooseAudio = selected === 'audio';
   if (!categories.includes(selected)) selected = 'api';
-  const direct = () => selected === 'api' || selected === 'native';
+  const direct = () => selected === 'api' || selected === 'native' || selected === 'audio';
   const infoLine = el('p');
   const area = el('div');
   let latest;
@@ -142,7 +143,7 @@ export function openAgentSettings(selected = 'codex', parent = document.body, ch
     const button = el('button', {
       id: `arisu-tab-${agent}`,
       role: 'tab',
-      textContent: ['Codex', 'Grok Build', 'API Profiles', 'Local Models'][index],
+      textContent: ['Codex', 'Grok Build', 'API Profiles', 'Local Models', 'Audio Analysis'][index],
       onclick: () => select(agent),
       onkeydown: (event) => {
         const next =
@@ -204,6 +205,7 @@ export function openAgentSettings(selected = 'codex', parent = document.body, ch
         },
         choose:
           choose &&
+          chooseAudio === (category === 'audio') &&
           ((kind, id) => {
             dialog.close();
             choose(kind, id, latest);
@@ -444,7 +446,10 @@ export function agentPicker(status, kind, id, selectAgent, { inheritLabel, inher
     label: key === 'codex' ? 'Codex' : 'Grok Build',
     ready: !!status?.docker && !!status.agents?.[key]?.ready,
   }));
-  for (const row of status?.profiles ?? []) choices.push({ ...row, label: (row.kind === 'api' ? 'API · ' : 'Local · ') + row.label });
+  for (const row of status?.profiles ?? []) {
+    if (row.kind === 'api' || row.kind === 'native')
+      choices.push({ ...row, label: (row.kind === 'api' ? 'API · ' : 'Local · ') + row.label });
+  }
   const current = choices.find((item) => item.kind === kind && item.id === id) ?? {
     kind,
     id,

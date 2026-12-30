@@ -172,11 +172,15 @@ def _text(content: Any) -> str:
     return ""
 
 
-def activity(event: Dict[str, Any], provider: str = "") -> str:
+def activity(event: Dict[str, Any], provider: str = "", *, private_tools: bool = False) -> str:
     """Encode one provider event as a single physical line with explicit text boundaries."""
     entries: List[Dict[str, str]] = []
 
     def add(kind: str, text: Any, identifier: str = "", details: str = ""):
+        # Grok can wrap or batch MCP results without naming the tool. Keep
+        # boundaries and IDs, but withhold all tool payloads in a voice task.
+        if private_tools and kind == "tool":
+            details = ""
         entries.append({"id": provider + ":" + identifier if identifier else "", "kind": kind, "text": str(text), "details": details})
 
     kind = event.get("type", "progress")
@@ -244,7 +248,8 @@ def activity(event: Dict[str, Any], provider: str = "") -> str:
 class ActivityStream:
     """Render bounded partial text snapshots with the completed message's stable IDs."""
 
-    def __init__(self):
+    def __init__(self, *, private_tools: bool = False):
+        self.private_tools = private_tools
         self.message = ""
         self.completed_message = ""
         self.dirty: Set[int] = set()
@@ -260,7 +265,7 @@ class ActivityStream:
                 # the ID already used by the partial display, not the per-line UUID.
                 event = {**event, "message": {**event["message"], "id": self.completed_message}}
                 self.completed_message = ""
-            return activity(event, provider)
+            return activity(event, provider, private_tools=self.private_tools)
         partial = event["event"]
         kind = partial["type"]
         if kind == "message_start":

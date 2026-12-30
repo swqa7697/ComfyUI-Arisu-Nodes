@@ -224,6 +224,14 @@ def register_routes(server: Any, owner: Workbench):
 
     @routes.post("/arisu/workbench/generate")
     async def generate(request: web.Request) -> web.Response:
+        return await submit(request, analyze=False)
+
+    @routes.post("/arisu/workbench/analyze-audio")
+    async def analyze_audio(request: web.Request) -> web.Response:
+        return await submit(request, analyze=True)
+
+    async def submit(request: web.Request, *, analyze: bool) -> web.Response:
+        """Share owner-scoped admission and cleanup while keeping audio outside the graph and queue."""
         locked = False
         job = None
         reservation = None
@@ -234,6 +242,9 @@ def register_routes(server: Any, owner: Workbench):
             workflow = value.get("workflow")
             if not isinstance(node_id, str) or not isinstance(workflow, str) or not 1 <= len(workflow) <= 160:
                 raise ValueError("invalid workflow identity")
+            analysis_workbench = value.get("workbench") if analyze else ""
+            if analyze and (analysis_workbench not in ("prompt", "director") or not 1 <= len(node_id) <= 256 or "sources" not in value):
+                raise ValueError("Select a Workbench and independent audio sources.")
             options = value.get("options")
             if not isinstance(options, dict):
                 raise TypeError("Invalid Workbench options.")
@@ -241,41 +252,54 @@ def register_routes(server: Any, owner: Workbench):
             if role_options and "director" not in value:
                 raise ValueError("Role options require Director Workbench.")
             direct = options.get("agent") in ("native", "api")
-            owned_submission = direct or role_options or "owner" in value or "submission_id" in value
+            owned_submission = (
+                analyze or direct or role_options or "audio_analysis" in options or "owner" in value or "submission_id" in value
+            )
             if owned_submission:
                 token, submission = value.get("owner"), value.get("submission_id")
                 if not all(isinstance(key, str) and re.fullmatch("[A-Za-z0-9_-]{24,160}", key) for key in (token, submission)):
                     raise ValueError("Missing owner or submission ID.")
-                if set(value) - {"owner", "submission_id", "workflow", "client_id", "options", "director", "prompt", "node_id"}:
-                    raise ValueError("Unexpected generation field.")
+                fields = {"workbench", "sources"} if analyze else {"director", "prompt"}
+                if set(value) - {"owner", "submission_id", "workflow", "client_id", "options", "node_id", *fields}:
+                    raise ValueError("Unexpected Workbench submission field.")
                 await submissions.acquire()
                 locked = True
                 with owner.lock:
                     for existing in owner.jobs.values():
                         if existing.owner_token == token and existing.submission_id == submission:
-                            if existing.node_id != node_id or existing.workflow != workflow:
-                                raise AgentBusy("Submission belongs to another workflow.")
+                            if (
+                                existing.node_id != node_id
+                                or existing.workflow != workflow
+                                or existing.analysis_workbench != analysis_workbench
+                            ):
+                                raise AgentBusy("Submission belongs to another workflow or operation.")
                             return web.json_response({"id": existing.id, "prompt_id": existing.prompt_id}, status=202)
-            director = None
-            if "director" in value:
-                if not owned_submission:
-                    # Older CLI clients also submitted unrelated single-clip settings.
-                    options = {"agent": options.get("agent", "codex")}
-                skills = await asyncio.to_thread(skill_catalog, owner.directory)
-                director = await asyncio.to_thread(DirectorTask.capture, value["director"], value.get("prompt"), node_id, skills)
-                graph = {}
+            roots = image_roots(folder_paths.get_input_directory(), folder_paths.get_output_directory())
+            if analyze:
+                task = asyncio.to_thread(owner.create_audio, node_id, workflow, analysis_workbench, options, value["sources"], roots)
             else:
-                options = workbench_options(options)
-                graph = preparation_graph(value.get("prompt"), node_id, options["motion_enabled"])
-            reservation = asyncio.create_task(asyncio.to_thread(owner.create, node_id, workflow, options, graph, director))
+                director = None
+                if "director" in value:
+                    if not owned_submission:
+                        # Older CLI clients also submitted unrelated single-clip settings.
+                        options = {"agent": options.get("agent", "codex")}
+                    skills = await asyncio.to_thread(skill_catalog, owner.directory)
+                    director = await asyncio.to_thread(DirectorTask.capture, value["director"], value.get("prompt"), node_id, skills)
+                    graph = {}
+                else:
+                    options = workbench_options(options)
+                    graph = preparation_graph(value.get("prompt"), node_id, options["motion_enabled"])
+                task = asyncio.to_thread(owner.create, node_id, workflow, options, graph, director)
+            reservation = asyncio.create_task(task)
             job = await asyncio.shield(reservation)
             if owned_submission:
                 job.owner_token, job.submission_id = token, submission
-            job.cpu_context = True
-            job.context_graph = graph
-            job.roots = image_roots(folder_paths.get_input_directory(), folder_paths.get_output_directory())
+            if not analyze:
+                job.cpu_context = True
+                job.context_graph = graph
+                job.roots = roots
             prompt_id = None
-            if not director and "context_latent" in graph[node_id]["inputs"]:
+            if not analyze and not director and "context_latent" in graph[node_id]["inputs"]:
                 motion = workbench_execution.private_graph(node_id, preparation=graph[node_id]["inputs"])
                 motion_graph = preparation_graph({**graph, **motion}, node_id)
                 job.graph = motion_graph
@@ -325,6 +349,8 @@ def register_routes(server: Any, owner: Workbench):
         except AgentBusy as error:
             return web.json_response({"error": str(error)}, status=409)
         except web.HTTPRequestEntityTooLarge:
+            if analyze:
+                return web.json_response({"error": "The audio selection exceeds 1 MiB. Shorten notes or select fewer sources."}, status=413)
             return web.json_response(
                 {"error": "The generation request exceeds the 1 MiB input budget. Shorten the film, notes, or asset library."}, status=413
             )
@@ -337,8 +363,9 @@ def register_routes(server: Any, owner: Workbench):
                 spawn(owner.execute, job)
             if isinstance(error, (ValueError, TypeError, KeyError)):
                 return web.json_response({"error": str(error)}, status=400)
-            logger.exception("Workbench generation request failed")
-            return web.json_response({"error": "Unable to prepare prompt generation."}, status=500)
+            logger.exception("Workbench submission failed")
+            operation = "audio analysis" if analyze else "prompt generation"
+            return web.json_response({"error": f"Unable to prepare {operation}."}, status=500)
 
         finally:
             if locked:
@@ -357,7 +384,27 @@ def register_routes(server: Any, owner: Workbench):
         except (OSError, ValueError):
             raise web.HTTPNotFound() from None
 
-    @routes.post("/arisu/workbench/jobs/{identifier}/{decision:approve|retry}")
+    @routes.post("/arisu/workbench/clear-audio-cache")
+    async def clear_audio(request: web.Request) -> web.Response:
+        try:
+            value = await body(request)
+            token = request.headers.get("X-Arisu-Owner", "")
+            if set(value) != {"workflow", "node_id"} or not re.fullmatch("[A-Za-z0-9_-]{24,160}", token):
+                raise ValueError
+            workflow, node = value["workflow"], value["node_id"]
+            if not isinstance(workflow, str) or not isinstance(node, str):
+                raise TypeError
+            with owner.lock:
+                for job in owner.jobs.values():
+                    if (audio := job.audio) and (job.workflow, job.node_id, job.owner_token) == (workflow, node, token):
+                        audio.cache_results = False
+                for director in (True, False):
+                    owner.voices.clear(session=(workflow, node, token, director))
+            return web.json_response({"cleared": True}, headers={"Cache-Control": "no-store"})
+        except (TypeError, ValueError):
+            return web.json_response({"error": "Invalid audio cache request."}, status=400)
+
+    @routes.post("/arisu/workbench/jobs/{identifier}/{decision:approve|retry|review-audio|check-audio}")
     async def decide(request: web.Request) -> web.Response:
         try:
             job = owned(request, request.match_info["identifier"])
@@ -366,12 +413,18 @@ def register_routes(server: Any, owner: Workbench):
         except ValueError:
             raise web.HTTPNotFound() from None
         try:
-            await asyncio.to_thread(job.generation.decide, request.match_info["decision"], await body(request))
-            return web.json_response({"accepted": True})
+            action = request.match_info["decision"]
+            value = await body(request)
+            if action in ("review-audio", "check-audio"):
+                result = await asyncio.to_thread(job.generation.review_audio, action, value)
+            else:
+                await asyncio.to_thread(job.generation.decide, action, value)
+                result = {"accepted": True}
+            return web.json_response(result, headers={"Cache-Control": "no-store"})
         except AgentBusy as error:
             return web.json_response({"error": str(error)}, status=409)
         except (TypeError, ValueError, OSError):
-            return web.json_response({"error": "Invalid review or call limit."}, status=400)
+            return web.json_response({"error": "Invalid review, voice description or call limit."}, status=400)
 
     @routes.get("/arisu/workbench/jobs/{identifier}")
     async def job_status(request: web.Request) -> web.Response:

@@ -180,7 +180,7 @@ def save_workbench_preferences(directory: Path, updates: Dict[str, Any], *, expe
         for agent, preferences in updates.items():
             if preferences:
                 for key, value in preferences.items():
-                    if key == "profiles" and agent in ("api", "native"):
+                    if key == "profiles" and agent in ("api", "native", "audio"):
                         if expected_profiles is None or current.get("workbench", {}).get(agent, {}).get(key, {}) != expected_profiles:
                             raise ValueError("Profiles changed while saving. Refresh Settings.")
                         for identifier, profile in value.items():

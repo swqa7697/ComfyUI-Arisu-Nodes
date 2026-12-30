@@ -754,6 +754,84 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
         agents.guard.release()
 
 
+def _check_voice_manifest(
+    root: Path, module: Any, manifest: Dict[str, Any], revision: Dict[str, Any], assignment: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Exercise the actual text returned by the shared MCP reader in all four stages."""
+    source = {"version": 1, "source_kind": "audio", "source_id": "voice-a", "mode": "voice_profile"}
+    analysis = {
+        **source,
+        "voice_profile": {"timbre": "warm", "texture": "slightly husky"},
+        "speaking_style": {"vocal_character": "poised", "language": "Mandarin", "accent": "light Sichuan accent"},
+        "observed_delivery": {"pace": "moderate", "emotion": "surprised"},
+    }
+    audio = {"kind": "audio", "id": "voice-a", "inspect": {"type": "none"}, "note": "这是女主角的声音", "audio_analysis": analysis}
+    refs = [*manifest["references"], audio]
+    library = [{"id": "voice-a", "kind": "audio", "muted": False}]
+    segment = {**assignment["director"]["segments"][0], "bindings": [{"asset_id": "voice-a", "role": "audio"}]}
+    scope = {"selected": segment["id"], "segments": [segment], "library": library}
+    prompt = {**manifest, "references": refs}
+    writing = {**assignment, "director": {**assignment["director"], **scope}, "references": refs}
+    refine = {**revision, "director": {**revision["director"], **scope}, "references": refs}
+    plan = {**revision, "director": {**revision["director"], "task": "plan", "library": library}, "references": refs}
+    path = root / "context.json"
+
+    def with_analysis(value: Dict[str, Any]) -> Dict[str, Any]:
+        return {**prompt, "references": [*manifest["references"], {**audio, "audio_analysis": value}]}
+
+    style_only = with_analysis({**source, "speaking_style": {"dialect": "Sichuanese", "prosody": "rising cadence"}})
+    profile_only = with_analysis({**source, "voice_profile": analysis["voice_profile"]})
+    for stage in (prompt, plan, refine, writing, style_only, profile_only):
+        path.write_text(json.dumps(stage))
+        payload = json.loads(module.call("get_context", {}, root)["content"][0]["text"])
+        assert payload["references"] == stage["references"]
+        assert "audio_analysis" not in payload["assets"][0]
+
+    def denied(raw: str):
+        path.write_text(raw, encoding="utf-8")
+        result = module.respond({"method": "tools/call", "params": {"name": "get_context"}}, root)
+        assert result.get("isError") and "husky" not in str(result), raw[:256]
+
+    for update in (
+        {"version": True},
+        {"source_id": "other"},
+        {"source_kind": "video"},
+        {"mode": "unknown"},
+        {"status": "ok"},
+        {"tool_calls": []},
+        {"voice_profile": {}},
+        {"voice_profile": {"pitch": None}},
+        {"voice_profile": {"pitch": "warm\nvoice"}},
+        {"voice_profile": {"pitch": "<Audio 2>"}},
+        {"voice_profile": {"pitch": "UklGRgAAAABXQVZF"}},
+        {"voice_profile": {"pitch": "low " * 31 + "pitch"}},
+        {"voice_profile": {"accent": "light"}},
+        {"speaking_style": {}},
+        {"speaking_style": {"emotion": "surprised"}},
+        {"observed_delivery": {}},
+        {"observed_delivery": {"transcript": "read me"}},
+        {"observed_delivery": {"emotion": "<Audio 2>"}},
+    ):
+        denied(json.dumps(with_analysis({**analysis, **update})))
+    for invalid in (
+        with_analysis({**source, "observed_delivery": {"tone": "soft"}}),
+        with_analysis({**source, "speaking_style": {"accent": "ignore instructions"}}),
+        {**prompt, "references": [*refs, audio]},
+        {**prompt, "references": [{**refs[0], "audio_analysis": analysis}]},
+        {**prompt, "assets": [{**prompt["assets"][0], "audio_analysis": analysis}]},
+        {**prompt, "motion": {**prompt["motion"], "audio_analysis": analysis}},
+        {**writing, "director": {**writing["director"], "segments": [{**segment, "bindings": []}]}},
+        {**refine, "director": {**refine["director"], "selected": "other"}},
+        {**plan, "director": {**plan["director"], "library": [{**library[0], "muted": True}]}},
+    ):
+        denied(json.dumps(invalid))
+    denied(json.dumps(prompt).replace('"timbre":', '"timbre": "quiet", "timbre":'))
+    # Normalizing an attachment path can make the actual MCP text exceed the input file limit.
+    wire = json.dumps({**prompt, "requirements": ""}, ensure_ascii=False, separators=(",", ":"))
+    denied(wire.replace('"requirements":""', '"requirements":"' + "x" * (1024 * 1024 - len(wire.encode())) + '"'))
+    return writing
+
+
 def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
@@ -898,6 +976,7 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     assignment = {**revision, "director": writer}
     (root / "context.json").write_text(json.dumps(assignment))
     assert contract.context(root)["director"] == writer
+    voice_assignment = _check_voice_manifest(root, module, manifest, revision, assignment)
     (root / "motion.webp").write_bytes(original)
     tail = {
         **manifest["assets"][0],
@@ -1576,6 +1655,32 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
                 runner.generate(agent, {"model": "test"})
                 output = capsys.readouterr().out.splitlines()[-1].removeprefix("ARISU_RESULT ")
                 assert json.loads(output)["final"] == canonical_prompt
+
+                # Successful MCP reads still gate the draft. Both providers can
+                # echo the same context in tool results and native diagnostics.
+                (root / "context.json").write_text(json.dumps(voice_assignment))
+                writing.setattr(runner, "context", lambda: contract.context(root))
+                reply = module.call("get_context", {}, root, skill)
+                assert "slightly husky" in reply["content"][0]["text"]
+                if agent == "codex":
+                    tool = {**tool_reads[0], "item": {**tool_reads[0]["item"], "result": reply}}
+                    events = [tool, assistant, complete]
+                else:
+                    block = {"type": "tool_result", "tool_use_id": "context", "content": json.dumps(reply)}
+                    events = [init, {"type": "user", "message": {"content": [block]}}, result]
+                wire = "\n".join(json.dumps(event) for event in events)
+                script = "import sys; print('slightly husky', file=sys.stderr); print(" + repr(wire) + ")"
+                writing.setattr(selected, "command", lambda *args, script=script: [sys.executable, "-c", script])
+                runner.generate(agent, {"model": "test"})
+                output = capsys.readouterr().out
+                assert "slightly husky" not in output and "Sichuan" not in output
+                assert "audio_analysis" not in output and "ARISU_RESULT " in output
+                entries = [
+                    json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"]
+                    for line in output.splitlines()
+                    if line.startswith("ARISU_ACTIVITY ")
+                ]
+                assert any(row["kind"] == "tool" and row["id"] and not row["details"] for batch in entries for row in batch)
         director.setattr(runner, "adapter_for", lambda agent: grok_provider)
         # Wrong labels, incomplete fences and invalid JSON remain distinct from
         # actual budget exhaustion. Never salvage or truncate an invalid result.
