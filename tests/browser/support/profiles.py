@@ -153,9 +153,29 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     edit_segment(page, "Revise Prompt")
     expect(request_text).to_have_value(revision)
     expect(use_saved).to_be_checked()
+
+    # Hold the first job poll until Audio Analysis is open.
+    def open_audio_before_review(route: Route):
+        audio.click()
+        route.fallback()
+
+    page.route("**/arisu/workbench/jobs/synthetic", open_audio_before_review, times=1)
     refine.click()
+    review_inputs = director.get_by_role("button", name="Review inputs", include_hidden=True)
+    expect(review_inputs).to_have_count(1)
+    expect(service_picker).to_be_focused()
+    expect(dialog).to_have_count(0)
+    page.keyboard.press("Escape")
     preview = dialog.locator(".voice-preview")
     expect(preview).to_contain_text("warm")
+    screenshot(page, name, "audio-deferred-review")
+    # A review the user already dismissed must stay closed.
+    page.keyboard.press("Escape")
+    audio.click()
+    page.keyboard.press("Escape")
+    expect(audio).to_be_focused()
+    expect(dialog).to_have_count(0)
+    review_inputs.click()
     expect(preview).to_contain_text("poised")
     expect(preview).to_contain_text("Mandarin")
     expect(preview).to_contain_text("slightly husky")
