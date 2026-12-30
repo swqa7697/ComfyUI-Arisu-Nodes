@@ -6,7 +6,7 @@ Start from `requirements`, including exact words, actions, screen positions and 
 
 - Match one-based `attachment_index` in `assets[]` to each attached image. A keyframe names its `asset_id`. A Studio image points to `inspect.asset_ids[0]`. Respect the role and `note` of each source.
 - A video's `inspect.frames[]` gives chronological stills with timestamps relative to the selected clip. Infer movement from the samples. A video contributes a soundtrack only when `include_audio` is true. Use written direction for its sound.
-- Independent audio has `inspect.type` set to `none`. Read its `note` and optional `references[].audio_analysis` in the supplied context. A matching `source_id` associates the written traits with that reference's `id`. With no analysis, use the note and brief alone. There is no audio attachment to inspect.
+- Independent audio has `inspect.type` set to `none`. Use the brief and the reference's `note` to determine who speaks. Optional `references[].audio_analysis` describes how the sample sounds. Use only the traits supplied for a matching `source_id`. If the current analysis omits a trait, leave it out unless the brief or note requests it. There is no audio attachment to inspect.
 - When `motion.present` is true, the latest still in `motion.stills` establishes the visible opening. Use `motion.previous_prompt` if supplied for names, unfinished actions and sound direction. Use this clip's own timeline and labels. Otherwise start with the requested opening and bound keyframes.
 
 ## Match tags to the Hybrid inputs
