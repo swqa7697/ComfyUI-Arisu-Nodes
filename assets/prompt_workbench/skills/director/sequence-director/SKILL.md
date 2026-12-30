@@ -59,4 +59,10 @@ Plan the new lines and delivery for the action. Use supplied `observed_delivery`
 
 ## Check the design
 
-Verify coverage, unique IDs, adjacent states, timing and writer eligibility. Follow the host's schema for this task. Omit `prompt`, `uid` and `skill_locked`. Keep the design concise to leave room for the writers within `director.limits.max_result_utf8_bytes` and stay within `director.limits.max_segments`.
+Verify coverage, unique IDs, adjacent states, timing and writer eligibility. Follow the host's schema for this task. Omit `prompt`, `uid` and `skill_locked`.
+
+- For each segment, supply nonblank `intent`, `opening`, `closing` and `skill_reason` fields of at most 4,096 characters each. Explain the choice even when the user selected the writer.
+- For `plan`, supply nonblank `outline` and `continuity` fields of at most 32,768 characters each. Include 1 to `director.limits.max_segments` segments. Limit `coverage` to 128 distinct, nonblank requirements of at most 1,024 characters each. List at least one segment ID per requirement. Use only IDs from the plan and omit duplicates within each list.
+- For `refine`, limit `suggestions` to 16 entries. Each entry must contain nonblank text of at most 4,096 characters.
+
+Keep the design concise. Leave room for all assigned writers' prompts within `director.limits.max_result_utf8_bytes`.

@@ -11,7 +11,9 @@ Write one complete clip in English. Preserve exact dialogue, lyrics, visible tex
 
 **Prompt Workbench (`workbench` = `prompt`).** Plan the clip yourself. Interpret `requirements`, `trigger_words`, the canvas and the supplied media using `references/prompt.md`. Inspect the keyframes, reference images, chronological video stills and notes. Infer setting, blocking, motion and sound where the brief leaves room. Studio references can inform the three base fields. Omit Ref2VA subject definitions, Video tags and Audio tags.
 
-**Director Workbench (`director.task` = `write`).** Write only `director.segments[0]`. Its intent, opening, closing, timing, transition and ordered bindings are fixed. Cover `director.coverage` for this segment. Follow `director.film.brief`, the outline and continuity for the film's style and exact words. Match `director.previous.closing` and `director.previous.prompt` where relevant and stage the ending for `director.next_opening` when present. On revision, apply `director.request` to `director.original_prompt` within the revised design. Keep the result independently usable and within `director.limits.max_prompt_json_bytes` UTF-8 bytes after JSON escaping. Return only the finished H3 text.
+**Director Workbench (`director.task` = `write`).** Write only `director.segments[0]`. Its intent, opening, closing, timing, transition and ordered bindings are fixed. Cover `director.coverage` for this segment. Follow `director.film.brief`, the outline and continuity for the film's style and exact words. Match `director.previous.closing` and `director.previous.prompt` where relevant and stage the ending for `director.next_opening` when present. Keep the result independently usable and within `director.limits.max_prompt_json_bytes` UTF-8 bytes after JSON escaping. Return only the finished H3 text.
+
+**Director revision.** Apply `director.request` to `director.original_prompt` within the approved segment design. The revised design and request take precedence over conflicting details in the brief, outline, continuity, `director.coverage` and earlier prompts. Preserve unaffected details. If `director.coverage` still lists a line the request replaced, use only the new line.
 
 For Director media tags, copy the library ID exactly from `director.segments[0].bindings[].asset_id`. Match each non-motion attachment to its binding by `assets[].resource_id`. Never use `assets[].id` in media tags. Use motion stills only for continuity.
 
@@ -52,4 +54,4 @@ Use the full sampled `duration_seconds`, including any overlap. Every clip loses
 
     non_diegetic_music: N/A
 
-The optional `references/base-en.txt` contains more examples. Use the current assignment's timing and media labels throughout.
+The current assignment takes priority over the optional examples in `references/base-en.txt`. Use only the assigned media, labels and timing. Base voice traits on the request, notes and matching reviewed analysis. Never reconstruct a transcript from voice traits. Preserve the requested wording and punctuation exactly.
