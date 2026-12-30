@@ -6,6 +6,8 @@ In Prompt, use a masked opening only when `motion.present` is true. In Director,
 
 For a continuation, follow the closing direction and unfinished action. Use `motion.previous_prompt` when supplied in Prompt, or `director.previous` in Director. Keep names, wardrobe, props in hand, framing, camera movement, screen direction and speed consistent. Leave completed actions and dialogue in the previous clip.
 
+For new speech, follow the current brief, segment direction, notes and eligible voice traits. Never restore omitted voice traits or sample delivery from the previous prompt.
+
 When matching stills exist, inspect them in order. Their timestamps belong to the preceding clip. The latest still establishes how far the action progressed. If the plan called for opening a door but the hand is still reaching for the handle, continue the reach. With no footage, match the written closing to the assigned opening.
 
 ## Time the visible action and sound

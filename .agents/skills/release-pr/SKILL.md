@@ -62,6 +62,11 @@ jobs (Ubuntu, Python 3.10 and 3.13) and track the separate **ComfyUI lane** PR j
 Check current branch rules. The `release` label disables automatic Greptile review
 where the tracked configuration applies. Verify the actual exclusion and check
 CodeRabbit independently. Process existing feedback even when a review is skipped.
+Carry authorized [false positive discussions](../review-comments-fix/references/feedback.md#false-positive-discussion-loop)
+through reassessment and verify the outcome against the current release head.
+Run the [Greptile summary check](../topic-pr/references/loop.md#check-the-greptile-summary-after-resolution)
+after resolving Greptile false positives. Skip manual refreshes when review is
+excluded or a repair or release push is due.
 
 - Diagnose failed steps from the job logs. Reproduce and fix confirmed release
   CI failures on `dev`, preserving assertions and coverage. Use the

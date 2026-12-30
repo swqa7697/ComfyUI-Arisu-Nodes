@@ -207,8 +207,19 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     // The native close event runs later. A new revision can already be waiting.
     run.preview = null;
     updateRun(run);
-    if (waiting && !loading && run.node && run.owner === workflowOwner() && !document.querySelector?.('dialog[open]'))
-      reviewDelivery(run, cancelGeneration);
+    if (!waiting) return;
+
+    // Only defer a newly arrived review. Polls must not reopen one the user dismissed.
+    const { node, epoch } = run;
+    const { revision } = job.review;
+    function present() {
+      if (!node || loading || run.owner !== workflowOwner() || run.node !== node) return;
+      if (run.epoch !== epoch || run.review?.review.revision !== revision) return;
+      const editor = nodes.get(node)?.dialog;
+      if (editor?.open) editor.addEventListener('close', present, { once: true });
+      else if (!document.querySelector?.('dialog[open]')) reviewDelivery(run, cancelGeneration);
+    }
+    present();
   }
 
   async function reserve(route, submission) {

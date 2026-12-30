@@ -32,9 +32,9 @@ import {
   takeLocation,
 } from './director_render.js';
 import { applyDraft, openDirectorReview } from './director_review.js';
-import { DIRECTOR_STYLE } from './director_style.js';
 import { executionTarget } from './settings_broadcast.js';
 import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
+import { audioLauncher, installWorkbenchStyles, retainFocus } from './workbench_dialog.js';
 import { currentJob, generationTime, workbenchSessions } from './workbench_sessions.js';
 
 const TYPE = 'ArisuMiniMaxH3DirectorWorkbench';
@@ -639,6 +639,14 @@ function verifyVoice(doc, segment) {
   };
 }
 
+function analyzeAudio(node, selectedSegment) {
+  // Notes and clip overrides can change without rebuilding the editor.
+  const current = read(node);
+  const segment = selectedSegment && current.segments.find((s) => s.id === selectedSegment.id && s.uid === selectedSegment.uid);
+  if (selectedSegment && !segment) return;
+  return sessions.analyze(node, 'director', voiceSources(current, segment), verifyVoice(current, segment));
+}
+
 async function generate(ui, task) {
   const { state, node } = ui;
   const doc = read(node);
@@ -726,29 +734,6 @@ function launcher(ui, title) {
   return button;
 }
 
-// A render can follow a select change, a graph edit, or an asynchronous status update.
-// Keep the active control, caret and scroll when its part of the form still exists.
-function retainFocus(root) {
-  const active = document.activeElement;
-  if (!root.contains(active)) return () => {};
-  const asset = active.closest('[data-asset]')?.dataset.asset;
-  const key = (control) => control.dataset.focus ?? control.ariaLabel ?? control.textContent;
-  const selector = 'button,input,textarea,select,summary';
-  const matches = () =>
-    Array.from(root.querySelectorAll(selector)).filter(
-      (control) =>
-        control.tagName === active.tagName && key(control) === key(active) && control.closest('[data-asset]')?.dataset.asset === asset,
-    );
-  const index = matches().indexOf(active);
-  const start = active.selectionStart,
-    end = active.selectionEnd;
-  return () => {
-    const next = matches()[index];
-    next?.focus({ preventScroll: true });
-    if (start != null && next?.setSelectionRange) next.setSelectionRange(start, end);
-  };
-}
-
 function openEditor(ui, title, openerKey) {
   const { state, node } = ui;
   if (state.dialog?.open) return;
@@ -781,7 +766,7 @@ function openEditor(ui, title, openerKey) {
     const button = ui.button(name, () => {
       tab = name;
       body.scrollTop = 0;
-      state.refreshEditor(ui.read());
+      state.refreshEditor({ doc: ui.read() });
     });
     button.setAttribute('role', 'tab');
     button.id = `director-tab-${segmentId}-${index}`;
@@ -808,7 +793,7 @@ function openEditor(ui, title, openerKey) {
   closeOnBackdropClick(dialog);
   dialog.addEventListener('keydown', (event) => event.stopPropagation());
   state.dialog = dialog;
-  state.refreshEditor = (doc) => {
+  state.refreshEditor = ({ doc }) => {
     const seg = selected(doc);
     if (segmentEditor && (!seg || seg.id !== segmentId)) {
       dialog.close();
@@ -832,27 +817,26 @@ function openEditor(ui, title, openerKey) {
       browse.disabled = doc.assets.length >= 256;
     }
     const top = body.scrollTop;
-    const planOpen = planning && body.querySelector('details:not(.saved-voices)')?.open;
+    const planOpen = planning && body.querySelector('details')?.open;
     const revising = segmentEditor && tab === REVISION;
     const agents = planning || revising ? directorAgents(node, state) : null;
-    if (planning) body.replaceChildren(...filmView(ui, doc, agents));
+    if (planning) {
+      body.replaceChildren(...filmView(ui, doc, agents));
+      headActions.replaceChildren(...audioAnalysis(state, doc.assets).writingControls(), close);
+    }
     if (title === LIBRARY) body.replaceChildren(...libraryView(ui, doc));
     if (segmentEditor) {
       const view = { [PROMPT]: promptView, [DIRECTION]: directionView, [BINDINGS]: bindingsView, [REVISION]: revisionView }[tab];
       body.replaceChildren(...view(ui, doc, seg));
     }
     if (revising) body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
-    if (agents || title === LIBRARY) {
+    if (revising || title === LIBRARY) {
       const audio = audioAnalysis(state, voiceSources(doc, revising ? seg : null));
       const analyze = () => {
-        // Notes and clip overrides can change without rebuilding the editor.
-        const current = read(node);
-        const segment = revising ? current.segments.find((s) => s.id === seg.id && s.uid === seg.uid) : null;
-        if (revising && !segment) return;
         dialog.close();
-        return sessions.analyze(node, 'director', voiceSources(current, segment), verifyVoice(current, segment));
+        return analyzeAudio(node, revising ? seg : null);
       };
-      body.append(...audio.controls(() => render(node), analyze, { segmentOnly: revising, library: title === LIBRARY }));
+      body.append(...audio.controls(() => render(node), analyze, { segmentOnly: revising, showWriting: revising }));
     }
     if (agents) {
       const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
@@ -900,8 +884,7 @@ function openEditor(ui, title, openerKey) {
       );
     else foot.replaceChildren();
     foot.hidden = !planning && !segmentEditor;
-    const plan = body.querySelector('details:not(.saved-voices)');
-    if (planOpen && plan) plan.open = true;
+    if (planOpen && doc.outline) body.querySelector('details').open = true;
     body.scrollTop = top;
     restore();
   };
@@ -918,12 +901,11 @@ function openEditor(ui, title, openerKey) {
       state.body.querySelector('.timeline-head button');
     opener?.focus({ preventScroll: true });
   };
-  state.refreshEditor(ui.read());
+  state.refreshEditor({ doc: ui.read() });
   document.body.append(dialog);
   dialog.showModal();
-  ((browse && !browse.disabled ? browse : body.querySelector('input,textarea,button:enabled,select')) ?? close).focus({
-    preventScroll: true,
-  });
+  const first = browse && !browse.disabled ? browse : body.querySelector('input,textarea,button:enabled,select,summary');
+  (first ?? close).focus({ preventScroll: true });
 }
 
 function sequenceView(ui, doc, times) {
@@ -1063,6 +1045,16 @@ function render(node) {
   const library = launcher(ui, LIBRARY);
   library.ariaLabel = LIBRARY;
   library.append(text('span', String(doc.assets.length), 'count'));
+  const audio = audioAnalysis(state, doc.assets);
+  const editors = row([
+    launcher(ui, FILM),
+    library,
+    ...audioLauncher(state, audio, {
+      refresh: () => render(node),
+      analyze: () => analyzeAudio(node),
+      fallback: `[data-editor="${LIBRARY}"]`,
+    }),
+  ]);
   const agents = directorAgents(node, state);
   const message = state.message || ((run.running || run.hasOutput) && run.directorSubmission?.context);
   const feedback = el('div', { className: 'status', role: 'status' }, [
@@ -1074,10 +1066,7 @@ function render(node) {
   const reviewButton = ui.button('Review Draft', () => review(ui), !run.started && !run.running && !run.hasOutput);
   if (run.hasOutput) reviewButton.className = 'review';
   body.replaceChildren(
-    el('header', { className: 'film-head bar' }, [
-      el('div', {}, [text('h2', 'Film Overview'), meta(summary.join(' · '))]),
-      row([launcher(ui, FILM), library]),
-    ]),
+    el('header', { className: 'film-head bar' }, [el('div', {}, [text('h2', 'Film Overview'), meta(summary.join(' · '))]), editors]),
     el('div', { className: 'workspace' }, [timelinePane]),
     renderControls(ui, doc),
     el('footer', { className: 'bar' }, [
@@ -1101,7 +1090,7 @@ function render(node) {
   }
   state.selected = doc.selected;
   restore();
-  if (state.dialog?.open) state.refreshEditor(doc);
+  if (state.dialog?.open) state.refreshEditor({ doc, audio });
 }
 async function refresh(node) {
   const state = nodes.get(node);
@@ -1154,7 +1143,7 @@ app.registerExtension({
   name: 'Arisu.MiniMaxH3.DirectorWorkbench',
   init: installSelectionGuards,
   setup() {
-    document.head.append(el('style', { textContent: DIRECTOR_STYLE }));
+    installWorkbenchStyles();
     installDirectorQueue(sessions.views);
   },
   beforeRegisterNodeDef(nodeType, nodeData) {

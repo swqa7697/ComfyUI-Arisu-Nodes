@@ -15,12 +15,19 @@ from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE
 from src.arisu_nodes.minimax_h3.agent_activity import ApiActivity, Operations
 from src.arisu_nodes.minimax_h3.agent_backends import Profiles
 from tests.browser.support.director import edit_segment
-from tests.browser.support.harness import ARTIFACTS, DRAFT, WORKBENCH, FixtureServer, add_node, contained, screenshot
+from tests.browser.support.harness import ARTIFACTS, DRAFT, STUDIO, WORKBENCH, FixtureServer, add_node, contained, screenshot
 
 
 def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureServer, profiles: Profiles):
     """Analyze and save a clip on its own, then choose which traits to deliver for writing."""
     director = page.locator(".arisu-director")
+    setup = director.get_by_role("button", name="Film Setup", exact=True)
+    film = page.get_by_role("dialog", name="Film Setup")
+    audio = director.get_by_role("button", name="Audio Analysis", exact=True)
+    expect(audio).to_have_count(0)
+    setup.click()
+    height = film.evaluate("d => d.offsetHeight")
+    page.keyboard.press("Escape")
     library = director.get_by_role("button", name="Asset Library", exact=True)
     library.click()
     page.get_by_role("button", name="Browse assets", exact=True).click()
@@ -29,6 +36,7 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     note = page.get_by_label("Asset Notes", exact=True)
     note.fill("The heroine's voice.")
     page.keyboard.press("Escape")
+    expect(audio).to_be_in_viewport()
     edit_segment(page, "Assets & Skill")
     page.get_by_label("Segment Writing Skill").select_option("bundled:with-ref")
     page.get_by_label("Bind an asset", exact=True).select_option(label="sound.wav")
@@ -111,16 +119,63 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     expect(director.locator(".status")).to_contain_text("Audio review finished")
     assert len(server.generation_requests) == writing_jobs
     assert page.evaluate(film_json, film_id) == original
+
+    # Analysis opens directly from the node. Only the writing choice belongs in Film Setup.
+    expect(audio).to_be_in_viewport()
+    screenshot(page, name, "director-audio")
+    setup.click()
+    use_saved = page.get_by_label("Use saved analysis")
+    expect(use_saved).to_be_checked()
+    expect(service_picker).to_have_count(0)
+    assert film.evaluate("d => d.offsetHeight") == height
+    assert film.locator(".dialog-body").evaluate("body => body.scrollHeight <= body.clientHeight + 1")
+    screenshot(page, name, "film-audio")
+    use_saved.press("Space")
+    page.keyboard.press("Escape")
+    audio.press("Enter")
+    expect(film).to_have_count(0)
+    expect(service_picker).to_be_focused()
+    expect(page.locator(".saved-voices")).to_contain_text("slightly husky")
+    contained(page, "dialog.audio-analysis")
+    screenshot(page, name, "director-audio-results")
+    service_picker.select_option("")
+    expect(service_picker).to_be_focused()
+    expect(page.get_by_role("button", name="Review saved analysis")).to_be_enabled()
+    page.keyboard.press("Escape")
+    expect(audio).to_be_focused()
+    setup.click()
+    expect(use_saved).not_to_be_checked()
+    use_saved.check()
+    page.keyboard.press("Escape")
     director.get_by_role("button", name="Review Draft").click()
     expect(page.locator(".arisu-film-review .prompts")).to_contain_text(prior)
     page.keyboard.press("Escape")
     edit_segment(page, "Revise Prompt")
     expect(request_text).to_have_value(revision)
-    use_saved = page.get_by_label("Use saved analysis")
     expect(use_saved).to_be_checked()
+
+    # Hold the first job poll until Audio Analysis is open.
+    def open_audio_before_review(route: Route):
+        audio.click()
+        route.fallback()
+
+    page.route("**/arisu/workbench/jobs/synthetic", open_audio_before_review, times=1)
     refine.click()
+    review_inputs = director.get_by_role("button", name="Review inputs", include_hidden=True)
+    expect(review_inputs).to_have_count(1)
+    expect(service_picker).to_be_focused()
+    expect(dialog).to_have_count(0)
+    page.keyboard.press("Escape")
     preview = dialog.locator(".voice-preview")
     expect(preview).to_contain_text("warm")
+    screenshot(page, name, "audio-deferred-review")
+    # A review the user already dismissed must stay closed.
+    page.keyboard.press("Escape")
+    audio.click()
+    page.keyboard.press("Escape")
+    expect(audio).to_be_focused()
+    expect(dialog).to_have_count(0)
+    review_inputs.click()
     expect(preview).to_contain_text("poised")
     expect(preview).to_contain_text("Mandarin")
     expect(preview).to_contain_text("slightly husky")
@@ -218,6 +273,54 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     library.click()
     expect(note).to_have_value("The heroine's voice.")
     page.keyboard.press("Escape")
+
+    # A Prompt node uses the same dialog with its own Studio clip and workflow records.
+    studio_id = add_node(page, STUDIO, clear=False)
+    page.get_by_role("button", name="Browse References…").click()
+    page.locator("dialog[open] .arisu-browser-file").filter(has_text="sound.wav").click()
+    page.locator("dialog.arisu-clip").get_by_role("button", name="Apply", exact=True).click()
+    prompt_id = add_node(page, WORKBENCH, clear=False)
+    panel = page.locator(".arisu-workbench")
+    launcher = panel.get_by_role("button", name="Audio Analysis", exact=True)
+    expect(launcher).to_have_count(0)
+    page.evaluate(
+        """([studioId, promptId, result]) => {
+            const graph = window.comfyAPI.app.app.graph, prompt = graph.getNodeById(promptId), studio = graph.getNodeById(studioId);
+            const resources = studio.widgets.find(w => w.name === 'resources_json');
+            prompt.properties.arisuVoiceProfiles = [{...result, id: JSON.parse(resources.value).references[0].id}];
+            studio.connect(0, prompt, prompt.inputs.findIndex(input => input.name === 'resources'));
+        }""",
+        [studio_id, prompt_id, result],
+    )
+    expect(launcher).to_be_in_viewport()
+    prompt_note = panel.get_by_label("Notes for sound.wav")
+    prompt_note.fill("A different speaker note.")
+    reuse = panel.get_by_label("Use saved analysis")
+    expect(reuse).to_be_checked()
+    expect(service_picker).to_have_count(0)
+    reuse.press("Space")
+    launcher.press("Enter")
+    expect(service_picker).to_be_focused()
+    expect(saved_panel).to_contain_text("slightly husky")
+    contained(page, "dialog.audio-analysis")
+    screenshot(page, name, "prompt-audio-results")
+    page.keyboard.press("Escape")
+    expect(launcher).to_be_focused()
+    expect(reuse).not_to_be_checked()
+    reuse.press("Space")
+    fields = panel.locator(".generation-fields")
+    dimensions = "e => [e.clientHeight, e.scrollHeight]"
+    with_result = fields.evaluate(dimensions)
+    assert with_result[0] == with_result[1]
+    screenshot(page, name, "prompt-audio")
+    launcher.click()
+    saved_panel.get_by_role("button", name="Remove saved analysis").click()
+    expect(service_picker).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(reuse).to_have_count(0)
+    assert fields.evaluate(dimensions) == with_result
+    expect(prompt_note).to_have_value("A different speaker note.")
+    assert not page.evaluate(saved_voices, prompt_id)
 
 
 def inspect_profiles(page: Page, server: FixtureServer, name: str):

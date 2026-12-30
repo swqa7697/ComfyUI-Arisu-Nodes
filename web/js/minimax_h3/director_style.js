@@ -26,6 +26,8 @@ export const DIRECTOR_STYLE = `
 .arisu-director .film-head{padding:13px 14px;border-bottom:1px solid var(--edge);background:var(--panel)}
 .arisu-director .film-head>div:first-child{flex:1 1 210px}
 .arisu-director .film-head .meta{overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;margin-top:3px;font-variant-numeric:tabular-nums}
+:is(.arisu-director,.arisu-workbench) .audio-launcher{display:inline-flex;align-items:center;gap:6px;padding-block:4px}
+:is(.arisu-director,.arisu-workbench) .audio-launcher svg{width:17px;height:17px;color:var(--arisu-audio)}
 .arisu-director .workspace{min-height:0;flex:1;display:flex}
 .arisu-director .timeline{position:relative;padding:16px;overflow:auto;scrollbar-width:thin;width:100%}
 .arisu-director .count{margin-inline-start:6px;color:var(--accent);font-variant-numeric:tabular-nums}
@@ -140,6 +142,13 @@ dialog.arisu-director-dialog[open]{display:flex;flex-direction:column}
 .arisu-director-dialog.segment-dialog .dialog-body:has(.revision-request){gap:10px;padding-block:14px}
 .arisu-director-dialog .role-options{grid-template-columns:repeat(auto-fit,minmax(min(166px,100%),1fr))}
 dialog.arisu-director-dialog.film-setup{width:min(980px,calc(100vw - 24px))}
+.arisu-director-dialog.film-setup>.dialog-head label{font-size:12px;margin-inline-end:6px}
+.arisu-director-dialog:is(.film-setup,.audio-analysis) label.actions{cursor:pointer}
+.arisu-director-dialog:is(.film-setup,.audio-analysis) input[type=checkbox]{accent-color:var(--arisu-audio);width:15px;height:15px;margin:0}
+.arisu-director-dialog.audio-analysis .voice-settings{gap:10px}
+.arisu-director-dialog.audio-analysis summary{font-weight:550;padding-block:3px}
+.arisu-director-dialog.audio-analysis .saved-voices>.hint{margin-block:4px}
+.arisu-director-dialog.audio-analysis .saved-voices>.field{margin-top:8px}
 .arisu-director-dialog .film-requirements{align-self:stretch;grid-template-rows:auto 1fr}
 .arisu-director-dialog .film-requirements>span,.arisu-director-dialog .film-role>.field:first-child>span{font-size:13px;font-weight:650;color:var(--fg-color,#eee)}
 .arisu-director-dialog.film-setup>.dialog-foot>.meta{flex:1 1 150px}
