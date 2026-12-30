@@ -226,11 +226,18 @@ function writingReview(run, job, dialog, time) {
   return { limit, budget, materials };
 }
 
+export function reviewTitle(job) {
+  if (job.review.stage === 'audio_result') return 'Review analysis';
+  if (job.review.stage === 'audio') return 'Review audio';
+  if (job.state === 'retry_available') return 'Review retry';
+  return job.state === 'awaiting_revised_approval' ? 'Review changes' : 'Review inputs';
+}
+
 export function reviewDelivery(run, cancel, scrollTop = 0) {
   const job = run.review;
   if (
     !job ||
-    run.preview ||
+    run.preview?.open ||
     run.cancelling ||
     run.disposed ||
     run.accepted === job.review.revision ||
@@ -240,28 +247,23 @@ export function reviewDelivery(run, cancel, scrollTop = 0) {
   const { review } = job;
   const retry = job.state === 'retry_available';
   const uploading = review.stage === 'audio';
+  const results = review.stage === 'audio_result';
   const local = run.backend === 'native';
   const cli = usesCLI(run.backend);
-  const heading = uploading
-    ? 'Review audio'
-    : retry
-      ? 'Review retry'
-      : job.state === 'awaiting_revised_approval'
-        ? 'Review changes'
-        : 'Review inputs';
+  const heading = reviewTitle(job);
   const epoch = run.epoch;
   const dialog = el('dialog', { className: 'arisu-agents delivery', ariaLabel: heading });
   run.preview = dialog;
   const error = el('p', { role: 'alert', className: 'warning review-error' });
   const time = el('p');
-  const approve = el('button', { textContent: retry ? 'Approve retry' : 'Approve and generate', className: 'primary' });
+  const approve = el('button', { textContent: results ? 'Done' : retry ? 'Approve retry' : 'Approve and generate', className: 'primary' });
   const valid = () =>
     run.epoch === epoch && run.running && !run.disposed && !run.cancelling && run.review?.review.revision === review.revision;
   const live = () => valid() && dialog.open && run.preview === dialog && run.pendingRevision !== review.revision;
   const body = el('div', { className: 'review-body' });
   const upload = uploading ? uploadReview(review, retry, approve) : null;
-  const where = uploading ? 'Audio service' : cli ? 'Docker CLI' : local ? 'Local model' : 'Remote API';
-  const writing = upload ? null : writingReview(run, job, dialog, time);
+  const where = uploading || results ? 'Audio service' : cli ? 'Docker CLI' : local ? 'Local model' : 'Remote API';
+  const writing = upload || results ? null : writingReview(run, job, dialog, time);
   const limit = writing?.limit;
   const voices =
     !upload && review.audio
@@ -287,18 +289,17 @@ export function reviewDelivery(run, cancel, scrollTop = 0) {
         })
       : null;
   approve.onclick = async () => {
-    if (approve.disabled || !live() || (!upload && !limit.reportValidity())) return;
+    if (approve.disabled || !live() || (limit && !limit.reportValidity())) return;
     run.pendingRevision = review.revision;
     const fields = (upload ?? voices)?.element;
     if (fields) fields.disabled = true;
     approve.disabled = true;
     error.textContent = '';
     try {
-      await workbenchRequest(
-        `/jobs/${run.job}/${retry ? 'retry' : 'approve'}`,
-        { revision: review.revision, ...(upload ? { audio_ids: upload.ids() } : { maximum_calls: Number(limit.value) }) },
-        run.authorization,
-      );
+      const decision = { revision: review.revision };
+      if (upload) decision.audio_ids = upload.ids();
+      if (limit) decision.maximum_calls = Number(limit.value);
+      await workbenchRequest(`/jobs/${run.job}/${retry ? 'retry' : 'approve'}`, decision, run.authorization);
       if (valid()) {
         run.accepted = review.revision;
         if (run.reviewButton) run.reviewButton.disabled = true;
@@ -315,16 +316,24 @@ export function reviewDelivery(run, cancel, scrollTop = 0) {
   };
   body.append(
     el('section', {}, [
-      text('h3', `${where} · ${review.model}`),
-      text('p', review.destination, 'location'),
-      text('p', upload ? stages.audio : phase(job) || stages[review.stage]),
+      text('h3', results && !review.model ? 'Saved analysis' : `${where} · ${review.model}`),
+      text('p', review.destination ?? '', 'location'),
+      text(
+        'p',
+        results
+          ? 'Save each result you want to keep in the workflow. Done ends this review without starting a writing job.'
+          : upload
+            ? stages.audio
+            : phase(job) || stages[review.stage],
+      ),
       ...(!upload && job.audio && cli ? [text('p', 'The CLI provider receives the reviewed text.')] : []),
       ...(review.effort ? [text('p', `${local ? 'Thinking' : 'Reasoning effort'} · ${review.effort}`)] : []),
       text('p', review.reason || job.error || '', 'warning'),
     ]),
-    ...(upload
-      ? [upload.element, text('p', usageSummary(job, run.backend)), time]
-      : [writing.budget, ...(voices ? [voices.element] : []), writing.materials]),
+    ...(writing ? [writing.budget] : [text('p', usageSummary(job, run.backend)), time]),
+    ...(upload ? [upload.element] : []),
+    ...(voices ? [voices.element] : []),
+    ...(writing ? [writing.materials] : []),
   );
   dialog.append(
     el('style', { textContent: STYLE + VOICE_STYLE }),
@@ -332,7 +341,8 @@ export function reviewDelivery(run, cancel, scrollTop = 0) {
     body,
     el('footer', {}, [
       error,
-      upload ? upload.estimate : el('label', {}, [text('span', limit.ariaLabel), limit]),
+      ...(upload ? [upload.estimate] : []),
+      ...(limit ? [el('label', {}, [text('span', limit.ariaLabel), limit])] : []),
       el('button', { textContent: 'Cancel job', onclick: () => cancel(run) }),
       ...(voices ? [voices.update] : []),
       approve,
@@ -345,8 +355,10 @@ export function reviewDelivery(run, cancel, scrollTop = 0) {
   dialog.addEventListener('keydown', (event) => event.stopPropagation());
   closeOnBackdropClick(dialog);
   dialog.onclose = () => {
-    if (run.preview === dialog) run.preview = null;
     dialog.remove();
+    // A keyboard shortcut can reopen the review before this close event is delivered.
+    if (run.preview !== dialog) return;
+    run.preview = null;
     if (valid() && run.accepted !== review.revision) run.reviewButton?.focus();
   };
   document.body.append(dialog);

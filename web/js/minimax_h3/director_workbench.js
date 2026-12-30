@@ -35,7 +35,7 @@ import { applyDraft, openDirectorReview } from './director_review.js';
 import { DIRECTOR_STYLE } from './director_style.js';
 import { executionTarget } from './settings_broadcast.js';
 import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
-import { generationTime, workbenchSessions } from './workbench_sessions.js';
+import { currentJob, generationTime, workbenchSessions } from './workbench_sessions.js';
 
 const TYPE = 'ArisuMiniMaxH3DirectorWorkbench';
 const nodes = new WeakMap();
@@ -615,8 +615,28 @@ async function startRender(ui, remaining) {
 
 function voiceSources(doc, segment) {
   if (!segment) return doc.assets;
-  const bound = new Set(segment.bindings.filter((binding) => binding.role === 'audio').map((binding) => binding.asset_id));
-  return doc.assets.filter((asset) => bound.has(asset.id));
+  const bound = new Map(segment.bindings.filter((binding) => binding.role === 'audio').map((binding) => [binding.asset_id, binding]));
+  return doc.assets
+    .filter((asset) => bound.has(asset.id))
+    .map((asset) => ({
+      ...asset,
+      clip: bound.get(asset.id).clip ?? asset.clip,
+    }));
+}
+
+function verifyVoice(doc, segment) {
+  return (current, item) => {
+    const next = read(current);
+    checkVoiceSource(
+      doc.assets.find((row) => row.id === item.id),
+      next.assets.find((row) => row.id === item.id),
+    );
+    if (!segment) return;
+    const currentSegment = next.segments.find((s) => s.id === segment.id && s.uid === segment.uid);
+    const bound = (seg) => seg?.bindings.find((binding) => binding.asset_id === item.id && binding.role === 'audio');
+    if (!bound(currentSegment) || JSON.stringify(bound(currentSegment)) !== JSON.stringify(bound(segment)))
+      throw new Error('The segment binding changed. Reopen the review.');
+  };
 }
 
 async function generate(ui, task) {
@@ -634,19 +654,7 @@ async function generate(ui, task) {
       const submitted = refine ? { request: draft.request, previousSegment, uid: doc.segments[index].uid } : { brief: doc.film.brief };
       submitted.assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
       run.directorSubmission = submitted;
-      if (run.hasAudio)
-        run.verifyVoiceSource = (current, item) => {
-          const next = read(current);
-          const asset = next.assets.find((row) => row.id === item.id);
-          checkVoiceSource(submitted.assets.get(item.id), asset);
-          if (refine) {
-            const prior = doc.segments[index];
-            const segment = next.segments.find((s) => s.id === prior.id && s.uid === prior.uid);
-            const bound = (seg) => seg?.bindings.find((binding) => binding.asset_id === item.id && binding.role === 'audio');
-            if (!bound(segment) || JSON.stringify(bound(segment)) !== JSON.stringify(bound(prior)))
-              throw new Error('The segment binding changed. Generate again.');
-          }
-        };
+      if (run.hasAudio) run.verifyVoiceSource = verifyVoice(doc, refine ? doc.segments[index] : null);
       state.message = '';
       const target = executionTarget(node);
       if (!target) throw new Error('The Director is absent from this workflow.');
@@ -687,6 +695,7 @@ function review(ui) {
         const draft = JSON.parse(run.draft);
         change(run.node, (doc) => applyDraft(doc, draft, run.directorSubmission));
         if (draft.segments) nodes.get(run.node)?.revisions.clear();
+        if (!run.analysis?.running) run.analysis = null;
         run.status = ['Draft applied', run.usage].filter(Boolean).join(' · ');
         sessions.updateRun(run);
       } catch (e) {
@@ -832,16 +841,26 @@ function openEditor(ui, title, openerKey) {
       const view = { [PROMPT]: promptView, [DIRECTION]: directionView, [BINDINGS]: bindingsView, [REVISION]: revisionView }[tab];
       body.replaceChildren(...view(ui, doc, seg));
     }
-    if (agents) {
-      if (revising) body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
+    if (revising) body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
+    if (agents || title === LIBRARY) {
       const audio = audioAnalysis(state, voiceSources(doc, revising ? seg : null));
-      body.append(...audio.controls(() => render(node), revising));
+      const analyze = () => {
+        // Notes and clip overrides can change without rebuilding the editor.
+        const current = read(node);
+        const segment = revising ? current.segments.find((s) => s.id === seg.id && s.uid === seg.uid) : null;
+        if (revising && !segment) return;
+        dialog.close();
+        return sessions.analyze(node, 'director', voiceSources(current, segment), verifyVoice(current, segment));
+      };
+      body.append(...audio.controls(() => render(node), analyze, { segmentOnly: revising, library: title === LIBRARY }));
+    }
+    if (agents) {
       const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
       if (clearSegments) {
         const records = node.properties?.directorRenders;
         const hasWork =
           doc.segments.length ||
-          state.run?.running ||
+          currentJob(state.run)?.running ||
           state.run?.status ||
           state.revisions.size ||
           records?.pending ||
@@ -853,7 +872,7 @@ function openEditor(ui, title, openerKey) {
         meta(
           missingDirector
             ? 'Choose an available Director Skill in Film Setup.'
-            : agents.error || audio.error
+            : agents.error
               ? 'Check the agent settings.'
               : revising
                 ? 'Agent changes apply to the whole film.'
@@ -870,7 +889,7 @@ function openEditor(ui, title, openerKey) {
               dialog.close();
               return generate(ui, planning ? 'plan' : 'refine');
             },
-            missingDirector || !!agents.error || !!audio.error || state.run?.running,
+            missingDirector || !!agents.error || currentJob(state.run)?.running,
           ),
         ]),
       );
@@ -1030,8 +1049,9 @@ function render(node) {
   const restore = retainFocus(body);
   const listTop = body.querySelector('.timeline')?.scrollTop ?? 0;
   const timelinePane = sequenceView(ui, doc, times);
-  const status = label(run.status ?? '');
-  const elapsed = label(run.elapsedMs != null ? ` · ${generationTime(run)}` : '');
+  const job = currentJob(run);
+  const status = label(job.status ?? '');
+  const elapsed = label(job.elapsedMs != null ? ` · ${generationTime(job)}` : '');
   state.statusElement = status;
   state.timeElement = elapsed;
   const summary = [
@@ -1046,7 +1066,7 @@ function render(node) {
   const agents = directorAgents(node, state);
   const message = state.message || ((run.running || run.hasOutput) && run.directorSubmission?.context);
   const feedback = el('div', { className: 'status', role: 'status' }, [
-    ...(!run.status && !state.message ? [agents.error ? text('p', agents.error, 'update-required') : label(`${agents.label} ready`)] : []),
+    ...(!job.status && !state.message ? [agents.error ? text('p', agents.error, 'update-required') : label(`${agents.label} ready`)] : []),
     status,
     elapsed,
     ...(message ? [label(` ${message}`)] : []),
@@ -1063,8 +1083,10 @@ function render(node) {
     el('footer', { className: 'bar' }, [
       feedback,
       row([
-        ...(run.running ? [ui.button('Cancel generation', () => sessions.cancelGeneration(run), run.cancelling)] : []),
-        ...sessions.reviewButton(run),
+        ...(job.running
+          ? [ui.button(job === run ? 'Cancel generation' : 'Cancel analysis', () => sessions.cancelGeneration(job), job.cancelling)]
+          : []),
+        ...sessions.reviewButton(job),
         reviewButton,
       ]),
     ]),

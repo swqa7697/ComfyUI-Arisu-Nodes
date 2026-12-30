@@ -1341,20 +1341,45 @@ def writer_prompt(text: str, skill: str) -> str:
     return prompt
 
 
-def audio_options(value: Any) -> Dict[str, Any]:
-    """Accept saved voice results, an explicit analysis service, or both."""
-    if (
-        not isinstance(value, dict)
-        or value.get("mode") != "voice_profile"
-        or set(value) - {"mode", "selection_id", "revision", "saved", "reanalyze"}
-    ):
-        raise ValueError("Select Voice profile or omit audio analysis.")
+def audio_sources(value: Any) -> Tuple[Tuple[Resource, ...], Dict[str, str]]:
+    """Parse only explicitly selected, active, independent recordings and their notes."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 256:
+        raise ValueError("Select independent audio references.")
+    sources = []
+    notes = {}
+    for entry in value:
+        if not isinstance(entry, dict) or entry.get("kind") != "audio" or "muted" in entry:
+            raise ValueError("Select active standalone audio only.")
+        fields = dict(entry)
+        note = fields.pop("note", "")
+        if not isinstance(note, str) or len(note) > 4096 or "\x00" in note:
+            raise ValueError("Invalid audio note.")
+        try:
+            source = parse_resource({**fields, "muted": False})
+        except OverflowError:
+            raise ValueError("Invalid audio selection.") from None
+        if source.id in notes or "\x00" in source.id:
+            raise ValueError("Invalid or duplicate audio ID.")
+        sources.append(source)
+        notes[source.id] = note
+    return tuple(sources), notes
+
+
+def audio_options(value: Any, *, analyze: bool = False) -> Dict[str, Any]:
+    """Writing accepts workflow results only. Only standalone analysis may select a service."""
+    allowed = {"mode", "saved"}
+    if analyze:
+        allowed.update(("selection_id", "revision", "reanalyze"))
+    if not isinstance(value, dict) or value.get("mode") != "voice_profile" or set(value) - allowed:
+        raise ValueError("Invalid audio options. Use Analyze audio to request a new analysis.")
     saved = value.get("saved", [])
     if not isinstance(saved, list) or len(saved) > 64 or type(value.get("reanalyze", False)) is not bool:
         raise ValueError("Invalid saved voice selection.")
     # A workflow may have no compatible results left. An explicit empty list keeps
     # the writing review in place without selecting an upload destination.
-    if "saved" not in value or value.get("reanalyze") or "selection_id" in value or "revision" in value:
+    if not analyze and "saved" not in value:
+        raise ValueError("Choose saved voice results for writing.")
+    if analyze and (not saved or value.get("reanalyze") or "selection_id" in value or "revision" in value):
         for key in ("selection_id", "revision"):
             if not isinstance(value.get(key), str) or not 1 <= len(value[key]) <= 256 or "\x00" in value[key]:
                 raise ValueError("Choose a saved audio analysis service.")

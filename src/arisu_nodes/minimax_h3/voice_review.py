@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import voice_media, voice_service
@@ -130,9 +131,8 @@ def _preview(row: Dict[str, Any], selected: bool, keys: List[str]) -> Dict[str, 
 class VoiceReview:
     """Own analysis settings, upload choices and editable copies for one task."""
 
-    def __init__(self, options: Dict[str, Any], profile: Dict[str, Any], saved: List[Any], *, reanalyze: bool):
-        self.options = options
-        self.profile = profile
+    def __init__(self, saved: List[Any], *, profile: Optional[Dict[str, Any]] = None, reanalyze: bool = False):
+        self.profile = profile or {}
         self.saved = _saved_results(saved)
         self.reanalyze = reanalyze
         self.cache_results = True
@@ -166,26 +166,25 @@ class VoiceReview:
             "uncertain": self.uncertain,
         }
 
-    def prepare(self, job: Any, context: Dict[str, Any], cache: VoiceCache):
-        """Check active sources and match workflow results before consulting the session cache."""
+    def prepare(self, job: Any, notes: Dict[str, str], cache: Optional[VoiceCache] = None):
+        """Match saved results for writing. Only standalone analysis may consult the session cache."""
         if not job.owner_token or not job.submission_id:
             raise ValueError("Audio analysis requires an owned submission.")
-        scope = (job.workflow, job.node_id, job.owner_token, bool(job.director))
+        scope = (job.workflow, job.node_id, job.owner_token, job.analysis_workbench == "director")
         settings = hashlib.sha256(json.dumps([self.profile, voice_service.TASK], sort_keys=True).encode()).digest()
-        refs = {row["id"]: row for row in context["references"] if row["kind"] == "audio"}
+        saved_sources = {identifier for identifier, _ in self.saved}
         groups: Dict[CacheKey, int] = {}
         seconds = 0.0
         for item in job.resources.audios if job.resources else ():
             job.check_preparation_time()
             if item.muted:
                 continue
-            if item.kind != "audio" or item.id not in refs or item.id in self.rows or not item.revision or not item.clip:
+            if item.kind != "audio" or item.id not in notes or item.id in self.rows or not item.revision or not item.clip:
                 raise ValueError("Reselect the independent audio reference.")
-            ref = refs[item.id]
             row = {
                 "id": item.id,
-                "name": ref["name"],
-                "note": ref["note"],
+                "name": Path(item.path).name,
+                "note": notes[item.id],
                 "cached": False,
                 "saved": False,
                 "status": "excluded",
@@ -202,6 +201,10 @@ class VoiceReview:
                 "group": None,
             }
             self.rows[item.id] = row
+            # Notes alone need no media probe when this reference has no result to match.
+            if not self.profile and item.id not in saved_sources:
+                row.update(error="No saved analysis for this source. Using notes only.")
+                continue
             try:
                 selection = voice_media.probe(job.roots, item)
             except voice_media.NoTrack:
@@ -218,7 +221,7 @@ class VoiceReview:
                 row.update(saved=True, **saved["result"])
                 if not self.reanalyze:
                     continue
-            elif not self.profile:
+            if not self.profile or cache is None:
                 row.update(error="No saved result matches this source and clip. Using notes only.")
                 continue
             if key not in groups:
@@ -233,7 +236,7 @@ class VoiceReview:
                 amount=self._price(selection.duration),
                 currency=(self.profile.get("pricing") or {}).get("currency"),
             )
-            cached = None if row["saved"] else cache.get(key)
+            cached = None if self.reanalyze else cache.get(key)
             if cached:
                 row.update(cached=True, **cached)
             elif size > self.profile["capabilities"]["max_request_bytes"]:

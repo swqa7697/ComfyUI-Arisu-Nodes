@@ -8,7 +8,7 @@ import { ACTIVITY_STYLE, openAgentActivity } from './agent_activity.js';
 import { agentPicker, agentStatus } from './agent_settings.js';
 import { captureWorkbenchPrompt, effectiveBundles, inputSource } from './settings_broadcast.js';
 import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
-import { generationTime, workbenchSessions } from './workbench_sessions.js';
+import { currentJob, generationTime, workbenchSessions } from './workbench_sessions.js';
 
 const TYPE = 'ArisuMiniMaxH3PromptWorkbench';
 const nodes = new WeakMap();
@@ -49,7 +49,8 @@ const STYLE = `
 .arisu-workbench .voice-settings input[type=checkbox]{width:16px;min-height:16px;margin:0}
 .arisu-workbench .saved-voices summary{cursor:pointer}
 .arisu-workbench .saved-voices>.field{padding:6px 0;border-top:1px solid var(--line)}
-.arisu-workbench .voice-settings .selectors{grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr))}
+.arisu-workbench .audio-action{display:flex;align-items:end;gap:8px;flex-wrap:wrap}
+.arisu-workbench .audio-action>.field{flex:1 1 145px}
 .arisu-workbench .section-title{font-size:12px;line-height:20px;color:var(--text);font-weight:600;}
 .arisu-workbench .final>.label{font-weight:600;color:var(--text);}
 .arisu-workbench .generation>.section-title{margin-bottom:-6px;}
@@ -163,6 +164,7 @@ const {
   views,
   updateRun,
   generate: startGeneration,
+  analyze,
   cancelGeneration,
   reviewButton,
   remove,
@@ -203,8 +205,25 @@ function applyOutput(node) {
   const run = nodes.get(node)?.run;
   if (!run?.draft?.trim()) return;
   edit(node, 'finalized_prompt', run.draft);
+  if (!run.analysis?.running) run.analysis = null;
   run.status = ['Output applied', run.usage].filter(Boolean).join(' · ');
   updateRun(run);
+}
+
+function verifyVoice(snapshot) {
+  return (current, item) => {
+    const source = sourceSnapshot(current);
+    const original = snapshot.resources.find((row) => row.id === item.id);
+    const match = source.sourceId === snapshot.sourceId && source.resources.find((row) => row.id === item.id);
+    checkVoiceSource(original, match);
+  };
+}
+
+function analyzeAudio(node) {
+  const snapshot = sourceSnapshot(node);
+  const savedNotes = notes(node);
+  const sources = snapshot.resources.map((item) => ({ ...item, note: savedNotes[noteKey(snapshot.sourceId, item)] ?? '' }));
+  return analyze(node, 'prompt', sources, verifyVoice(snapshot));
 }
 
 function generate(node) {
@@ -220,13 +239,7 @@ function generate(node) {
       options.reference_notes = notes(node);
       options.source_id = snapshot.sourceId;
       options.frame_picture_tags = prompt.framePictureTags;
-      if (run.hasAudio)
-        run.verifyVoiceSource = (current, item) => {
-          const source = sourceSnapshot(current);
-          const original = snapshot.resources.find((row) => row.id === item.id);
-          const match = source.sourceId === snapshot.sourceId && source.resources.find((row) => row.id === item.id);
-          checkVoiceSource(original, match);
-        };
+      if (run.hasAudio) run.verifyVoiceSource = verifyVoice(snapshot);
       return {
         prompt: prompt.output,
         node_id: prompt.nodeId,
@@ -241,6 +254,7 @@ function render(node) {
   const state = nodes.get(node);
   if (!state) return;
   const run = state.run ?? { running: false, draft: '', status: '' };
+  const job = currentJob(run);
   const applied = run.hasOutput && run.draft === value(node, 'finalized_prompt');
   const source = sourceSnapshot(node);
   const choice = agentPicker(
@@ -345,7 +359,7 @@ function render(node) {
   const generateButton = el('button', {
     textContent: 'Generate Prompt',
     className: 'primary',
-    disabled: !ready || !!audio.error || run.running,
+    disabled: !ready || job.running,
     onclick: () => void generate(node),
   });
   state.generateButton = generateButton;
@@ -380,7 +394,7 @@ function render(node) {
     },
   });
   state.activityButton = activityButton;
-  const actions = [...reviewButton(run), activityButton, generateButton];
+  const actions = [...reviewButton(job), activityButton, generateButton];
   if (!ready || provider.kind === 'api' || provider.kind === 'native')
     actions.unshift(
       el('button', {
@@ -388,13 +402,13 @@ function render(node) {
         onclick: () => choice.settings(),
       }),
     );
-  if (run.running)
+  if (job.running)
     actions.unshift(
       el('button', {
-        textContent: run.cancelling ? 'Cancelling…' : 'Cancel',
-        disabled: run.cancelling,
+        textContent: job.cancelling ? 'Cancelling…' : 'Cancel',
+        disabled: job.cancelling,
         onclick: () => {
-          void cancelGeneration(run);
+          void cancelGeneration(job);
           render(node);
         },
       }),
@@ -410,13 +424,13 @@ function render(node) {
     actions.unshift(state.applyButton);
   }
   const statusElement = el('span', {
-    className: `status${run.running ? ' running' : ''}`,
+    className: `status${job.running ? ' running' : ''}`,
     role: 'status',
     ariaLive: 'polite',
-    textContent: run.status || (ready ? 'Ready' : provider?.update_required ? '' : provider.error || 'Complete agent setup to generate.'),
+    textContent: job.status || (ready ? 'Ready' : provider?.update_required ? '' : provider.error || 'Complete agent setup to generate.'),
   });
   state.statusElement = statusElement;
-  const time = generationTime(run);
+  const time = generationTime(job);
   state.timeElement = el('span', { className: 'generation-time', textContent: time ? ` · ${time}` : '', ariaLive: 'off' });
   const statusRow = el('div', { className: 'status-row' }, [
     ...(provider?.update_required ? [el('div', { className: 'update-required', role: 'status', textContent: provider.error })] : []),
@@ -451,7 +465,10 @@ function render(node) {
       textField('trigger_words', 'LoRA Trigger Words', false, 'e.g. aiko_style, filmgrain'),
       state.motionContext,
       references,
-      ...audio.controls(() => render(node)),
+      ...audio.controls(
+        () => render(node),
+        () => analyzeAudio(node),
+      ),
     ]),
     el('div', { className: 'footer' }, [statusRow, el('div', { className: 'actions' }, actions)]),
   ]);

@@ -92,9 +92,8 @@ export function uploadReview(review, retry, approve) {
       'p',
       'Only checked clips go to this service, one request per unique selection. Unchecked clips keep their notes and matching saved results. Hybrid audio is unchanged.',
     ),
-    text('p', `Review writing separately · ${review.writing_model} · ${review.writing_destination}`),
     ...rows,
-    ...(retry ? [text('p', `Up to ${review.remaining_retries} retries remain across audio and writing.`, 'warning')] : []),
+    ...(retry ? [text('p', `Up to ${review.remaining_retries} retries remain for this analysis.`, 'warning')] : []),
   ]);
   return { element, estimate, ids: () => [...selected.keys()] };
 }
@@ -116,7 +115,7 @@ function saveAnalysis(item, run, revision, valid, busy) {
     try {
       const check = await workbenchRequest(`/jobs/${run.job}/check-audio`, { revision, id: item.id }, run.authorization);
       if (!valid()) return;
-      if (!check.accepted) throw new Error('Cannot verify the source. Generate again.');
+      if (!check.accepted) throw new Error('Cannot verify the source. Start a new review.');
       saveReviewedVoice(run, item, check.result);
       save.textContent = 'Analysis saved';
       save.disabled = true;
@@ -130,7 +129,7 @@ function saveAnalysis(item, run, revision, valid, busy) {
     save,
     text(
       'p',
-      'Saves voice, style and all sample delivery observations separately from your note. Anyone with the workflow can read them. Delivery choices reset each time.',
+      'Saves voice, style and all sample delivery observations separately from your note. Anyone with the workflow can read them. Choose delivery details when writing.',
     ),
     error,
   ]);
@@ -151,6 +150,7 @@ function traitFields(name, values, changed, className = 'voice-fields') {
 }
 
 export function voiceReview(run, review, valid, approve, refresh) {
+  const standalone = review.stage === 'audio_result';
   const usable = review.audio.filter((row) => row.status === 'ok');
   run.voiceEdits ??= {
     edits: usable.map(({ id, selected, voice_profile, speaking_style, delivery_keys }) => ({
@@ -170,7 +170,8 @@ export function voiceReview(run, review, valid, approve, refresh) {
       'p',
       !review.audio.length
         ? 'No eligible standalone audio. This request uses notes only.'
-        : 'Check the speaker and clear uncertain traits. An accent alone does not establish a dialect. Clear both groups to use the note alone.',
+        : 'Check the speaker and clear uncertain traits. An accent alone does not establish a dialect.' +
+            (standalone ? '' : ' Clear both groups to use the note alone.'),
     ),
   ]);
   function busy(value) {
@@ -205,6 +206,17 @@ export function voiceReview(run, review, valid, approve, refresh) {
       continue;
     }
     const edit = draft.edits.find((row) => row.id === item.id);
+    const traits = el('fieldset', { className: 'voice-list', disabled: !edit.selected }, [
+      traitFields('Voice qualities', edit.voice_profile, changed),
+      traitFields('Speaking style', edit.speaking_style, changed, 'voice-fields speaking-style'),
+    ]);
+    if (standalone) {
+      card.append(traits);
+      const [delivery] = voiceSummary({ observed_delivery: item.observed_delivery });
+      if (delivery) card.append(text('p', delivery, 'voice-preview'));
+      if (item.analysis) card.append(saveAnalysis(item, run, review.revision, valid, busy));
+      continue;
+    }
     const options = el('div', { className: 'delivery-choices' });
     for (const [key, value] of Object.entries(item.observed_delivery)) {
       if (!value) continue;
@@ -215,10 +227,6 @@ export function voiceReview(run, review, valid, approve, refresh) {
         }),
       );
     }
-    const traits = el('fieldset', { className: 'voice-list', disabled: !edit.selected }, [
-      traitFields('Voice qualities', edit.voice_profile, changed),
-      traitFields('Speaking style', edit.speaking_style, changed, 'voice-fields speaking-style'),
-    ]);
     if (options.children.length) {
       const delivery = el('fieldset', { className: 'voice-list', disabled: !edit.delivery_keys.length }, [options]);
       traits.append(

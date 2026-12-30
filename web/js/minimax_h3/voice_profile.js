@@ -80,10 +80,9 @@ function resultList(run, sources, visible, refresh, expanded) {
       try {
         const records = stored(currentNode(run));
         if (records !== entries) throw new Error('Saved analysis changed. Reopen the list.');
-        writeResults(
-          run,
-          records.filter((entry) => entry !== item),
-        );
+        const remaining = records.filter((entry) => entry !== item);
+        writeResults(run, remaining);
+        if (!remaining.length) run.useSavedVoices = true;
         refresh();
       } catch (failure) {
         message.textContent = failure.message;
@@ -103,100 +102,109 @@ function resultList(run, sources, visible, refresh, expanded) {
   return details;
 }
 
+function toggle(label, checked, change) {
+  const input = el('input', { type: 'checkbox', ariaLabel: label, checked });
+  input.onchange = () => change(input.checked);
+  return el('label', { className: 'actions' }, [input, el('span', { textContent: label })]);
+}
+
 export function audioAnalysis(state, sources) {
   const { run } = state;
-  const active = new Set(sources.filter((item) => item.kind === 'audio' && !item.muted).map((item) => item.id));
+  const clips = sources.filter((item) => item.kind === 'audio' && !item.muted);
+  const active = new Set(clips.map((item) => item.id));
   const saved = stored(run?.node).filter((item) => active.has(item?.id));
   const reusable = saved.filter(supportedResult);
   const profiles = (state.agents?.profiles ?? []).filter((row) => row.kind === 'audio');
-  const selected = profiles.find((row) => row.id === run?.audioId);
-  const enabled = run?.voiceProfile ?? saved.length > 0;
-  const error = enabled && !saved.length && !selected?.ready ? 'Select an available audio service or use Notes only.' : '';
-  const options = enabled && !error ? { mode: 'voice_profile' } : undefined;
-  if (options && saved.length) options.saved = reusable;
-  if (options && selected?.ready) {
-    options.selection_id = selected.id;
-    options.revision = selected.revision;
-    if (reusable.length && run.reanalyze) options.reanalyze = true;
+  const service = profiles.find((row) => row.id === run?.audioId && row.ready);
+  // A writing request can only carry saved text. Even a selected service belongs to the separate analysis action.
+  const writing = saved.length && run?.useSavedVoices !== false ? { mode: 'voice_profile', saved: reusable } : undefined;
+
+  function request() {
+    if (!clips.length || (!service && !reusable.length)) throw new Error('Select audio and an available service or a saved analysis.');
+    const options = { mode: 'voice_profile' };
+    if (reusable.length) options.saved = reusable;
+    if (service) {
+      options.selection_id = service.id;
+      options.revision = service.revision;
+      if (run.reanalyze) options.reanalyze = true;
+    }
+    run.reanalyze = false;
+    return {
+      options,
+      sources: clips.map(({ id, kind, root, path, clip, note }) => ({ id, kind, root, path, clip, note: note ?? '' })),
+    };
   }
 
-  function controls(refresh, segmentOnly = false) {
-    const available = active.size > 0;
+  function controls(refresh, analyze, { segmentOnly = false, library = false } = {}) {
     const visible = segmentOnly ? saved : stored(run?.node);
-    if (!run || (!available && !enabled && !run.audioNodeId && !visible.length)) return [];
-    function redraw(name) {
-      if (run.disposed || state.run !== run) return;
-      refresh();
-      (state.dialog ?? state.body).querySelector?.(`[aria-label="${name}"]`)?.focus();
-    }
-    const mode = el('select', { ariaLabel: 'Audio Analysis' }, [
-      option('notes', 'Notes only'),
-      option('voice_profile', 'Voice profile', !available),
-    ]);
-    mode.value = enabled ? 'voice_profile' : 'notes';
-    mode.onchange = () => {
-      run.voiceProfile = mode.value === 'voice_profile';
-      run.reanalyze = false;
-      redraw('Audio Analysis');
-    };
-    const inputs = [];
-    if (available || enabled) inputs.push(label('Audio Analysis', mode));
-    if (enabled) {
-      const service = el('select', { ariaLabel: 'Audio service' }, [
-        option('', reusable.length ? 'Use saved results' : saved.length ? 'Review notes only' : 'Choose a service'),
+    if (!run || (!active.size && !run.hasAudioCache && !visible.length)) return [];
+    const children = [];
+    if (active.size) {
+      const picker = el('select', { ariaLabel: 'Audio service' }, [
+        option('', reusable.length ? 'Saved results only' : 'Choose a service'),
         ...profiles.map((row) => option(row.id, row.label, !row.ready)),
         option('manage', 'Audio Analysis settings…'),
       ]);
-      service.value = selected?.ready ? selected.id : '';
+      picker.value = service?.id ?? '';
       function choose(_kind, id, status = state.agents) {
         if (run.disposed || state.run !== run) return;
         state.agents = status;
         run.audioId = id;
         run.reanalyze = false;
-        redraw('Audio service');
+        refresh();
+        (state.dialog ?? state.body).querySelector?.('[aria-label="Audio service"]')?.focus();
       }
-      service.onchange = () => {
-        if (service.value === 'manage') {
-          service.value = selected?.ready ? selected.id : '';
+      picker.onchange = () => {
+        if (picker.value === 'manage') {
+          picker.value = service?.id ?? '';
           openAgentSettings('audio', document.body, choose);
-        } else choose('audio', service.value);
+        } else choose('audio', picker.value);
       };
-      inputs.push(label('Audio service', service));
+      const action = el('button', {
+        textContent: !service && reusable.length ? 'Review saved analysis' : 'Analyze audio',
+        disabled: !!(run.running || run.analysis?.running || (!service && !reusable.length)),
+        onclick: analyze,
+      });
+      children.push(el('div', { className: 'audio-action' }, [label('Audio service', picker), action]));
+      if (service) {
+        children.push(hint(`${service.model} · ${service.destination} · You approve each upload before analysis.`));
+        if (reusable.length || run.hasAudioCache) {
+          children.push(
+            toggle('Reanalyze saved or cached clips', !!run.reanalyze, (checked) => {
+              run.reanalyze = checked;
+            }),
+          );
+        }
+      }
+      if (!library && saved.length) {
+        children.push(
+          toggle('Use saved analysis', !!writing, (checked) => {
+            run.useSavedVoices = checked;
+          }),
+        );
+      }
+      children.push(
+        hint(
+          saved.length && !reusable.length
+            ? 'No compatible results. Review speaker notes before writing or analyze the clips again.'
+            : 'Writing uses speaker notes and any selected saved results. It never uploads audio.',
+        ),
+      );
     }
-    const children = [];
-    if (inputs.length) children.push(el('div', { className: 'selectors paired' }, inputs));
-    if (enabled) {
-      if (error) children.push(el('div', { className: 'update-required', textContent: error }));
-      if (selected?.ready) children.push(hint(`${selected.model} · ${selected.destination}`));
-      if (reusable.length && selected?.ready) {
-        const box = el('input', { type: 'checkbox', ariaLabel: 'Reanalyze saved clips', checked: !!run.reanalyze });
-        box.onchange = () => {
-          run.reanalyze = box.checked;
-        };
-        children.push(el('label', { className: 'actions' }, [box, el('span', { textContent: 'Reanalyze saved clips this time' })]));
-      }
-      let guidance =
-        'Name the speaker in the notes. Even for local writing, approved clips go to the audio service. You review the text separately.';
-      if (!available) guidance = 'No active standalone audio for this task. Writing inputs still require approval.';
-      else if (saved.length && !selected?.ready) {
-        guidance = reusable.length
-          ? 'Reuse matching results without upload. Other clips use notes. Choose a service to analyze again.'
-          : 'Review speaker notes without uploading audio. Choose a service to analyze the clips again.';
-      }
-      children.push(hint(guidance));
-    } else if (available) children.push(hint('Identify the speaker in the notes. Saved analysis stays separate.'));
     if (visible.length) {
-      const expanded = (state.dialog ?? state.body).querySelector?.('.saved-voices')?.open ?? (enabled && saved.length > 0);
+      const expanded = (state.dialog ?? state.body).querySelector?.('.saved-voices')?.open ?? saved.length > 0;
       children.push(resultList(run, sources, visible, refresh, expanded));
     }
-    if (run.audioNodeId) {
+    if (run.hasAudioCache) {
       const button = el('button', { textContent: 'Clear audio cache' });
       const result = el('span', { role: 'status' });
       button.onclick = async () => {
         if (run.disposed || button.disabled) return;
         button.disabled = true;
         try {
-          await workbenchRequest('/clear-audio-cache', { workflow: run.workflow, node_id: run.audioNodeId }, run.authorization);
+          await workbenchRequest('/clear-audio-cache', { workflow: run.workflow, node_id: run.key }, run.authorization);
+          run.hasAudioCache = false;
+          if (run.analysis?.running) run.analysis.cacheCleared = true;
           result.textContent = 'Cache cleared. Saved results, notes and current reviews are unchanged.';
         } catch (failure) {
           result.textContent = failure.message;
@@ -208,7 +216,7 @@ export function audioAnalysis(state, sources) {
     }
     return [el('div', { className: 'field voice-settings' }, children)];
   }
-  return { options, error, controls, saved };
+  return { writing, request, controls, saved };
 }
 
 /** Commit only after the host and the current editor have checked the submitted selection. */
@@ -216,12 +224,12 @@ export function saveReviewedVoice(run, item, result) {
   const node = currentNode(run);
   if (run.key !== run.audioNodeId || !run.verifyVoiceSource) throw new Error('The Workbench changed. Reopen the review.');
   run.verifyVoiceSource(node, item);
-  if (!result || result.id !== item.id || !result.sample_id) throw new Error('Unable to verify the analysis. Generate again.');
+  if (!result || result.id !== item.id || !result.sample_id) throw new Error('Unable to verify the analysis. Start a new review.');
   const records = stored(node);
   const matches = (entry) => entry?.id === result.id && entry.sample_id === result.sample_id;
   const index = records.findIndex(matches);
   if (JSON.stringify(records[index]) !== JSON.stringify(run.submittedVoices.find(matches)))
-    throw new Error('The saved result changed during review. Generate again.');
+    throw new Error('The saved result changed during review. Start a new review.');
   if (index < 0 && records.length >= 64) throw new Error('Remove an old result before saving another. This Workbench holds 64 results.');
   const updated = records.slice();
   updated[index < 0 ? records.length : index] = result;
@@ -241,5 +249,5 @@ export function checkVoiceSource(original, current) {
     current.revision !== original.revision ||
     JSON.stringify(current.clip) !== JSON.stringify(original.clip)
   )
-    throw new Error('The source or selection changed. Generate again.');
+    throw new Error('The source or selection changed. Start a new review.');
 }

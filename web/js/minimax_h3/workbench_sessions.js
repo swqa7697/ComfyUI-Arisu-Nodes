@@ -2,7 +2,7 @@ import { api } from '../../../../scripts/api.js';
 import { app } from '../../../../scripts/app.js';
 import { el } from '../common/dom.js';
 import { observeWorkflowLoads } from '../common/selection_context.js';
-import { generationProgress, reviewDelivery, usageSummary } from './agent_review.js';
+import { generationProgress, reviewDelivery, reviewTitle, usageSummary } from './agent_review.js';
 import { workbenchRequest } from './agent_settings.js';
 import { executionTarget } from './settings_broadcast.js';
 import { audioAnalysis } from './voice_profile.js';
@@ -11,6 +11,9 @@ function identity() {
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(24));
   return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
 }
+// Analysis shares the workflow lifetime and owner with writing, but never its draft, usage or activity.
+export const currentJob = (run) => run?.analysis ?? run;
+
 export function generationTime(run) {
   if (run.elapsedMs == null) return '';
   const seconds = Math.floor(run.elapsedMs / 1000);
@@ -19,7 +22,7 @@ export function generationTime(run) {
     minutes < 60
       ? `${minutes}:${String(seconds % 60).padStart(2, '0')}`
       : `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
-  return `Agent time ${duration}${run.timingUnavailable ? ' (updates unavailable)' : ''}`;
+  return `${run.backend === 'audio' ? 'Analysis' : 'Agent'} time ${duration}${run.timingUnavailable ? ' (updates unavailable)' : ''}`;
 }
 
 export function workbenchSessions(nodes, render, notify, messages, onComplete) {
@@ -69,15 +72,20 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
   }
 
   function updateRun(run) {
-    if (run.node && nodes.get(run.node)?.run === run) render(run.node);
+    const session = nodes.get(run.node)?.run;
+    if (session === run || session?.analysis === run) render(run.node);
     run.activity?.refreshOutput();
+  }
+
+  function cancellingStatus(run) {
+    return run.backend === 'api' || run.backend === 'audio' ? 'Cancelling… A sent request may incur charges.' : 'Cancelling…';
   }
 
   async function cancelGeneration(run) {
     if (run.cancelling) return;
     run.cancelling = true;
     run.preview?.close();
-    run.status = run.backend === 'api' || run.hasAudio ? 'Cancelling… A sent request may incur charges.' : 'Cancelling…';
+    run.status = cancellingStatus(run);
     updateRun(run);
     if (!run.job) return;
     const epoch = run.epoch;
@@ -94,7 +102,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
 
   function refreshProgress(run) {
     const state = nodes.get(run.node);
-    if (state?.run === run) {
+    if (currentJob(state?.run) === run) {
       if (state.statusElement?.textContent !== run.status) state.statusElement.textContent = run.status;
       const time = generationTime(run);
       if (state.timeElement) state.timeElement.textContent = time ? ` · ${time}` : '';
@@ -108,7 +116,11 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.running = false;
     run.activity?.close();
     run.preview?.close();
-    if (run.started) void workbenchRequest('/release', { workflow: run.workflow, owner: run.authorization }).catch(() => {});
+    if (run.analysis) {
+      run.analysis.disposed = true;
+      run.analysis.preview?.close();
+    }
+    if (run.authorization) void workbenchRequest('/release', { workflow: run.workflow, owner: run.authorization }).catch(() => {});
     sessions.get(run.owner)?.delete(run.key);
   }
 
@@ -140,7 +152,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       for (const owned of sessions.values())
         for (const run of owned.values()) {
           run.activity?.close();
-          run.preview?.close();
+          currentJob(run).preview?.close();
         }
     },
     after(active, succeeded) {
@@ -171,8 +183,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       return [];
     }
     const button = el('button', {
-      textContent:
-        run.review.review.stage === 'audio' ? 'Review audio' : run.review.state === 'retry_available' ? 'Review retry' : 'Review inputs',
+      textContent: reviewTitle(run.review),
       className: 'review',
       onclick: () => reviewDelivery(run, cancelGeneration),
     });
@@ -200,16 +211,42 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       reviewDelivery(run, cancelGeneration);
   }
 
-  async function reserve(submission) {
-    const result = await workbenchRequest('/generate', submission);
+  async function reserve(route, submission) {
+    const result = await workbenchRequest(route, submission);
     if (!result.id) throw new Error('The server did not return a job ID.');
     return result;
   }
 
-  async function generate(node, capture, sources) {
+  function analyze(node, workbench, sources, verify) {
+    return submit(node, sources, { workbench, verify });
+  }
+
+  function generate(node, capture, sources) {
+    return submit(node, sources, { capture });
+  }
+
+  async function submit(node, sources, { capture, workbench, verify }) {
+    const analyzing = !!workbench;
     bindSession(node);
-    const run = nodes.get(node)?.run;
-    if (!run || run.running) return;
+    const session = nodes.get(node)?.run;
+    if (!session || currentJob(session).running) return;
+    session.activity?.close();
+    session.analysis = null;
+    if (analyzing) {
+      session.authorization ??= identity();
+      session.analysis = {
+        epoch: 0,
+        workflow: session.workflow,
+        authorization: session.authorization,
+        owner: session.owner,
+        key: session.key,
+        // The frontend can rebuild the node during Undo or a tab switch.
+        get node() {
+          return session.node;
+        },
+      };
+    }
+    const run = currentJob(session);
     run.epoch++;
     run.draft = '';
     run.hasOutput = false;
@@ -221,39 +258,35 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.verifyVoiceSource = run.submittedVoices = run.refreshVoices = null;
     run.backend = null;
     run.usage = '';
-    run.activity?.close();
     run.running = true;
     run.cancelling = false;
     run.elapsedMs = null;
     run.timingUnavailable = false;
-    run.status = 'Preparing workflow…';
+    run.status = analyzing ? 'Preparing audio…' : 'Preparing workflow…';
     const epoch = run.epoch;
     const current = () => !run.disposed && run.epoch === epoch;
     let terminal = false;
     try {
-      // Capture everything in one synchronous turn. Edits after this point belong to the next Generate.
+      // Snapshot the selected action before any asynchronous preparation.
       const audio = audioAnalysis(nodes.get(node), sources);
-      if (audio.error) throw new Error(audio.error);
-      run.hasAudio = !!audio.options;
+      run.hasAudio = analyzing || !!audio.writing;
       if (run.hasAudio) {
         // Include skipped records in the conflict check when replacing a saved selection.
         run.submittedVoices = audio.saved;
         run.refreshVoices = () => updateRun(run);
-        run.reanalyze = false;
       }
-      const captured = capture(node, run);
+      if (analyzing) run.verifyVoiceSource = verify;
+      const captured = analyzing ? { node_id: run.key, workbench, ...audio.request() } : capture(node, run);
       updateRun(run);
       const payload = captured?.then ? await captured : captured;
       if (!current() || run.cancelling) {
-        run.status = 'Generation cancelled';
+        run.status = analyzing ? 'Audio analysis cancelled' : 'Generation cancelled';
         return;
       }
       run.started = true;
-      if (audio.options) {
-        payload.options.audio_analysis = audio.options;
-        run.audioNodeId = payload.node_id;
-      }
-      run.backend = payload.options.agent;
+      if (!analyzing && audio.writing) payload.options.audio_analysis = audio.writing;
+      if (run.hasAudio) run.audioNodeId = payload.node_id;
+      run.backend = analyzing ? 'audio' : payload.options.agent;
       run.authorization ??= identity();
       const submission = {
         ...payload,
@@ -263,16 +296,17 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         submission_id: identity(),
       };
       // Recover the reservation by submission ID. Never repeat an approval or a model request.
-      const response = await reserve(submission).catch((error) => {
+      const route = analyzing ? '/analyze-audio' : '/generate';
+      const response = await reserve(route, submission).catch((error) => {
         if (error.status || !current() || run.cancelling) throw error;
-        return reserve(submission);
+        return reserve(route, submission);
       });
       if (!current()) {
         void workbenchRequest('/release', { id: response.id }, run.authorization).catch(() => {});
         return;
       }
       run.job = response.id;
-      run.activityJob = response.id;
+      if (!analyzing) run.activityJob = response.id;
       if (run.cancelling) {
         run.cancelling = false;
         await cancelGeneration(run);
@@ -285,41 +319,42 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         if (!current()) return;
         if (!response || response.status >= 500) {
           run.timingUnavailable = true;
-          run.status = 'Reconnecting to generation…';
+          run.status = analyzing ? 'Reconnecting to audio analysis…' : 'Reconnecting to generation…';
           refreshProgress(run);
           await wait(1500);
           continue;
         }
-        if (!response.ok) throw new Error('Generation job is unavailable.');
+        if (!response.ok) throw new Error(analyzing ? 'Audio analysis is unavailable.' : 'Generation job is unavailable.');
         const job = await response.json();
         if (!current()) return;
         // A freshly compiled voice preview supersedes a poll already in flight.
         if (beforePoll !== run.review?.review.revision) continue;
         run.backend = job.backend ?? run.backend;
+        if (analyzing && !run.cacheCleared && (job.audio?.calls_completed || job.review?.audio?.some((row) => row.cached)))
+          session.hasAudioCache = true;
         run.timingUnavailable = false;
         if (Number.isFinite(job.generation_elapsed_ms) && job.generation_elapsed_ms >= 0) run.elapsedMs = job.generation_elapsed_ms;
         terminal = ['complete', 'failed', 'cancelled'].includes(job.state);
-        run.status =
-          run.cancelling && !terminal
-            ? run.backend === 'api' || run.hasAudio
-              ? 'Cancelling… A sent request may incur charges.'
-              : 'Cancelling…'
-            : job.review?.stage === 'audio'
-              ? 'Review audio before upload'
-              : ({
-                  preparing: 'Loading motion context…',
-                  preparing_media: 'Preparing selected references…',
-                  generating: messages.generating,
-                  awaiting_approval: 'Review inputs before generation',
-                  awaiting_revised_approval: 'Review changes before continuing',
-                  retry_available: 'A retry needs your approval',
-                  complete: 'Output ready to apply',
-                  cancelled: 'Generation cancelled',
-                }[job.state] ?? job.state);
+        if (run.cancelling && !terminal) run.status = cancellingStatus(run);
+        else if (job.review?.stage === 'audio_result') run.status = 'Review and save audio analysis';
+        else if (job.review?.stage === 'audio') run.status = 'Review audio before upload';
+        else
+          run.status =
+            {
+              preparing: analyzing ? 'Preparing audio…' : 'Loading motion context…',
+              preparing_media: 'Preparing selected references…',
+              generating: analyzing ? 'Analyzing audio…' : messages.generating,
+              awaiting_approval: 'Review inputs before generation',
+              awaiting_revised_approval: 'Review changes before continuing',
+              retry_available: 'A retry needs your approval',
+              complete: analyzing ? 'Audio review finished' : 'Output ready to apply',
+              cancelled: analyzing ? 'Audio analysis cancelled' : 'Generation cancelled',
+            }[job.state] ?? job.state;
         run.usage = usageSummary(job, run.backend);
         if (!run.cancelling || terminal) run.status = generationProgress(job, job.error || run.status, run.usage);
         showReview(run, job);
         if (job.state === 'complete') {
+          if (analyzing) break;
           run.draft = job.draft;
           run.hasOutput = true;
           onComplete?.(run, job);
@@ -367,5 +402,5 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.node = null;
     bindSession(node);
   }
-  return { bindSession, views, updateRun, generate, cancelGeneration, resetSession, reviewButton, remove };
+  return { bindSession, views, updateRun, generate, analyze, cancelGeneration, resetSession, reviewButton, remove };
 }

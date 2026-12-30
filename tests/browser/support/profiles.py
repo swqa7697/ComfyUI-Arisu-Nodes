@@ -19,7 +19,7 @@ from tests.browser.support.harness import ARTIFACTS, DRAFT, WORKBENCH, FixtureSe
 
 
 def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureServer, profiles: Profiles):
-    """Save a reviewed description independently of approving the two writing assignments."""
+    """Analyze and save a clip on its own, then choose which traits to deliver for writing."""
     director = page.locator(".arisu-director")
     library = director.get_by_role("button", name="Asset Library", exact=True)
     library.click()
@@ -33,13 +33,14 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     page.get_by_label("Segment Writing Skill").select_option("bundled:with-ref")
     page.get_by_label("Bind an asset", exact=True).select_option(label="sound.wav")
     edit_segment(page, "Revise Prompt")
-    page.get_by_label("What should change in segment 1?").fill("She shouts a warning in alarm.")
-    mode = page.get_by_role("combobox", name="Audio Analysis", exact=True)
-    expect(mode).to_have_value("notes")
-    mode.select_option("voice_profile")
+    request_text = page.get_by_label("What should change in segment 1?")
+    revision = "She shouts a warning in alarm."
+    request_text.fill(revision)
     refine = page.get_by_role("button", name="Refine current segment")
-    expect(refine).to_be_disabled()
-    page.get_by_label("Audio service", exact=True).select_option("manage")
+    expect(refine).to_be_enabled()
+    request_text.clear()
+    service_picker = page.get_by_label("Audio service", exact=True)
+    service_picker.select_option("manage")
     settings = page.locator("dialog.arisu-agents.management")
     settings.get_by_role("button", name="Add profile").click()
     for key, value in {
@@ -55,13 +56,21 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     screenshot(page, name, "audio-editor")
     settings.get_by_role("button", name="Save profile").click()
     settings.get_by_role("button", name="Use profile").click()
-    expect(refine).to_be_enabled()
+    analyze = page.get_by_role("button", name="Analyze audio", exact=True)
+    expect(analyze).to_be_enabled()
+    request_text.fill(revision)
     for label in ("Director Agent", "Writer Agent"):
         expect(page.get_by_label(label, exact=True)).not_to_contain_text("Voice studio")
-    mode.scroll_into_view_if_needed()
+    analyze.scroll_into_view_if_needed()
     screenshot(page, name, "audio-selection")
-    refine.click()
-    dialog = page.locator("dialog.delivery")
+    prior = json.loads(server.draft())["segment"]["prompt"]
+    writing_jobs = len(server.generation_requests)
+    film_json = "id => window.comfyAPI.app.app.graph.getNodeById(id).serialize().widgets_values[0]"
+    original = page.evaluate(film_json, film_id)
+    with page.expect_response("**/arisu/workbench/analyze-audio") as submitted:
+        analyze.click()
+    analysis = submitted.value.request.post_data_json
+    dialog = page.locator("dialog.delivery[open]")
     expect(dialog).to_contain_text("https://audio.example.org/v1/chat/completions")
     checkbox = dialog.get_by_label("Upload sound.wav")
     expect(checkbox).not_to_be_checked()
@@ -70,26 +79,26 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     contained(page, "dialog.delivery")
     screenshot(page, name, "audio-upload")
     dialog.get_by_role("button", name="Approve upload").click()
+    done = dialog.get_by_role("button", name="Done", exact=True)
+    expect(done).to_be_visible()
     approve = dialog.get_by_role("button", name="Approve and generate")
-    preview = dialog.locator(".voice-preview")
-    expect(preview).to_contain_text("warm")
-    expect(preview).not_to_contain_text("calm")
-    expect(preview).to_contain_text("poised")
-    expect(preview).to_contain_text("Mandarin")
-    expect(preview).not_to_contain_text("relief")
+    expect(approve).to_have_count(0)
+    expect(dialog.get_by_label("Use sample delivery")).to_have_count(0)
     dialog.get_by_label("Accent", exact=True).fill("Sichuan accent")
     dialog.get_by_label("Texture", exact=True).fill("slightly husky")
-    expect(approve).to_be_disabled()
-    dialog.get_by_label("Use sample delivery").check()
-    dialog.get_by_label("Pace · moderate").check()
-    dialog.get_by_role("button", name="Update preview").click()
-    expect(preview).to_contain_text("slightly husky")
-    expect(preview).to_contain_text("Sichuan accent")
-    expect(preview).to_contain_text("moderate")
-    expect(preview).not_to_contain_text("calm")
+    expect(done).to_be_disabled()
+    # Reopen on the same turn, before the browser delivers the old dialog's close event.
+    director.get_by_role("button", name="Review analysis", include_hidden=True).evaluate(
+        """button => { document.querySelector('dialog.delivery[open]').close(); button.click(); }"""
+    )
+    expect(dialog.get_by_label("Texture", exact=True)).to_have_value("slightly husky")
+    expect(done).to_be_disabled()
+    update = dialog.get_by_role("button", name="Update preview")
+    update.click()
+    expect(done).to_be_enabled()
     contained(page, "dialog.delivery .review-body")
     dialog.locator(".voice-card").evaluate("card => card.scrollIntoView({block:'center'})")
-    screenshot(page, name, "audio-review")
+    screenshot(page, name, "audio-result")
     serialized = page.evaluate("id=>JSON.stringify(window.comfyAPI.app.app.graph.getNodeById(id).serialize())", film_id)
     assert "slightly husky" not in serialized and "moderate" not in serialized and "voice_profile" not in serialized
     dialog.get_by_role("button", name="Save analysis result", exact=True).click()
@@ -98,6 +107,38 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     (result,) = page.evaluate(saved_voices, film_id)
     assert result["speaking_style"]["accent"] == "Sichuan accent" and result["observed_delivery"]["emotion"] == "relief"
     assert result["voice_profile"]["texture"] == "slightly husky" and result["observed_delivery"]["tone"] == "calm"
+    done.click()
+    expect(director.locator(".status")).to_contain_text("Audio review finished")
+    assert len(server.generation_requests) == writing_jobs
+    assert page.evaluate(film_json, film_id) == original
+    director.get_by_role("button", name="Review Draft").click()
+    expect(page.locator(".arisu-film-review .prompts")).to_contain_text(prior)
+    page.keyboard.press("Escape")
+    edit_segment(page, "Revise Prompt")
+    expect(request_text).to_have_value(revision)
+    use_saved = page.get_by_label("Use saved analysis")
+    expect(use_saved).to_be_checked()
+    refine.click()
+    preview = dialog.locator(".voice-preview")
+    expect(preview).to_contain_text("warm")
+    expect(preview).to_contain_text("poised")
+    expect(preview).to_contain_text("Mandarin")
+    expect(preview).to_contain_text("slightly husky")
+    expect(preview).to_contain_text("Sichuan accent")
+    expect(preview).not_to_contain_text("moderate")
+    expect(preview).not_to_contain_text("relief")
+    previous = server.generation_requests[-1]
+    assert previous["submission_id"] != analysis["submission_id"]
+    assert previous["options"]["audio_analysis"] == {"mode": "voice_profile", "saved": [result]}
+    dialog.get_by_label("Use sample delivery").check()
+    dialog.get_by_label("Pace · moderate").check()
+    expect(approve).to_be_disabled()
+    update.click()
+    expect(preview).to_contain_text("moderate")
+    expect(preview).not_to_contain_text("calm")
+    contained(page, "dialog.delivery .review-body")
+    dialog.locator(".voice-card").evaluate("card => card.scrollIntoView({block:'center'})")
+    screenshot(page, name, "audio-review")
     approve.click()
     expect(dialog).to_contain_text("Segment writers (1)")
     expect(dialog.locator("li .voice-preview")).to_contain_text("moderate")
@@ -121,11 +162,10 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     incomplete = {key: value for key, value in result.items() if key != "speaking_style"}
     incomplete.update(sample_id="b" * 64, start=(result["start"] + result["end"]) / 2)
     records.insert(0, incomplete)
-    previous = server.generation_requests[-1]
     with page.expect_response("**/arisu/workbench/release") as released:
         page.evaluate("window.comfyAPI.app.app.graph.clear()")
     assert released.value.request.post_data_json["owner"] == previous["owner"]
-    service = previous["options"]["audio_analysis"]
+    service = analysis["options"]
     profiles.change({"action": "delete", "kind": "audio", "id": service["selection_id"], "revision": service["revision"], "confirm": True})
     page.evaluate(
         """async saved => {
@@ -135,9 +175,8 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
         saved,
     )
     edit_segment(page, "Revise Prompt")
-    page.get_by_label("What should change in segment 1?").fill("She whispers a new line.")
-    expect(mode).to_have_value("voice_profile")
-    service_picker = page.get_by_label("Audio service", exact=True)
+    request_text.fill("She whispers a new line.")
+    expect(use_saved).to_be_checked()
     expect(service_picker).not_to_contain_text("Voice studio")
     expect(service_picker).to_have_value("")
     expect(refine).to_be_enabled()
@@ -196,7 +235,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             },
         }
         review: Dict[str, Any] = {}
-        upload: Dict[str, Any] = {}
+        audio_request: Dict[str, Any] = {}
         operations = Operations()
         approved = 0
         cancelled = False
@@ -206,6 +245,15 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             return {**model, "model": model["label"], "options": options}
 
         profiles.native = SimpleNamespace(resolve=local_model, catalog=lambda: native)
+
+        def audio_sample(source: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "id": source["id"],
+                "name": source["path"],
+                "note": source["note"],
+                **source["clip"],
+                "seconds": source["clip"]["end"] - source["clip"]["start"],
+            }
 
         def voice_row(sample: Dict[str, Any], traits: Dict[str, Any], style: Dict[str, Any], delivery: Dict[str, Any]) -> Dict[str, Any]:
             kept = {key: value for key, value in traits.items() if value}
@@ -242,7 +290,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             }
 
         def handle(route: Route):
-            nonlocal approved, cancelled
+            nonlocal approved, cancelled, audio_request
             request = route.request
             action = urlsplit(request.url).path.partition("/arisu/workbench/")[2]
             data = request.post_data_json if request.method == "POST" else {}
@@ -271,6 +319,26 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     route.fulfill(json={"native": native})
                 else:
                     route.fulfill(json={"models": ["suggested-model"]})
+            elif action == "analyze-audio":
+                audio_request = data
+                (source,) = data["sources"]
+                assert data["workbench"] == "director" and "prompt" not in data and "director" not in data
+                assert source["kind"] == "audio" and source["note"] == "The heroine's voice."
+                assert data["options"]["mode"] == "voice_profile"
+                sample = audio_sample(source)
+                sample.update(status="pending", bytes=215000, amount="0.01", currency="USD", group=1)
+                review.clear()
+                review.update(
+                    revision="upload",
+                    stage="audio",
+                    expires_in=300,
+                    **target({"agent": "audio", **data["options"]}),
+                    images=[],
+                    audio=[sample],
+                )
+                approved = 0
+                cancelled = False
+                route.fulfill(json={"id": "synthetic-audio"})
             elif action == "generate":
                 server.generation_requests.append(data)
                 options = data["options"]
@@ -303,37 +371,19 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     film = json.loads(data["prompt"][data["node_id"]]["inputs"]["film_json"])
                     (asset,) = film["assets"]
                     assert asset["kind"] == "audio" and film["segments"][0]["bindings"][0]["asset_id"] == asset["id"]
-                    sample = {
-                        "id": asset["id"],
-                        "name": asset["path"],
-                        "note": asset["note"],
-                        **asset["clip"],
-                        "seconds": asset["clip"]["end"] - asset["clip"]["start"],
-                    }
-                    if selection.get("saved"):
-                        (result,) = selection["saved"]
-                        assert result["id"] == sample["id"] and result["sample_id"] == "a" * 64
-                        sample["saved"] = True
-                        review["audio"] = [
-                            voice_row(sample, result["voice_profile"], result["speaking_style"], result["observed_delivery"])
-                        ]
-                    else:
-                        sample.update(status="pending", bytes=215000, amount="0.01", currency="USD", group=1)
-                        upload.update(
-                            revision="upload",
-                            stage="audio",
-                            expires_in=300,
-                            **target({"agent": "audio", **selection}),
-                            writing_destination=review["destination"],
-                            writing_model=review["model"],
-                            audio=[sample],
-                        )
+                    sample = audio_sample(asset)
+                    (result,) = selection["saved"]
+                    assert result["id"] == sample["id"] and result["sample_id"] == "a" * 64
+                    sample["saved"] = True
+                    review["audio"] = [voice_row(sample, result["voice_profile"], result["speaking_style"], result["observed_delivery"])]
                 approved = 0
                 cancelled = False
                 route.fulfill(json={"id": "synthetic"})
             elif action.startswith("jobs/synthetic"):
-                assert request.headers["x-arisu-owner"] == server.generation_requests[-1]["owner"]
-                options = server.generation_requests[-1]["options"]
+                analyzing = action.split("/")[1] == "synthetic-audio"
+                submission = audio_request if analyzing else server.generation_requests[-1]
+                assert request.headers["x-arisu-owner"] == submission["owner"]
+                options = {"agent": "audio"} if analyzing else submission["options"]
                 writer = options.get("writer", {})
                 if "agent" not in writer:
                     writer = {**{k: v for k, v in options.items() if k not in ("effort", "writer")}, **writer}
@@ -341,7 +391,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 status = {"backend": backend, "cross_backend": writer["agent"] != options["agent"]}
                 if "audio" in review:
                     sample = review["audio"][0]
-                    calls = 0 if sample.get("saved") else 1
+                    calls = int(analyzing and review["stage"] == "audio_result")
                     status["audio"] = {
                         "calls_started": calls,
                         "calls_completed": calls,
@@ -350,11 +400,8 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         "usage": {"cost": sample["amount"], "currency": sample["currency"]} if calls else {},
                         "uncertain": False,
                     }
-                if upload:
-                    if not action.endswith("/approve"):
-                        route.fulfill(json={**status, "state": "awaiting_approval", "review": upload, "phase": "audio"})
-                        return
-                    sample = upload["audio"][0]
+                if review["stage"] == "audio" and action.endswith("/approve"):
+                    sample = review["audio"][0]
                     assert data == {"revision": "upload", "audio_ids": [sample["id"]]}
                     traits = {"pitch": None, "timbre": "warm", "texture": "husky", "resonance": None}
                     style = {
@@ -366,19 +413,20 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         "accent": "soft retroflexes",
                     }
                     delivery = {"pace": "moderate", "tone": "calm", "emotion": "relief", "intensity": "soft"}
-                    review["audio"] = [voice_row(sample, traits, style, delivery)]
-                    upload.clear()
+                    review.update(stage="audio_result", revision="first", audio=[voice_row(sample, traits, style, delivery)])
                     route.fulfill(json={"accepted": True})
                 elif action.endswith("/review-audio"):
                     row = review["audio"][0]
                     (edit,) = data["edits"]
-                    assert data["revision"] == "first" and edit["id"] == row["id"] and edit["delivery_keys"] == ["pace"]
+                    assert data["revision"] == "first" and edit["id"] == row["id"]
+                    assert edit["delivery_keys"] == ([] if analyzing else ["pace"])
                     assert edit["voice_profile"]["texture"] == "slightly husky"
                     assert edit["speaking_style"]["accent"] == "Sichuan accent" and edit["speaking_style"]["dialect"] is None
                     row.update(edit)
                     row["analysis"]["voice_profile"]["texture"] = "slightly husky"
                     row["analysis"]["speaking_style"]["accent"] = edit["speaking_style"]["accent"]
-                    row["analysis"]["observed_delivery"] = {"pace": "moderate"}
+                    if not analyzing:
+                        row["analysis"]["observed_delivery"] = {"pace": "moderate"}
                     review["revision"] = "edited"
                     route.fulfill(json={"review": review})
                 elif action.endswith("/check-audio"):
@@ -387,13 +435,18 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     result = {key: row[key] for key in ("id", "start", "end", "voice_profile", "speaking_style", "observed_delivery")}
                     route.fulfill(json={"accepted": True, "result": {"version": 1, "sample_id": "a" * 64, **result}})
                 elif action.endswith("/approve"):
-                    assert data["revision"] == ("writers" if approved else review["revision"])
+                    if analyzing:
+                        assert data == {"revision": "edited"}
+                    else:
+                        assert data["revision"] == ("writers" if approved else review["revision"])
                     approved += 1
                     route.fulfill(json={"accepted": True})
                 elif "/preview/" in action:
                     route.fulfill(body=server.png, content_type="image/png")
                 elif cancelled:
                     route.fulfill(json={"state": "cancelled"})
+                elif approved and analyzing:
+                    route.fulfill(json={**status, "state": "complete", "draft": ""})
                 elif approved == 1 and review["stage"] in ("plan", "refine"):
                     writers = [
                         {"id": "launch", "skill": "bundled:with-ref", "prepared": 3, "selected": 2, "images": ["last", "first"]},
@@ -425,7 +478,8 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         }
                     )
                 elif not approved:
-                    route.fulfill(json={**status, "state": "awaiting_approval", "review": review, "phase": review["stage"]})
+                    phase = "audio" if analyzing else review["stage"]
+                    route.fulfill(json={**status, "state": "awaiting_approval", "review": review, "phase": phase})
                 else:
                     calls = {"plan": 3, "refine": 2, "prompt": 1}[review["stage"]]
                     if backend == "api" and not operations.logs:
