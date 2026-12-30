@@ -1,4 +1,4 @@
-// The workflow owns explicitly saved descriptions. Destinations and approvals belong to the open session.
+// The workflow stores the service ID and saved descriptions. Resolve the service from the current catalog.
 import { app } from '../../../../scripts/app.js';
 import { el } from '../common/dom.js';
 import { openAgentSettings, workbenchRequest } from './agent_settings.js';
@@ -49,15 +49,15 @@ function currentNode(run) {
   return run.node;
 }
 
-function writeResults(run, results) {
+function writeAudioProperty(run, name, value) {
   const node = currentNode(run);
   const tracker = run.owner.changeTracker;
   tracker?.captureCanvasState?.();
   node.graph?.beforeChange?.();
   try {
     node.properties ??= {};
-    if (results.length) node.properties.arisuVoiceProfiles = results;
-    else delete node.properties.arisuVoiceProfiles;
+    if (value.length) node.properties[name] = value;
+    else delete node.properties[name];
   } finally {
     node.graph?.afterChange?.();
   }
@@ -81,7 +81,7 @@ function resultList(run, sources, visible, refresh, expanded) {
         const records = stored(currentNode(run));
         if (records !== entries) throw new Error('Saved analysis changed. Reopen the list.');
         const remaining = records.filter((entry) => entry !== item);
-        writeResults(run, remaining);
+        writeAudioProperty(run, 'arisuVoiceProfiles', remaining);
         if (!remaining.length) run.useSavedVoices = true;
         refresh();
       } catch (failure) {
@@ -110,13 +110,15 @@ function toggle(label, checked, change) {
 
 export function audioAnalysis(state, sources) {
   const { run } = state;
+  const node = run?.node;
   const clips = sources.filter((item) => item.kind === 'audio' && !item.muted);
   const active = new Set(clips.map((item) => item.id));
-  const entries = stored(run?.node);
+  const entries = stored(node);
   const saved = entries.filter((item) => active.has(item?.id));
   const reusable = saved.filter(supportedResult);
   const profiles = (state.agents?.profiles ?? []).filter((row) => row.kind === 'audio');
-  const service = profiles.find((row) => row.id === run?.audioId && row.ready);
+  const serviceId = node?.properties?.arisuAudioServiceId ?? '';
+  const service = profiles.find((row) => row.id === serviceId && row.ready);
   // A writing request can only carry saved text. Even a selected service belongs to the separate analysis action.
   const writing = saved.length && run?.useSavedVoices !== false ? { mode: 'voice_profile', saved: reusable } : undefined;
 
@@ -161,9 +163,9 @@ export function audioAnalysis(state, sources) {
       ]);
       picker.value = service?.id ?? '';
       function choose(_kind, id, status = state.agents) {
-        if (run.disposed || state.run !== run) return;
+        if (run.disposed || state.run !== run || run.node !== node) return;
+        if (id !== serviceId) writeAudioProperty(run, 'arisuAudioServiceId', id);
         state.agents = status;
-        run.audioId = id;
         run.reanalyze = false;
         refresh();
         (state.dialog ?? state.body).querySelector?.('[aria-label="Audio service"]')?.focus();
@@ -242,7 +244,7 @@ export function saveReviewedVoice(run, item, result) {
   if (index < 0 && records.length >= 64) throw new Error('Remove an old result before saving another. This Workbench holds 64 results.');
   const updated = records.slice();
   updated[index < 0 ? records.length : index] = result;
-  writeResults(run, updated);
+  writeAudioProperty(run, 'arisuVoiceProfiles', updated);
   run.submittedVoices = [...run.submittedVoices.filter((entry) => !matches(entry)), result];
   run.refreshVoices();
 }

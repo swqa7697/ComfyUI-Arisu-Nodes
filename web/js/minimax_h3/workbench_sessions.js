@@ -202,6 +202,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       if (waiting) run.preview?.update(job.review.expires_in);
       return;
     }
+    run.selectedUploads = null;
     run.voiceEdits = null;
     run.preview?.close();
     // The native close event runs later. A new revision can already be waiting.

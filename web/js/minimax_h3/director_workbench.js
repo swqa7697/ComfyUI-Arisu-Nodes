@@ -1186,7 +1186,10 @@ app.registerExtension({
       const w = filmWidget(this);
       if (linked || !preservingSelections() || !app.configuringGraph) {
         w.value = clearLocations(w.value);
-        if (this.properties) delete this.properties.directorRenders;
+        if (this.properties) {
+          delete this.properties.directorRenders;
+          delete this.properties.arisuAudioServiceId;
+        }
         if (this.properties?.directorAgent === 'api') delete this.properties.directorSelectionId;
         if (this.properties?.writerAgent === 'api') delete this.properties.writerSelectionId;
         if (linked) notify('warn', 'Film location wire removed. Reselect assets.');

@@ -627,7 +627,12 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       node = makeNode({ id: 1, type: TYPE, graph: inner, ...data });
       node.properties = structuredClone(data.properties);
       definition.prototype.onNodeCreated.call(node);
-      definition.prototype.onConfigure.call(node);
+      app.configuringGraph = true;
+      try {
+        definition.prototype.onConfigure.call(node);
+      } finally {
+        app.configuringGraph = false;
+      }
     };
     extensionNamed('Arisu.MiniMaxH3.PromptWorkbench').init();
     await app.loadGraphData(original, false, false, workflow);
@@ -937,7 +942,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       box.checked = true;
       box.onchange();
     };
-    tick('Upload lead.wav');
+    assert(find(body, 'Upload lead.wav').checked);
     const style = {
       vocal_character: 'poised',
       articulation: null,
@@ -1002,7 +1007,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
         },
       ],
     });
-    assert(!JSON.stringify(saved()).includes('warm') && !JSON.stringify(saved()).includes('listener'));
+    assert(!JSON.stringify(saved()).includes('warm') && !JSON.stringify(saved()).includes(upload.destination));
     const beforeSave = changes;
     const record = {
       version: 1,
@@ -1105,8 +1110,16 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     const previousDialog = openAudio();
     assert(!find(previousDialog, 'Reanalyze saved or cached clips').checked);
 
-    // A fresh editor can reuse saved traits with neither its original session nor the audio service.
+    // A fresh editor restores the service from the workflow, independently of the original session.
     const withVoice = saved();
+    await app.loadGraphData(withVoice, false, false, background);
+    await settle();
+    assert(!previousDialog.open);
+    const restoredDialog = openAudio();
+    assert.equal(find(restoredDialog, 'Audio service').value, audioProfile.id);
+    assert(!find(restoredDialog, 'Reanalyze saved or cached clips').checked);
+
+    // A missing service still allows review of the saved traits.
     const legacy = {
       version: 1,
       id: record.id,
@@ -1119,10 +1132,10 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     withVoice.properties.arisuVoiceProfiles.push(legacy);
     currentStatus = { ...currentStatus, profiles: [] };
     await app.loadGraphData(withVoice, false, false, background);
-    await settle();
+    await refresh();
     assert(find(panel(node), 'Use saved analysis').checked);
     api.responses.push(jsonResponse(202, { id: 'edit-saved' }), jsonResponse(200, { state: 'cancelled' }));
-    assert(!previousDialog.open);
+    assert(!restoredDialog.open);
     const savedDialog = openAudio();
     assert.equal(find(savedDialog, 'Audio service').value, '');
     find(savedDialog, 'Review saved analysis').onclick();
@@ -1207,7 +1220,16 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     t.mock.timers.reset();
 
     // Same IDs in an imported workflow cannot inherit a previous session.
-    await app.loadGraphData(original, true, true, null);
+    await app.loadGraphData(
+      { ...original, properties: { ...original.properties, arisuAudioServiceId: audioProfile.id } },
+      true,
+      true,
+      null,
+    );
+    await settle();
+    const importedAudio = openAudio();
+    assert.equal(find(importedAudio, 'Audio service').value, '');
+    importedAudio.close();
     assert(!find(panel(node), 'Apply Output'));
     assert(!find(panel(node), 'Use saved analysis'));
     app.extensionManager.workflow.openWorkflows = [app.extensionManager.workflow.activeWorkflow];

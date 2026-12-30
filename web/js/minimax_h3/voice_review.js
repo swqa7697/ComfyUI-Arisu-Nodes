@@ -54,8 +54,11 @@ function check(name, checked, change) {
   return el('label', {}, [input, text('span', name)]);
 }
 
-export function uploadReview(review, retry, approve) {
-  const selected = new Map();
+export function uploadReview(run, review, retry, approve) {
+  const eligible = (item) => (retry ? item.retryable : item.status === 'pending');
+  // Reopening the same review must not reselect clips the user unchecked.
+  run.selectedUploads ??= new Map(review.audio.filter(eligible).map((item) => [item.id, item]));
+  const selected = run.selectedUploads;
   const estimate = el('strong', { role: 'status' });
   function update() {
     const clips = [...new Map([...selected.values()].map((item) => [item.group, item])).values()];
@@ -72,9 +75,9 @@ export function uploadReview(review, retry, approve) {
   const rows = review.audio.map((item) => {
     const card = source(item);
     if (item.error) card.append(text('p', item.error, 'warning'));
-    if (retry ? item.retryable : item.status === 'pending') {
+    if (eligible(item)) {
       card.append(
-        check(`Upload ${item.name || item.id}`, false, (on) => {
+        check(`Upload ${item.name || item.id}`, selected.has(item.id), (on) => {
           if (on) selected.set(item.id, item);
           else selected.delete(item.id);
           update();
