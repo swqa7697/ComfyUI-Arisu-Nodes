@@ -74,12 +74,17 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     preview = dialog.locator(".voice-preview")
     expect(preview).to_contain_text("warm")
     expect(preview).not_to_contain_text("calm")
+    expect(preview).to_contain_text("poised")
+    expect(preview).to_contain_text("Mandarin")
+    expect(preview).not_to_contain_text("relief")
+    dialog.get_by_label("Accent", exact=True).fill("Sichuan accent")
     dialog.get_by_label("Texture", exact=True).fill("slightly husky")
     expect(approve).to_be_disabled()
     dialog.get_by_label("Use sample delivery").check()
     dialog.get_by_label("Pace · moderate").check()
     dialog.get_by_role("button", name="Update preview").click()
     expect(preview).to_contain_text("slightly husky")
+    expect(preview).to_contain_text("Sichuan accent")
     expect(preview).to_contain_text("moderate")
     expect(preview).not_to_contain_text("calm")
     contained(page, "dialog.delivery .review-body")
@@ -91,10 +96,12 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     expect(dialog.get_by_role("button", name="Analysis saved", exact=True)).to_be_disabled()
     saved_voices = "id => window.comfyAPI.app.app.graph.getNodeById(id).serialize().properties.arisuVoiceProfiles"
     (result,) = page.evaluate(saved_voices, film_id)
+    assert result["speaking_style"]["accent"] == "Sichuan accent" and result["observed_delivery"]["emotion"] == "relief"
     assert result["voice_profile"]["texture"] == "slightly husky" and result["observed_delivery"]["tone"] == "calm"
     approve.click()
     expect(dialog).to_contain_text("Segment writers (1)")
     expect(dialog.locator("li .voice-preview")).to_contain_text("moderate")
+    expect(dialog.locator("li .voice-preview")).to_contain_text("Sichuan accent")
     approve.click()
     expect(director.locator(".status")).to_contain_text("Output ready")
     library.click()
@@ -134,11 +141,16 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     expect(saved_panel.locator("strong")).to_be_visible()
     expect(saved_panel).to_contain_text("slightly husky")
     expect(saved_panel).to_contain_text("calm")
+    expect(saved_panel).to_contain_text("Sichuan accent")
+    expect(saved_panel).to_contain_text("relief")
     saved_panel.scroll_into_view_if_needed()
     screenshot(page, name, "audio-saved")
     refine.click()
     expect(dialog.get_by_label("Texture", exact=True)).to_have_value("slightly husky")
+    expect(dialog.get_by_label("Accent", exact=True)).to_have_value("Sichuan accent")
     expect(dialog.get_by_label("Use sample delivery")).not_to_be_checked()
+    expect(preview).to_contain_text("Sichuan accent")
+    expect(preview).not_to_contain_text("relief")
     expect(preview).not_to_contain_text("moderate")
     request = server.generation_requests[-1]
     assert request["owner"] != previous["owner"]
@@ -184,7 +196,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
 
         profiles.native = SimpleNamespace(resolve=local_model, catalog=lambda: native)
 
-        def voice_row(sample: Dict[str, Any], traits: Dict[str, Any], delivery: Dict[str, Any]) -> Dict[str, Any]:
+        def voice_row(sample: Dict[str, Any], traits: Dict[str, Any], style: Dict[str, Any], delivery: Dict[str, Any]) -> Dict[str, Any]:
             kept = {key: value for key, value in traits.items() if value}
             return {
                 **sample,
@@ -192,6 +204,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 "selected": True,
                 "delivery_keys": [],
                 "voice_profile": traits,
+                "speaking_style": style,
                 "observed_delivery": delivery,
                 "analysis": {
                     "version": 1,
@@ -199,6 +212,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     "source_kind": "audio",
                     "source_id": sample["id"],
                     "voice_profile": kept,
+                    "speaking_style": {key: value for key, value in style.items() if value},
                 },
             }
 
@@ -289,7 +303,9 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         (result,) = selection["saved"]
                         assert result["id"] == sample["id"] and result["sample_id"] == "a" * 64
                         sample["saved"] = True
-                        review["audio"] = [voice_row(sample, result["voice_profile"], result["observed_delivery"])]
+                        review["audio"] = [
+                            voice_row(sample, result["voice_profile"], result["speaking_style"], result["observed_delivery"])
+                        ]
                     else:
                         sample.update(status="pending", bytes=215000, amount="0.01", currency="USD", group=1)
                         upload.update(
@@ -329,8 +345,17 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         return
                     sample = upload["audio"][0]
                     assert data == {"revision": "upload", "audio_ids": [sample["id"]]}
-                    traits = {"pitch": None, "timbre": "warm", "texture": "husky", "resonance": None, "articulation": None, "accent": None}
-                    review["audio"] = [voice_row(sample, traits, {"pace": "moderate", "tone": "calm", "intensity": None})]
+                    traits = {"pitch": None, "timbre": "warm", "texture": "husky", "resonance": None}
+                    style = {
+                        "vocal_character": "poised",
+                        "articulation": "crisp",
+                        "prosody": "light rising cadence",
+                        "language": "Mandarin",
+                        "dialect": None,
+                        "accent": "soft retroflexes",
+                    }
+                    delivery = {"pace": "moderate", "tone": "calm", "emotion": "relief", "intensity": "soft"}
+                    review["audio"] = [voice_row(sample, traits, style, delivery)]
                     upload.clear()
                     route.fulfill(json={"accepted": True})
                 elif action.endswith("/review-audio"):
@@ -338,15 +363,17 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     (edit,) = data["edits"]
                     assert data["revision"] == "first" and edit["id"] == row["id"] and edit["delivery_keys"] == ["pace"]
                     assert edit["voice_profile"]["texture"] == "slightly husky"
+                    assert edit["speaking_style"]["accent"] == "Sichuan accent" and edit["speaking_style"]["dialect"] is None
                     row.update(edit)
                     row["analysis"]["voice_profile"]["texture"] = "slightly husky"
+                    row["analysis"]["speaking_style"]["accent"] = edit["speaking_style"]["accent"]
                     row["analysis"]["observed_delivery"] = {"pace": "moderate"}
                     review["revision"] = "edited"
                     route.fulfill(json={"review": review})
                 elif action.endswith("/check-audio"):
                     row = review["audio"][0]
                     assert data == {"revision": "edited", "id": row["id"]}
-                    result = {key: row[key] for key in ("id", "start", "end", "voice_profile", "observed_delivery")}
+                    result = {key: row[key] for key in ("id", "start", "end", "voice_profile", "speaking_style", "observed_delivery")}
                     route.fulfill(json={"accepted": True, "result": {"version": 1, "sample_id": "a" * 64, **result}})
                 elif action.endswith("/approve"):
                     assert data["revision"] == ("writers" if approved else review["revision"])

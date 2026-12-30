@@ -925,14 +925,26 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       box.onchange();
     };
     tick('Upload lead.wav');
+    const style = {
+      vocal_character: 'poised',
+      articulation: null,
+      prosody: null,
+      language: 'Mandarin',
+      dialect: 'uncertain',
+      accent: null,
+    };
     const voice = {
       ...row,
       status: 'ok',
       selected: true,
       voice_profile: { pitch: 'mid', timbre: 'light' },
       delivery_keys: [],
-      observed_delivery: { pace: 'slow', tone: 'calm' },
-      analysis: { voice_profile: { pitch: 'mid', timbre: 'light' } },
+      speaking_style: style,
+      observed_delivery: { pace: 'slow', tone: 'calm', emotion: 'delighted' },
+      analysis: {
+        voice_profile: { pitch: 'mid', timbre: 'light' },
+        speaking_style: { vocal_character: 'poised', language: 'Mandarin', dialect: 'uncertain' },
+      },
     };
     const initial = { ...review, revision: 'first', audio: [voice] };
     api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'awaiting_approval', review: initial }));
@@ -947,23 +959,50 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     const timbre = find(body, 'Timbre');
     timbre.value = 'warm';
     timbre.oninput();
+    const dialect = find(body, 'Dialect');
+    dialect.value = '';
+    dialect.oninput();
+    const accent = find(body, 'Accent');
+    accent.value = 'Sichuan accent';
+    accent.oninput();
+    const editedStyle = { ...style, dialect: null, accent: accent.value };
+    const approvedStyle = { vocal_character: 'poised', language: 'Mandarin', accent: accent.value };
     tick('Use sample delivery');
     tick('Pace · slow');
+    tick('Emotion · delighted');
     assert(staleApproval.disabled);
     const corrected = {
       ...voice,
       voice_profile: { pitch: null, timbre: 'warm' },
-      delivery_keys: ['pace'],
-      analysis: { voice_profile: { timbre: 'warm' }, observed_delivery: { pace: 'slow' } },
+      speaking_style: editedStyle,
+      delivery_keys: ['pace', 'emotion'],
+      analysis: {
+        voice_profile: { timbre: 'warm' },
+        speaking_style: approvedStyle,
+        observed_delivery: { pace: 'slow', emotion: 'delighted' },
+      },
     };
     api.responses.push(jsonResponse(200, { review: { ...initial, revision: 'second', audio: [corrected] } }));
     await find(body, 'Update preview').onclick();
     assert.deepEqual(posted('review-audio'), {
       revision: 'first',
-      edits: [{ id: 'voice', selected: true, voice_profile: { pitch: null, timbre: 'warm' }, delivery_keys: ['pace'] }],
+      edits: [
+        {
+          id: 'voice',
+          selected: true,
+          voice_profile: { pitch: null, timbre: 'warm' },
+          speaking_style: editedStyle,
+          delivery_keys: ['pace', 'emotion'],
+        },
+      ],
     });
     const preview = descendants(body).find((item) => item.className === 'voice-preview');
     assert(preview.textContent.includes('warm') && preview.textContent.includes('slow') && !preview.textContent.includes('calm'));
+    assert(
+      preview.textContent.includes('Sichuan accent') &&
+        preview.textContent.includes('delighted') &&
+        !preview.textContent.includes('uncertain'),
+    );
     assert(!JSON.stringify(saved()).includes('warm') && !JSON.stringify(saved()).includes('listener'));
     const beforeSave = changes;
     const record = {
@@ -971,7 +1010,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       id: sample.id,
       sample_id: 'd'.repeat(64),
       ...sample.clip,
-      voice_profile: { ...corrected.voice_profile, texture: null, resonance: null, articulation: null, accent: null },
+      voice_profile: { ...corrected.voice_profile, texture: null, resonance: null },
+      speaking_style: editedStyle,
       observed_delivery: { ...voice.observed_delivery, intensity: null },
     };
     const saveResult = find(body, 'Save analysis result');
@@ -1036,7 +1076,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       saved: true,
       delivery_keys: [],
       note: 'New edit',
-      analysis: { voice_profile: { timbre: 'warm' } },
+      analysis: { voice_profile: { timbre: 'warm' }, speaking_style: approvedStyle },
     };
     const savedReview = { ...initial, revision: 'again', audio: [reopened] };
     api.responses.push(jsonResponse(202, { id: 'restored' }), jsonResponse(200, { state: 'awaiting_approval', review: savedReview }));
@@ -1046,12 +1086,15 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     assert.notEqual(restored.owner, captured.owner);
     assert.deepEqual(restored.options.audio_analysis, { mode: 'voice_profile', saved: [record] });
     const editTrait = find(body, 'Timbre');
-    editTrait.value = 'darker';
+    assert.equal(find(body, 'Accent').value, 'Sichuan accent');
+    editTrait.value = '';
     editTrait.oninput();
-    const replacement = { ...record, voice_profile: { ...record.voice_profile, timbre: 'darker' } };
-    const revised = { ...reopened, ...replacement, analysis: { voice_profile: { timbre: 'darker' } } };
+    const replacement = { ...record, voice_profile: { ...record.voice_profile, timbre: null } };
+    const revised = { ...reopened, ...replacement, analysis: { speaking_style: approvedStyle } };
     api.responses.push(jsonResponse(200, { review: { ...savedReview, revision: 'new', audio: [revised] } }));
     await find(body, 'Update preview').onclick();
+    const styleOnly = descendants(body).find((item) => item.className === 'voice-preview').textContent;
+    assert(styleOnly.includes('poised') && !styleOnly.includes('warm') && !styleOnly.includes('delighted'));
     assert.deepEqual(saved().properties.arisuVoiceProfiles, [record]);
     api.responses.push(jsonResponse(200, { accepted: true, result: replacement }));
     await find(body, 'Save analysis result').onclick();

@@ -8,10 +8,28 @@ const label = (name, input) => el('label', { className: 'field' }, [el('span', {
 const option = (value, textContent, disabled = false) => el('option', { value, textContent, disabled });
 const hint = (textContent) => el('div', { className: 'hint meta', textContent });
 const stored = (node) => (Array.isArray(node?.properties?.arisuVoiceProfiles) ? node.properties.arisuVoiceProfiles : []);
-const phrases = (values) =>
-  Object.values(values ?? {})
-    .filter((value) => typeof value === 'string' && value)
-    .join(', ');
+export const voiceLabel = (key) => {
+  if (key === 'prosody') return 'Rhythm and intonation';
+  if (key === 'vocal_character') return 'Vocal character';
+  return key.charAt(0).toUpperCase() + key.slice(1);
+};
+
+// Keep the field names visible so a language, a dialect and an accent cannot be mistaken for one another.
+export function voiceSummary(item) {
+  const groups = [
+    ['Voice', item?.voice_profile],
+    ['Speaking style', item?.speaking_style],
+    ['Sample delivery', item?.observed_delivery],
+  ];
+  const lines = [];
+  for (const [name, traits] of groups) {
+    const parts = Object.entries(traits ?? {})
+      .filter(([, value]) => typeof value === 'string' && value)
+      .map(([key, value]) => `${voiceLabel(key)} (${value})`);
+    if (parts.length) lines.push(`${name} · ${parts.join(', ')}`);
+  }
+  return lines;
+}
 
 function currentNode(run) {
   const workflow = app.extensionManager?.workflow?.activeWorkflow ?? app.rootGraph ?? app.graph;
@@ -60,12 +78,11 @@ function resultList(run, sources, visible, refresh, expanded) {
         message.textContent = failure.message;
       }
     };
-    const delivery = phrases(item?.observed_delivery);
+    const lines = voiceSummary(item);
     details.append(
       el('div', { className: 'field' }, [
         el('strong', { textContent: name + interval }),
-        hint(phrases(item?.voice_profile) || 'No voice traits'),
-        ...(delivery ? [hint(`Sample delivery · ${delivery}`)] : []),
+        ...(lines.length ? lines.map(hint) : [hint('No voice traits')]),
         el('div', { className: 'actions' }, [remove, message]),
       ]),
     );

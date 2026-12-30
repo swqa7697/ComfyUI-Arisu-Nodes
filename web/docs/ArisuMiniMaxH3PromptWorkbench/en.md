@@ -141,12 +141,24 @@ To get suggested voice traits, open **Settings → Arisu Nodes → Prompt Workbe
 
 1. Select **Voice profile** and an audio service. Selecting a service, opening the workflow and running the graph send no audio for analysis.
 2. Click **Generate prompt**. In **Review audio**, check the destination, model, clip ranges and estimates. Check only the clips you have permission to send and choose **Approve upload**, or **Continue without upload**. Even with a local writer, a remote analysis service receives each approved clip. The request contains the recording and fixed analysis instructions, without filenames, notes, images or film context. Video soundtracks and motion footage are excluded.
-3. In **Review inputs**, check the original note and edit or remove voice traits. Turn off **Use voice profile** for an individual reference to rely on its note. **Use sample delivery** lets you opt into individual observations such as pace. Leave this off for a different performance. Choose **Update preview** after changes. This replaces the previous approval and makes no model call.
+3. In **Review inputs**, check the original note and edit or clear voice qualities and speaking style. Turn off **Use voice profile** for an individual reference to rely on its note. **Use sample delivery** lets you opt into individual observations such as pace. Leave this off for a different performance. Choose **Update preview** after changes. This replaces the previous approval and makes no model call.
 4. Check the writing destination and preview before **Approve and generate**. All writers, including Codex and Grok, require approval with this mode enabled, even when no clips were uploaded. They receive reviewed text and the usual context and attachments. The recording stays out of writing requests. Excluding a voice description keeps the original Hybrid audio binding.
+
+#### Review the voice and performance
+
+| Group | What to check | Use in the next draft |
+| --- | --- | --- |
+| Voice qualities | Relative pitch, timbre, texture and resonance | Included by default |
+| Speaking style | Vocal character, articulation, rhythm and intonation, language, dialect and accent | Included by default |
+| Sample delivery | Pace, tone, emotion and intensity in the recording | Select individual observations for this job |
+
+Keep either of the first two groups or both. Clear uncertain fields. Clearing both groups uses only the note, even if you selected a delivery observation. Vocal character describes the impression a voice gives, such as poised or playful. Tone describes how the line sounds, such as teasing. Emotion describes what the line expresses, such as delight.
+
+For example, a speaker can use Mandarin with a Sichuan accent. Keep **Language** and **Accent** and leave **Dialect** blank unless the recording supports a distinct dialect. Recognition depends on the model and clip. A language hint alone cannot establish which dialect someone speaks. The bundled guides keep the requested language and exact dialogue.
 
 #### Keep a voice for another shot
 
-In **Review inputs**, choose **Save analysis result** for the recording, then save the workflow. This undoable edit stores the reviewed voice traits and all sample delivery observations separately from your reference note. Anyone with the workflow can read them. Updating the preview, approving writing and applying a draft leave the stored result unchanged.
+In **Review inputs**, choose **Save analysis result** for the recording, then save the workflow. This undoable edit stores the reviewed voice qualities, speaking style and all sample delivery observations separately from your reference note. Anyone with the workflow can read them. Updating the preview, approving writing and applying a draft leave the stored result unchanged.
 
 When you reopen the workflow, **Voice profile** defaults to **Use saved results** for references with saved analysis. You can review, edit or exclude the matching traits without the old audio service. **Use sample delivery** starts off for every job. The host checks the source, file version and exact selection. If a result no longer matches, **Use saved results** falls back to notes. To request a fresh analysis, choose an audio service, check **Reanalyze saved clips this time** and approve the individual uploads. Save the new result explicitly to replace the old one.
 
@@ -156,7 +168,7 @@ Each Workbench can hold 64 saved results, including different selections of one 
 
 Workbench can analyze up to 16 distinct selections per job, at most 150 seconds each and 600 seconds total. It sends each approved selection once as mono 16 kHz, 16-bit PCM WAV. The complete request must fit the configured limit and 64 MiB. If speech is unclear, use notes or choose a better sample. After a failed request, you can retry eligible clips explicitly, continue with other results or cancel. Audio and writing share the five-minute limit per review, three retries and one 60-minute generation window. Earlier attempts may have been billed.
 
-The temporary session cache holds up to 64 validated service results for 30 minutes of inactivity. Saved workflow results take priority over cache hits. **Clear audio cache** leaves saved analysis, notes and the current review intact. Workflow files omit recordings, audio service credentials, raw responses, unsaved edits and approvals. For custom guides, each reviewed audio reference can include `audio_analysis.voice_profile` and optional `audio_analysis.observed_delivery`. Treat these as descriptions of a sample. Use the user's notes to assign speakers.
+The temporary session cache holds up to 64 validated service results for 30 minutes of inactivity. Saved workflow results take priority over cache hits. **Clear audio cache** leaves saved analysis, notes and the current review intact. Workflow files omit recordings, audio service credentials, raw responses, unsaved edits and approvals. For custom guides, each reviewed audio reference can include `audio_analysis.voice_profile`, `audio_analysis.speaking_style` or both. Empty groups are omitted. Only selected delivery observations appear in `audio_analysis.observed_delivery`. Treat these as descriptions of a sample. Use the user's notes to assign speakers.
 
 ### Local Models
 

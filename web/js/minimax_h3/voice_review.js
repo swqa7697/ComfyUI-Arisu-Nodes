@@ -1,7 +1,7 @@
 // Only an explicit save copies reviewed analysis into the workflow.
 import { el } from '../common/dom.js';
 import { workbenchRequest } from './agent_settings.js';
-import { saveReviewedVoice } from './voice_profile.js';
+import { saveReviewedVoice, voiceLabel, voiceSummary } from './voice_profile.js';
 
 export const VOICE_STYLE = `
 .delivery [hidden]{display:none!important}
@@ -10,7 +10,9 @@ export const VOICE_STYLE = `
 .delivery .voice-card{border:1px solid var(--border-color,#555);border-inline-start:3px solid var(--arisu-audio);border-radius:5px;padding:10px 12px;overflow-wrap:anywhere}
 .delivery .voice-card input[type=checkbox]{width:17px;height:17px;min-height:0;flex:none;accent-color:var(--arisu-accent)}
 .delivery .voice-card label:has(input[type=checkbox]){min-height:28px;cursor:pointer}
-.delivery .voice-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:6px 10px}
+.delivery .voice-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:6px 10px}
+.delivery .voice-fields.speaking-style{grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr))}
+.delivery .voice-fields strong{grid-column:1/-1}
 .delivery .voice-fields label{display:grid;gap:3px;width:100%;min-width:0}
 .delivery .voice-fields input{width:100%;min-width:0}
 .delivery .voice-card button{justify-self:start}
@@ -32,7 +34,6 @@ const reasons = {
   insufficient_evidence: 'Too little speech to describe this voice.',
 };
 const text = (tag, textContent, className = '') => el(tag, { textContent, className });
-const title = (key) => key[0].toUpperCase() + key.slice(1);
 const time = (value) => Number(value.toFixed(4));
 export const audioCost = (amount, currency) =>
   amount == null ? 'Cost unknown' : `Est. ${currency} ${Number(Number(amount).toPrecision(6))}`;
@@ -100,10 +101,8 @@ export function uploadReview(review, retry, approve) {
 
 export function voicePreview(item) {
   const preview = [`${item.id} · ${item.note || 'No note'}`];
-  if (item.analysis) {
-    for (const [key, value] of Object.entries(item.analysis.voice_profile)) preview.push(`${title(key)} · ${value}`);
-    for (const [key, value] of Object.entries(item.analysis.observed_delivery ?? {})) preview.push(`Delivery · ${key} · ${value}`);
-  } else preview.push(item.reason || 'Notes only');
+  if (item.analysis) preview.push(...voiceSummary(item.analysis));
+  else preview.push(item.reason || 'Notes only');
   return text('p', preview.join('\n'), 'voice-preview');
 }
 
@@ -131,19 +130,34 @@ function saveAnalysis(item, run, revision, valid, busy) {
     save,
     text(
       'p',
-      'Anyone with the workflow can read the saved traits and all sample delivery observations. Your note stays separate. Delivery choices reset each time.',
+      'Saves voice, style and all sample delivery observations separately from your note. Anyone with the workflow can read them. Delivery choices reset each time.',
     ),
     error,
   ]);
 }
 
+function traitFields(name, values, changed, className = 'voice-fields') {
+  const fields = el('div', { className, role: 'group', ariaLabel: name }, [text('strong', name)]);
+  for (const [key, phrase] of Object.entries(values)) {
+    const caption = voiceLabel(key);
+    const input = el('input', { ariaLabel: caption, value: phrase ?? '', placeholder: 'Unspecified', maxLength: 120 });
+    input.oninput = () => {
+      values[key] = input.value.trim() || null;
+      changed();
+    };
+    fields.append(el('label', {}, [text('span', caption), input]));
+  }
+  return fields;
+}
+
 export function voiceReview(run, review, valid, approve, refresh) {
   const usable = review.audio.filter((row) => row.status === 'ok');
   run.voiceEdits ??= {
-    edits: usable.map(({ id, selected, voice_profile, delivery_keys }) => ({
+    edits: usable.map(({ id, selected, voice_profile, speaking_style, delivery_keys }) => ({
       id,
       selected,
       voice_profile: { ...voice_profile },
+      speaking_style: { ...speaking_style },
       delivery_keys: [...delivery_keys],
     })),
     dirty: false,
@@ -156,7 +170,7 @@ export function voiceReview(run, review, valid, approve, refresh) {
       'p',
       !review.audio.length
         ? 'No eligible standalone audio. This request uses notes only.'
-        : 'Check the speaker and edit or clear any uncertain traits. Keep one primary sample if voices conflict. Clearing every trait uses only the note.',
+        : 'Check the speaker and clear uncertain traits. An accent alone does not establish a dialect. Clear both groups to use the note alone.',
     ),
   ]);
   function busy(value) {
@@ -191,26 +205,20 @@ export function voiceReview(run, review, valid, approve, refresh) {
       continue;
     }
     const edit = draft.edits.find((row) => row.id === item.id);
-    const fields = el('div', { className: 'voice-fields' });
-    for (const [key, phrase] of Object.entries(edit.voice_profile)) {
-      const input = el('input', { ariaLabel: title(key), value: phrase ?? '', placeholder: 'Unspecified', maxLength: 120 });
-      input.oninput = () => {
-        edit.voice_profile[key] = input.value.trim() || null;
-        changed();
-      };
-      fields.append(el('label', {}, [text('span', title(key)), input]));
-    }
     const options = el('div', { className: 'delivery-choices' });
     for (const [key, value] of Object.entries(item.observed_delivery)) {
       if (!value) continue;
       options.append(
-        check(`${title(key)} · ${value}`, edit.delivery_keys.includes(key), (on) => {
+        check(`${voiceLabel(key)} · ${value}`, edit.delivery_keys.includes(key), (on) => {
           edit.delivery_keys = on ? [...edit.delivery_keys, key] : edit.delivery_keys.filter((entry) => entry !== key);
           changed();
         }),
       );
     }
-    const traits = el('fieldset', { className: 'voice-list', disabled: !edit.selected }, [fields]);
+    const traits = el('fieldset', { className: 'voice-list', disabled: !edit.selected }, [
+      traitFields('Voice qualities', edit.voice_profile, changed),
+      traitFields('Speaking style', edit.speaking_style, changed, 'voice-fields speaking-style'),
+    ]);
     if (options.children.length) {
       const delivery = el('fieldset', { className: 'voice-list', disabled: !edit.delivery_keys.length }, [options]);
       traits.append(
