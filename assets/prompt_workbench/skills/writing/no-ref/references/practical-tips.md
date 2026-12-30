@@ -9,3 +9,5 @@
 ## A new line in a familiar voice
 
 A calm sample belongs to the heroine. In this shot she warns a friend. With reviewed traits, write `The heroine (S1) spins around and shouts in alarm in her warm, slightly husky voice, <d>[Chinese] 快跑！</d>` With just the role note, use `in her own voice`. Keep the warning and alarm in both versions. Omit the sample's words and calm tone. Where the format uses media tags, cite the assigned Audio source alongside the voice.
+
+If the reviewed style gives Mandarin with a Sichuan accent, you can write `with a light Sichuan accent` outside the dialogue when the target line is in Mandarin. Keep `快跑！` exactly as requested. Leave the dialect unspecified unless provided. A poised vocal character can carry an urgent warning even when the sample sounds relieved. Use the warning's emotion and pace.

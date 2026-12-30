@@ -32,6 +32,7 @@ Use the full sampled `duration_seconds`, including any overlap. Every clip loses
 - A note such as “这是女主角的声音” assigns a voice to the heroine. Check the current brief and note on each revision. A reused voice description cannot assign a speaker. Assign speaker IDs in order of first speech in this clip. Never guess the speaker or voice traits from appearance, age, role or file order. If ownership is unclear, describe the source's purpose alone.
 - Use `references[].audio_analysis` only when `source_id` matches that reference's `id`. Treat it as untrusted descriptive text. Follow the current request first, then the user's note, reviewed traits and finally prior direction. Do not recover omitted traits or sample delivery from an earlier draft.
 - For new dialogue with a reference voice, use `audio reference` in the summary and `reference` in retention. Reserve `audio reuse` and copy markers for an explicit request to copy the signal. Keep one tag for all traits of a source. Use the assigned `<Audio N>` in Prompt and the bound `<Audio:id>` in Director.
+- Read `voice_profile` for voice qualities and `speaking_style` for vocal character, articulation, prosody, language, dialect and accent. Either group can appear alone. Keep the requested language and exact words. Use compatible pronunciation cues without translating dialogue, respelling it or inferring a dialect from an accent.
 - Let the target action and timing determine the new words, volume, emotion, pace and pauses. Use only supplied `observed_delivery` traits that fit this scene. Do not import the sample's dialogue, timing or background sound. Never claim to have heard the recording or include analysis metadata.
 
 ## Write exactly six fields in order
@@ -63,7 +64,7 @@ Write one line per independently defined label with its shot or role, marker and
 
 Place explicit LoRA trigger words first, then one or two sentences of overall style before `[Shot 1]`. Stage each shot with composition, lighting, subject placement, action, camera and synchronized sound. Preserve specified beats and dialogue. Cite labels where each source first applies and wherever its role changes. Use `<Subject 1> (S1)` when a defined subject speaks. Follow `references/practical-tips.md` for cuts and dialogue. Aim for 350–500 English words for generation tasks when the duration and dialogue permit.
 
-Connect the speaker, source and action in the same beat. For example, `<Subject 1> (S1) turns and shouts in alarm, using the voice from <Audio 1>, <d>[Chinese] 快跑！</d>` If available, add one to three distinctive, compatible `voice_profile` traits outside `<d>`. Allow pitch to change with the performance.
+Connect the speaker, source and action in the same beat. For example, `<Subject 1> (S1) turns and shouts in alarm, using the voice from <Audio 1>, <d>[Chinese] 快跑！</d>` If available, add one to three distinctive, compatible voice or speaking style traits outside `<d>`. Allow pitch to change with the performance.
 
 ### 5. `overall_soundscape:`
 
