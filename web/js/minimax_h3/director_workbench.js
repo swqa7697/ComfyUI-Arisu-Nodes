@@ -2,6 +2,7 @@ import { api } from '../../../../scripts/api.js';
 import { app } from '../../../../scripts/app.js';
 import { forwardToCanvas, keepScrollWheel } from '../common/canvas_gestures.js';
 import { closeOnBackdropClick, el } from '../common/dom.js';
+import { AUDIO_ICON } from '../common/resource_browser.js';
 import { installSelectionGuards, preservingSelections, registerSelectionOwner } from '../common/selection_context.js';
 import { moveItem, resourceId } from '../common/shared.js';
 import { registerTakeSource } from '../common/take_sources.js';
@@ -713,6 +714,7 @@ function action(ui, name, fn, disabled = false) {
 
 const FILM = 'Film Setup',
   LIBRARY = 'Asset Library',
+  AUDIO = 'Audio Analysis',
   SEGMENT = 'Edit Segment',
   PROMPT = 'Prompt',
   DIRECTION = 'Direction',
@@ -758,7 +760,8 @@ function openEditor(ui, title, openerKey) {
   const dialog = el('dialog', { className: 'arisu-director-dialog', ariaLabel: title });
   dialog.classList.toggle('film-setup', planning);
   dialog.classList.toggle('segment-dialog', segmentEditor);
-  dialog.classList.toggle('compact', title === LIBRARY);
+  dialog.classList.toggle('compact', title === LIBRARY || title === AUDIO);
+  dialog.classList.toggle('audio-analysis', title === AUDIO);
   const close = ui.button('×', () => dialog.close());
   close.title = close.ariaLabel = 'Close';
   close.className = 'dialog-close';
@@ -832,17 +835,20 @@ function openEditor(ui, title, openerKey) {
       browse.disabled = doc.assets.length >= 256;
     }
     const top = body.scrollTop;
-    const planOpen = planning && body.querySelector('details:not(.saved-voices)')?.open;
+    const planOpen = planning && body.querySelector('details')?.open;
     const revising = segmentEditor && tab === REVISION;
     const agents = planning || revising ? directorAgents(node, state) : null;
-    if (planning) body.replaceChildren(...filmView(ui, doc, agents));
+    if (planning) {
+      body.replaceChildren(...filmView(ui, doc, agents));
+      headActions.replaceChildren(...audioAnalysis(state, doc.assets).writingControls(), close);
+    }
     if (title === LIBRARY) body.replaceChildren(...libraryView(ui, doc));
     if (segmentEditor) {
       const view = { [PROMPT]: promptView, [DIRECTION]: directionView, [BINDINGS]: bindingsView, [REVISION]: revisionView }[tab];
       body.replaceChildren(...view(ui, doc, seg));
     }
     if (revising) body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
-    if (agents || title === LIBRARY) {
+    if (revising || title === LIBRARY || title === AUDIO) {
       const audio = audioAnalysis(state, voiceSources(doc, revising ? seg : null));
       const analyze = () => {
         // Notes and clip overrides can change without rebuilding the editor.
@@ -852,7 +858,11 @@ function openEditor(ui, title, openerKey) {
         dialog.close();
         return sessions.analyze(node, 'director', voiceSources(current, segment), verifyVoice(current, segment));
       };
-      body.append(...audio.controls(() => render(node), analyze, { segmentOnly: revising, library: title === LIBRARY }));
+      const controls = audio.controls(() => render(node), analyze, { segmentOnly: revising, showWriting: revising });
+      if (title === AUDIO) {
+        if (!controls.length) return dialog.close();
+        body.replaceChildren(...controls);
+      } else body.append(...controls);
     }
     if (agents) {
       const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
@@ -900,10 +910,11 @@ function openEditor(ui, title, openerKey) {
       );
     else foot.replaceChildren();
     foot.hidden = !planning && !segmentEditor;
-    const plan = body.querySelector('details:not(.saved-voices)');
-    if (planOpen && plan) plan.open = true;
+    if (planOpen && doc.outline) body.querySelector('details').open = true;
     body.scrollTop = top;
     restore();
+    // Removing a saved result can also remove the focused button.
+    if (title === AUDIO && dialog.open && document.activeElement === document.body) focusEditor();
   };
   dialog.onclose = () => {
     dialog.remove();
@@ -915,15 +926,19 @@ function openEditor(ui, title, openerKey) {
     const opener =
       (openerKey ? Array.from(state.body.querySelectorAll('[data-focus]')).find((button) => button.dataset.focus === openerKey) : null) ??
       state.body.querySelector(`[data-editor="${title}"]`) ??
+      (title === AUDIO ? state.body.querySelector(`[data-editor="${LIBRARY}"]`) : null) ??
       state.body.querySelector('.timeline-head button');
     opener?.focus({ preventScroll: true });
   };
   state.refreshEditor(ui.read());
   document.body.append(dialog);
   dialog.showModal();
-  ((browse && !browse.disabled ? browse : body.querySelector('input,textarea,button:enabled,select')) ?? close).focus({
-    preventScroll: true,
-  });
+  focusEditor();
+
+  function focusEditor() {
+    const first = browse && !browse.disabled ? browse : body.querySelector('input,textarea,button:enabled,select,summary');
+    (first ?? close).focus({ preventScroll: true });
+  }
 }
 
 function sequenceView(ui, doc, times) {
@@ -1063,6 +1078,14 @@ function render(node) {
   const library = launcher(ui, LIBRARY);
   library.ariaLabel = LIBRARY;
   library.append(text('span', String(doc.assets.length), 'count'));
+  const editors = row([launcher(ui, FILM), library]);
+  if (audioAnalysis(state, doc.assets).hasControls()) {
+    const audio = launcher(ui, AUDIO);
+    audio.className = 'audio-launcher';
+    audio.innerHTML = AUDIO_ICON;
+    audio.append(label(AUDIO));
+    editors.append(audio);
+  }
   const agents = directorAgents(node, state);
   const message = state.message || ((run.running || run.hasOutput) && run.directorSubmission?.context);
   const feedback = el('div', { className: 'status', role: 'status' }, [
@@ -1074,10 +1097,7 @@ function render(node) {
   const reviewButton = ui.button('Review Draft', () => review(ui), !run.started && !run.running && !run.hasOutput);
   if (run.hasOutput) reviewButton.className = 'review';
   body.replaceChildren(
-    el('header', { className: 'film-head bar' }, [
-      el('div', {}, [text('h2', 'Film Overview'), meta(summary.join(' · '))]),
-      row([launcher(ui, FILM), library]),
-    ]),
+    el('header', { className: 'film-head bar' }, [el('div', {}, [text('h2', 'Film Overview'), meta(summary.join(' · '))]), editors]),
     el('div', { className: 'workspace' }, [timelinePane]),
     renderControls(ui, doc),
     el('footer', { className: 'bar' }, [

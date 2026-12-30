@@ -112,7 +112,8 @@ export function audioAnalysis(state, sources) {
   const { run } = state;
   const clips = sources.filter((item) => item.kind === 'audio' && !item.muted);
   const active = new Set(clips.map((item) => item.id));
-  const saved = stored(run?.node).filter((item) => active.has(item?.id));
+  const entries = stored(run?.node);
+  const saved = entries.filter((item) => active.has(item?.id));
   const reusable = saved.filter(supportedResult);
   const profiles = (state.agents?.profiles ?? []).filter((row) => row.kind === 'audio');
   const service = profiles.find((row) => row.id === run?.audioId && row.ready);
@@ -135,9 +136,22 @@ export function audioAnalysis(state, sources) {
     };
   }
 
-  function controls(refresh, analyze, { segmentOnly = false, library = false } = {}) {
-    const visible = segmentOnly ? saved : stored(run?.node);
-    if (!run || (!active.size && !run.hasAudioCache && !visible.length)) return [];
+  function writingControls() {
+    if (!saved.length) return [];
+    return [
+      toggle('Use saved analysis', !!writing, (checked) => {
+        run.useSavedVoices = checked;
+      }),
+    ];
+  }
+
+  function hasControls(segmentOnly = false) {
+    return !!(run && (active.size || run.hasAudioCache || (!segmentOnly && entries.length)));
+  }
+
+  function controls(refresh, analyze, { segmentOnly = false, showWriting = true } = {}) {
+    if (!hasControls(segmentOnly)) return [];
+    const visible = segmentOnly ? saved : entries;
     const children = [];
     if (active.size) {
       const picker = el('select', { ariaLabel: 'Audio service' }, [
@@ -176,13 +190,7 @@ export function audioAnalysis(state, sources) {
           );
         }
       }
-      if (!library && saved.length) {
-        children.push(
-          toggle('Use saved analysis', !!writing, (checked) => {
-            run.useSavedVoices = checked;
-          }),
-        );
-      }
+      if (showWriting) children.push(...writingControls());
       children.push(
         hint(
           saved.length && !reusable.length
@@ -216,7 +224,7 @@ export function audioAnalysis(state, sources) {
     }
     return [el('div', { className: 'field voice-settings' }, children)];
   }
-  return { writing, request, controls, saved };
+  return { writing, request, hasControls, controls, writingControls, saved };
 }
 
 /** Commit only after the host and the current editor have checked the submitted selection. */
