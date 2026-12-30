@@ -160,6 +160,8 @@ For example, a speaker can use Mandarin with a Sichuan accent. Keep **Language**
 
 **Save analysis result** works in both the analysis and writing reviews. This undoable edit stores voice qualities, speaking style and all sample delivery observations separately from your reference note. Save the workflow to keep them. Anyone with the workflow can read them. Updating a preview, approving writing or applying a draft leaves the stored result unchanged.
 
+If you edit or delete the audio service during analysis, you can still review and save completed results. If prompted for more uploads, clear the checkboxes and choose **Continue without upload**. Start a new analysis to send any remaining clips.
+
 When you reopen the workflow, **Use saved analysis** is on by default for references with saved results. The host checks the source, file version and exact selection. Unmatched clips use only their notes. **Use sample delivery** starts off for every writing job. Uncheck **Use saved analysis** to use notes alone for all clips.
 
 To edit saved traits without writing or using a service, choose **Saved results only** in **Audio service**, then **Review saved analysis**. For fresh observations, select a service, check **Reanalyze saved or cached clips** if shown, click **Analyze audio** and approve the individual uploads. Save again to replace a result.

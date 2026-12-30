@@ -1095,9 +1095,16 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
 
     // A fresh editor can reuse saved traits with neither its original session nor the audio service.
     const withVoice = saved();
-    const incomplete = { ...record, start: 2, sample_id: 'e'.repeat(64) };
-    delete incomplete.speaking_style;
-    withVoice.properties.arisuVoiceProfiles.push(incomplete);
+    const legacy = {
+      version: 1,
+      id: record.id,
+      start: 2,
+      end: record.end,
+      sample_id: 'e'.repeat(64),
+      voice_profile: { ...record.voice_profile, articulation: 'precise', accent: 'light' },
+      observed_delivery: { pace: 'slow', tone: 'calm', intensity: null },
+    };
+    withVoice.properties.arisuVoiceProfiles.push(legacy);
     currentStatus = { ...currentStatus, profiles: [] };
     await app.loadGraphData(withVoice, false, false, background);
     await settle();
@@ -1132,10 +1139,10 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     await find(body, 'Update preview').onclick();
     const styleOnly = descendants(body).find((item) => item.className === 'voice-preview').textContent;
     assert(styleOnly.includes('poised') && !styleOnly.includes('warm') && !styleOnly.includes('delighted'));
-    assert.deepEqual(saved().properties.arisuVoiceProfiles, [record, incomplete]);
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [record, legacy]);
     api.responses.push(jsonResponse(200, { accepted: true, result: replacement }));
     await find(body, 'Save analysis result').onclick();
-    assert.deepEqual(saved().properties.arisuVoiceProfiles, [replacement, incomplete]);
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [replacement, legacy]);
     assert.equal(widget(node, 'reference_notes').value, editedNotes);
     api.responses.push(jsonResponse(200, { state: 'cancelled' }));
     t.mock.timers.tick(750);
@@ -1143,23 +1150,23 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     const removeResult = find(panel(node), 'Remove saved analysis for lead.wav · 1–4 s');
     removeResult.onclick();
     // An incompatible entry stays visible. An empty selection still requests writing approval.
-    assert.deepEqual(saved().properties.arisuVoiceProfiles, [incomplete]);
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [legacy]);
+    resources({ ...sample, clip: { start: 2, end: 4 } });
     api.responses.push(jsonResponse(202, { id: 'no-match' }), jsonResponse(200, { state: 'cancelled' }));
     find(panel(node), 'Generate Prompt').onclick();
     await settle();
     assert.deepEqual(posted('generate').options.audio_analysis, { mode: 'voice_profile', saved: [] });
 
     // A new result for the same selection can replace the skipped record only on explicit save.
-    resources({ ...sample, clip: { start: 2, end: 4 } });
     currentStatus = { ...currentStatus, profiles: [audioProfile] };
     await refresh();
     select('Audio service', audioProfile.id);
-    const fresh = { ...incomplete, speaking_style: editedStyle };
+    const fresh = { ...record, start: legacy.start, sample_id: legacy.sample_id };
     const cachedReview = { ...initial, audio: [{ ...reopened, ...fresh, seconds: 2, saved: false, cached: true }] };
     api.responses.push(jsonResponse(202, { id: 'replace' }), jsonResponse(200, { state: 'awaiting_approval', review: cachedReview }));
     find(panel(node), 'Analyze audio').onclick();
     await settle();
-    assert.deepEqual(saved().properties.arisuVoiceProfiles, [incomplete]);
+    assert.deepEqual(saved().properties.arisuVoiceProfiles, [legacy]);
     api.responses.push(jsonResponse(200, { accepted: true, result: fresh }));
     await find(body, 'Save analysis result').onclick();
     assert.deepEqual(saved().properties.arisuVoiceProfiles, [fresh]);

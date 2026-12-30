@@ -192,8 +192,6 @@ class GenerationJob:
     def _check_recipients(self):
         """Check only the destinations reserved by the current operation."""
         job = self.job
-        if job.analysis_workbench and not job.selection:
-            return
         roles = [(job.options, job.selection)]
         if job.phase != "write" and job.writer:
             roles.append(job.writer)
@@ -248,6 +246,19 @@ class GenerationJob:
             proposal.update(destination=audio.profile["base_url"] + "/" + audio.profile["chat_path"], model=audio.profile["model"])
         return proposal
 
+    def _audio_upload_ready(self, ids: List[str]) -> bool:
+        """Keep completed clips reviewable if the service changes between uploads."""
+        self._current(before_dispatch=False)
+        try:
+            self._check_recipients()
+        except AgentBusy:
+            for identifier in ids:
+                self.job.audio.rows[identifier].update(
+                    status="excluded", error="Audio service changed or unavailable. Start a new analysis for this clip."
+                )
+            return False
+        return True
+
     def analyze(self):
         """Analyze only approved clips and finish after the user reviews the results."""
         job, owner = self.job, self.owner
@@ -258,7 +269,7 @@ class GenerationJob:
         job.check_preparation_time()
         retry = False
         while any(row["retryable"] if retry else row["status"] == "pending" for row in audio.rows.values()):
-            self._current()
+            self._current(before_dispatch=False)
             self._await_review(
                 {
                     **self._audio_proposal("audio"),
@@ -270,7 +281,8 @@ class GenerationJob:
                 retry,
             )
             for ids in audio.pending:
-                self._current()
+                if not self._audio_upload_ready(ids):
+                    continue
                 sample = audio.samples[ids[0]]
                 with self.lock:
                     self._begin()
@@ -280,7 +292,9 @@ class GenerationJob:
                     for identifier in ids:
                         audio.rows[identifier].update(status="excluded", error="No audio in this selection. Using notes only.")
                     continue
-                self._current()
+                if not self._audio_upload_ready(ids):
+                    del wav
+                    continue
                 key = owner.profiles.credential(audio.profile)
                 with self.lock:
                     self._check()
@@ -317,7 +331,7 @@ class GenerationJob:
                         audio.usage[name] = audio.usage.get(name, 0) + count
             retry = True
         audio.start_review()
-        self._current()
+        self._current(before_dispatch=False)
         self._await_review(self._audio_proposal("audio_result"), False)
 
     def review_audio(self, action: str, value: Dict[str, Any]) -> Dict[str, Any]:
@@ -331,7 +345,7 @@ class GenerationJob:
                 or (not self.recompile and self.review["stage"] != "audio_result")
             ):
                 raise AgentBusy("This voice review is no longer current.")
-            self._current()
+            self._current(before_dispatch=self.review["stage"] != "audio_result")
             if action == "check-audio":
                 if set(value) != {"revision", "id"} or not isinstance(value["id"], str):
                     raise ValueError("No reviewed voice for this source.")
@@ -361,17 +375,19 @@ class GenerationJob:
             retry = self.job.state == "retry_available"
             if not self.review or value.get("revision") != self.review["revision"] or action != ("retry" if retry else "approve"):
                 raise AgentBusy("This review is no longer current.")
-            self._current()
             if self.review["stage"] == "audio":
                 if set(value) != {"revision", "audio_ids"}:
                     raise ValueError("Select audio sources for this review.")
+                self._current(before_dispatch=bool(value["audio_ids"]))
                 count = self.job.audio.approve(value["audio_ids"], retry, MAX_RETRIES - self.retries)
                 if retry:
                     self.retries += count
             elif self.review["stage"] == "audio_result":
+                self._current(before_dispatch=False)
                 if set(value) != {"revision"}:
                     raise ValueError("Finish the reviewed analysis without authorizing more calls.")
             else:
+                self._current()
                 limit = value.get("maximum_calls")
                 if (
                     set(value) != {"revision", "maximum_calls"}

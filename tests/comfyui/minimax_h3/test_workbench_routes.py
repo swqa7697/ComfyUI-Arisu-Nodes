@@ -1493,14 +1493,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     async def authorize(path: str, review: Dict[str, Any], action: str = "approve"):
         await post(path + "/" + action, {"revision": review["revision"], "maximum_calls": review["calls"]["maximum"]})
 
-    async def analyze(
-        rows: List[Dict[str, Any]],
-        ids: Optional[List[str]] = None,
-        *,
-        workbench: str = "prompt",
-        options: Optional[Dict[str, Any]] = None,
-        retries: int = 0,
-    ) -> Tuple[str, Dict[str, Any]]:
+    async def submit_audio(rows: List[Dict[str, Any]], options: Dict[str, Any], workbench: str, retries: int = 0) -> str:
         value = {
             "workflow": "voices",
             "node_id": "w",
@@ -1508,7 +1501,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
             "owner": token,
             "submission_id": uuid.uuid4().hex,
             "sources": rows,
-            "options": options or audio,
+            "options": options,
         }
         if retries:
             for field in ("owner", "submission_id", "workbench"):
@@ -1525,14 +1518,24 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
                 {"sources": [{**rows[0], "path": "../voice.wav"}]},
             ):
                 await post("/analyze-audio", {**value, **invalid}, 400)
-        before = len(uploads)
         pending = await post("/analyze-audio", value, 202)
         assert await post("/analyze-audio", value, 202) == pending
         if retries:
             await post("/analyze-audio", {**value, "workbench": "director"}, 409)
             identity = {key: value[key] for key in ("owner", "submission_id", "workflow", "node_id")}
             await post("/generate", {**identity, "prompt": {}, "options": {"agent": "codex"}}, 409)
-        path = "/jobs/" + pending["id"]
+        return "/jobs/" + pending["id"]
+
+    async def analyze(
+        rows: List[Dict[str, Any]],
+        ids: Optional[List[str]] = None,
+        *,
+        workbench: str = "prompt",
+        options: Optional[Dict[str, Any]] = None,
+        retries: int = 0,
+    ) -> Tuple[str, Dict[str, Any]]:
+        before = len(uploads)
+        path = await submit_audio(rows, options or audio, workbench, retries)
         review = (await poll(path, "awaiting_approval"))["review"]
         assert not calls and len(uploads) == before
         if ids is not None:
@@ -1804,5 +1807,35 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     assert all(row["analysis"] is None for row in review["audio"]) and len(uploads) == 8 and not calls
     await post("/release", {"id": path.split("/")[-1]})
     await poll(path, "cancelled")
+
+    # The service can disappear mid-batch. Stop uploads and let the owner edit and save the successful clip.
+    async def retire_service(profile: Dict[str, Any], *args: Any, **kwargs: Any) -> GenerationResult:
+        response = await exchange(profile, *args, **kwargs)
+        owner.profiles.change({"action": "delete", "kind": "audio", "id": profile["id"], "revision": profile["revision"], "confirm": True})
+        return response
+
+    service = {"kind": "audio", "id": audio["selection_id"], "revision": audio["revision"]}
+    temporary = (await post("/profiles", {**service, "action": "duplicate"}))["profile"]
+    patch.setattr(agent_api, "exchange", retire_service)
+    options = {**audio, "selection_id": temporary["id"], "revision": temporary["revision"]}
+    path, review = await analyze(sources, ["a", "b"], options=options)
+    assert review["audio"][1]["error"] and review["audio"][1]["analysis"] is None
+    revised = (await post(path + "/review-audio", {"revision": review["revision"], "edits": [restored_edit]}))["review"]
+    result = await checked(path, revised, "a")
+    assert result["voice_profile"] == edited
+    assert (await finish(path, revised))["calls_started"] == 1 and len(uploads) == 9
+
+    # A changed profile blocks approval of a new upload, but not continuing with saved text.
+    path = await submit_audio(sources, {**audio, "saved": [result]}, "director")
+    review = (await poll(path, "awaiting_approval"))["review"]
+    updated = {**remote, "protocol": "audio_chat", "model": "another"}
+    changed = (await post("/profiles", {**service, "action": "edit", "profile": updated}))["profile"]
+    await post(path + "/approve", {"revision": review["revision"], "audio_ids": ["b"]}, 409)
+    await post(path + "/approve", {"revision": review["revision"], "audio_ids": []})
+    review = (await poll(path, "awaiting_approval"))["review"]
+    assert await checked(path, review, "a") == result
+    assert not (await finish(path, review))["calls_started"] and len(uploads) == 9
     for row in profiles:
+        if row["kind"] == "audio":
+            row = changed
         owner.profiles.change({"action": "delete", "kind": row["kind"], "id": row["id"], "revision": row["revision"], "confirm": True})
