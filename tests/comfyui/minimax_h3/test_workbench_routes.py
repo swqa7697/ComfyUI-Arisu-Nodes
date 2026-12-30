@@ -1485,6 +1485,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
                 for invalid in (
                     {"reanalyze": True},
                     {"saved": [first, first]},
+                    {"saved": [{k: v for k, v in first.items() if k != "speaking_style"}]},
                     {"saved": [{**first, "voice_profile": {**traits, "pitch": "<Audio 1>"}}]},
                     {"saved": [{**first, "speaking_style": {**style, "tone": "calm"}}]},
                     {"saved": [{**first, "revision": "other"}]},
@@ -1670,11 +1671,14 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     assert [context["references"][0]["audio_analysis"] for _, _, context in calls] == [restored["analysis"]] * 2
     calls.clear()
     stale = {"mode": "voice_profile", "saved": [{**saved, "end": 60}, {**saved, "id": "copy"}]}
-    path = await start("native", analysis=stale, workflow="reopened")
-    review = (await poll(path, "awaiting_approval"))["review"]
-    assert all(row["analysis"] is None and row["error"] for row in review["audio"])
-    await post("/release", {"id": path.split("/")[-1]})
-    await poll(path, "cancelled")
+    # Filtering out every incompatible record must retain the review even for a CLI writer.
+    for provider, selection in (("native", stale), ("codex", {"mode": "voice_profile", "saved": []})):
+        path = await start(provider, analysis=selection, workflow="reopened")
+        review = (await poll(path, "awaiting_approval"))["review"]
+        assert all(row["analysis"] is None and row["error"] for row in review["audio"])
+        assert review["audio"][0]["note"] == note and not calls and len(uploads) == 6
+        await post("/release", {"id": path.split("/")[-1]})
+        await poll(path, "cancelled")
     path = await start("api", analysis=persisted, workflow="reopened")
     review = (await poll(path, "awaiting_approval"))["review"]
     a, duplicate = review["audio"]

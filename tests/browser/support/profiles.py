@@ -117,6 +117,10 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
 
     # Release the old session and remove its audio service. Only the saved workflow can supply these traits.
     saved = page.evaluate("() => window.comfyAPI.app.app.graph.serialize()")
+    records = next(node["properties"]["arisuVoiceProfiles"] for node in saved["nodes"] if str(node["id"]) == str(film_id))
+    incomplete = {key: value for key, value in result.items() if key != "speaking_style"}
+    incomplete.update(sample_id="b" * 64, start=(result["start"] + result["end"]) / 2)
+    records.insert(0, incomplete)
     previous = server.generation_requests[-1]
     with page.expect_response("**/arisu/workbench/release") as released:
         page.evaluate("window.comfyAPI.app.app.graph.clear()")
@@ -138,13 +142,15 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     expect(service_picker).to_have_value("")
     expect(refine).to_be_enabled()
     saved_panel = page.locator("details.saved-voices")
-    expect(saved_panel.locator("strong")).to_be_visible()
+    expect(saved_panel.locator("strong")).to_have_count(2)
+    expect(saved_panel.locator("strong").first).to_be_visible()
     expect(saved_panel).to_contain_text("slightly husky")
     expect(saved_panel).to_contain_text("calm")
     expect(saved_panel).to_contain_text("Sichuan accent")
     expect(saved_panel).to_contain_text("relief")
     saved_panel.scroll_into_view_if_needed()
-    screenshot(page, name, "audio-saved")
+    contained(page, "details.saved-voices")
+    screenshot(page, name, "audio-mixed")
     refine.click()
     expect(dialog.get_by_label("Texture", exact=True)).to_have_value("slightly husky")
     expect(dialog.get_by_label("Accent", exact=True)).to_have_value("Sichuan accent")
@@ -160,8 +166,13 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     screenshot(page, name, "audio-reuse")
     dialog.get_by_role("button", name="Cancel job").click()
     expect(director.locator(".status")).to_contain_text("Generation cancelled")
-    assert page.evaluate(saved_voices, film_id) == [result]
+    assert page.evaluate(saved_voices, film_id) == [incomplete, result]
     edit_segment(page, "Revise Prompt")
+    saved_panel.get_by_role("button", name="Remove saved analysis").first.press("Enter")
+    assert page.evaluate(saved_voices, film_id) == [result]
+    expect(saved_panel.locator("strong")).to_be_visible()
+    saved_panel.scroll_into_view_if_needed()
+    screenshot(page, name, "audio-saved")
     saved_panel.get_by_role("button", name="Remove saved analysis").click()
     page.keyboard.press("Escape")
     assert not page.evaluate(saved_voices, film_id)

@@ -1352,7 +1352,9 @@ def audio_options(value: Any) -> Dict[str, Any]:
     saved = value.get("saved", [])
     if not isinstance(saved, list) or len(saved) > 64 or type(value.get("reanalyze", False)) is not bool:
         raise ValueError("Invalid saved voice selection.")
-    if not saved or value.get("reanalyze") or "selection_id" in value or "revision" in value:
+    # A workflow may have no compatible results left. An explicit empty list keeps
+    # the writing review in place without selecting an upload destination.
+    if "saved" not in value or value.get("reanalyze") or "selection_id" in value or "revision" in value:
         for key in ("selection_id", "revision"):
             if not isinstance(value.get(key), str) or not 1 <= len(value[key]) <= 256 or "\x00" in value[key]:
                 raise ValueError("Choose a saved audio analysis service.")

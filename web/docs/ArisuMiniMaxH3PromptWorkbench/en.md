@@ -160,9 +160,9 @@ For example, a speaker can use Mandarin with a Sichuan accent. Keep **Language**
 
 In **Review inputs**, choose **Save analysis result** for the recording, then save the workflow. This undoable edit stores the reviewed voice qualities, speaking style and all sample delivery observations separately from your reference note. Anyone with the workflow can read them. Updating the preview, approving writing and applying a draft leave the stored result unchanged.
 
-When you reopen the workflow, **Voice profile** defaults to **Use saved results** for references with saved analysis. You can review, edit or exclude the matching traits without the old audio service. **Use sample delivery** starts off for every job. The host checks the source, file version and exact selection. If a result no longer matches, **Use saved results** falls back to notes. To request a fresh analysis, choose an audio service, check **Reanalyze saved clips this time** and approve the individual uploads. Save the new result explicitly to replace the old one.
+When you reopen the workflow, **Voice profile** defaults to **Use saved results** for references with compatible saved analysis. You can review, edit or exclude the matching traits without the old audio service. **Use sample delivery** starts off for every job. The host checks the source, file version and exact selection. If a result no longer matches, **Use saved results** falls back to notes. To request a fresh analysis, choose an audio service, check **Reanalyze saved clips this time** if shown and approve the individual uploads. Save the new result explicitly to replace the old one.
 
-Each Workbench can hold 64 saved results, including different selections of one recording. Open **Saved analysis** and use **Remove** to delete an entry without changing its note. Cancelling writing leaves saved results intact.
+Each Workbench can hold 64 saved results, including different selections of one recording. **Saved analysis** marks entries with an unsupported format and skips them when preparing the draft. You can still read them, analyze the same clip and save a replacement, or use **Remove** to delete an entry without changing its note. If all entries are skipped, **Review notes only** lets you approve writing without an upload. Cancelling writing leaves saved results intact.
 
 #### Limits and session cache
 

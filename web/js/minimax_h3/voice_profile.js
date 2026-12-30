@@ -8,6 +8,17 @@ const label = (name, input) => el('label', { className: 'field' }, [el('span', {
 const option = (value, textContent, disabled = false) => el('option', { value, textContent, disabled });
 const hint = (textContent) => el('div', { className: 'hint meta', textContent });
 const stored = (node) => (Array.isArray(node?.properties?.arisuVoiceProfiles) ? node.properties.arisuVoiceProfiles : []);
+
+// Keep incompatible workflow records readable. The host validates every submitted field and clip.
+function supportedResult(item) {
+  return (
+    item?.version === 1 &&
+    [item.voice_profile, item.speaking_style, item.observed_delivery].every(
+      (group) => group && typeof group === 'object' && !Array.isArray(group),
+    )
+  );
+}
+
 export const voiceLabel = (key) => {
   if (key === 'prosody') return 'Rhythm and intonation';
   if (key === 'vocal_character') return 'Vocal character';
@@ -79,9 +90,11 @@ function resultList(run, sources, visible, refresh, expanded) {
       }
     };
     const lines = voiceSummary(item);
+    const skipped = !supportedResult(item);
+    if (skipped) lines.unshift('To replace this result, analyze the clip again and save the new analysis.');
     details.append(
       el('div', { className: 'field' }, [
-        el('strong', { textContent: name + interval }),
+        el('strong', { textContent: name + interval + (skipped ? ' · Skipped (unsupported format)' : '') }),
         ...(lines.length ? lines.map(hint) : [hint('No voice traits')]),
         el('div', { className: 'actions' }, [remove, message]),
       ]),
@@ -94,16 +107,17 @@ export function audioAnalysis(state, sources) {
   const { run } = state;
   const active = new Set(sources.filter((item) => item.kind === 'audio' && !item.muted).map((item) => item.id));
   const saved = stored(run?.node).filter((item) => active.has(item?.id));
+  const reusable = saved.filter(supportedResult);
   const profiles = (state.agents?.profiles ?? []).filter((row) => row.kind === 'audio');
   const selected = profiles.find((row) => row.id === run?.audioId);
   const enabled = run?.voiceProfile ?? saved.length > 0;
   const error = enabled && !saved.length && !selected?.ready ? 'Select an available audio service or use Notes only.' : '';
   const options = enabled && !error ? { mode: 'voice_profile' } : undefined;
-  if (options && saved.length) options.saved = saved;
+  if (options && saved.length) options.saved = reusable;
   if (options && selected?.ready) {
     options.selection_id = selected.id;
     options.revision = selected.revision;
-    if (saved.length && run.reanalyze) options.reanalyze = true;
+    if (reusable.length && run.reanalyze) options.reanalyze = true;
   }
 
   function controls(refresh, segmentOnly = false) {
@@ -129,7 +143,7 @@ export function audioAnalysis(state, sources) {
     if (available || enabled) inputs.push(label('Audio Analysis', mode));
     if (enabled) {
       const service = el('select', { ariaLabel: 'Audio service' }, [
-        option('', saved.length ? 'Use saved results' : 'Choose a service'),
+        option('', reusable.length ? 'Use saved results' : saved.length ? 'Review notes only' : 'Choose a service'),
         ...profiles.map((row) => option(row.id, row.label, !row.ready)),
         option('manage', 'Audio Analysis settings…'),
       ]);
@@ -154,22 +168,22 @@ export function audioAnalysis(state, sources) {
     if (enabled) {
       if (error) children.push(el('div', { className: 'update-required', textContent: error }));
       if (selected?.ready) children.push(hint(`${selected.model} · ${selected.destination}`));
-      if (saved.length && selected?.ready) {
+      if (reusable.length && selected?.ready) {
         const box = el('input', { type: 'checkbox', ariaLabel: 'Reanalyze saved clips', checked: !!run.reanalyze });
         box.onchange = () => {
           run.reanalyze = box.checked;
         };
         children.push(el('label', { className: 'actions' }, [box, el('span', { textContent: 'Reanalyze saved clips this time' })]));
       }
-      children.push(
-        hint(
-          !available
-            ? 'No active standalone audio for this task. Writing inputs still require approval.'
-            : saved.length && !selected?.ready
-              ? 'Reuse matching results without upload. Other clips use notes. Choose a service to analyze again.'
-              : 'Name the speaker in the notes. Even for local writing, approved clips go to the audio service. You review the text separately.',
-        ),
-      );
+      let guidance =
+        'Name the speaker in the notes. Even for local writing, approved clips go to the audio service. You review the text separately.';
+      if (!available) guidance = 'No active standalone audio for this task. Writing inputs still require approval.';
+      else if (saved.length && !selected?.ready) {
+        guidance = reusable.length
+          ? 'Reuse matching results without upload. Other clips use notes. Choose a service to analyze again.'
+          : 'Review speaker notes without uploading audio. Choose a service to analyze the clips again.';
+      }
+      children.push(hint(guidance));
     } else if (available) children.push(hint('Identify the speaker in the notes. Saved analysis stays separate.'));
     if (visible.length) {
       const expanded = (state.dialog ?? state.body).querySelector?.('.saved-voices')?.open ?? (enabled && saved.length > 0);
@@ -194,7 +208,7 @@ export function audioAnalysis(state, sources) {
     }
     return [el('div', { className: 'field voice-settings' }, children)];
   }
-  return { options, error, controls };
+  return { options, error, controls, saved };
 }
 
 /** Commit only after the host and the current editor have checked the submitted selection. */

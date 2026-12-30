@@ -236,7 +236,8 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       if (audio.error) throw new Error(audio.error);
       run.hasAudio = !!audio.options;
       if (run.hasAudio) {
-        run.submittedVoices = audio.options.saved ?? [];
+        // Include skipped records in the conflict check when replacing a saved selection.
+        run.submittedVoices = audio.saved;
         run.refreshVoices = () => updateRun(run);
         run.reanalyze = false;
       }
