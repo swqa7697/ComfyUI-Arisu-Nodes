@@ -145,14 +145,17 @@ class _Answer:
         choices = value.get("choices")
         if stream and choices == [] and isinstance(usage, dict):
             return
-        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict) or self.finish_reason:
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise InvalidResponse("Expected exactly one assistant answer.")
         choice = choices[0]
         finish = choice.get("finish_reason")
         message = choice.get("delta" if stream else "message")
+        finish_event = (
+            stream and finish is not None and choice.keys() <= {"index", "delta", "finish_reason", "native_finish_reason", "logprobs"}
+        )
         # A standalone finish event may omit delta or send null instead of {}.
         # Never discard a message or a tool request masquerading as a finish event.
-        if stream and message is None and finish is not None and choice.keys() <= {"index", "delta", "finish_reason", "logprobs"}:
+        if finish_event and message is None:
             message = {}
         if choice.get("index", 0) != 0 or not isinstance(message, dict):
             raise InvalidResponse("Invalid assistant response.")
@@ -164,6 +167,11 @@ class _Answer:
         if message.get("refusal") or finish == "content_filter":
             raise Refusal("The API declined the request.")
         text = message.get("content")
+        if self.finish_reason is not None:
+            # A gateway can repeat an empty finish before usage and [DONE].
+            if finish_event and finish == self.finish_reason and message.keys() <= {"role", "content"} and text in (None, ""):
+                return
+            raise InvalidResponse("The API sent additional output or a conflicting finish event after the answer ended.")
         if text is not None:
             if not isinstance(text, str):
                 raise InvalidResponse("Expected assistant text.")

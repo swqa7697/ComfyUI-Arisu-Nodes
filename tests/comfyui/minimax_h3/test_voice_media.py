@@ -195,6 +195,15 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
             assert await asyncio.to_thread(voice_service.analyze, streamed, *live_args) == (response, usage)
             trailer[:] = [meter, {"choices": [{"delta": {"role": None}, "finish_reason": "stop"}]}]
             assert await asyncio.to_thread(voice_service.analyze, streamed, *live_args) == (response, usage)
+            # Venice repeats the empty stop with service metadata before sending usage.
+            empty_stop = {
+                "index": 0,
+                "delta": {"role": "assistant", "content": ""},
+                "finish_reason": "stop",
+                "native_finish_reason": "STOP",
+            }
+            trailer[:] = [{"choices": [empty_stop]}, {"choices": [empty_stop], "service_tier": "default"}, meter]
+            assert await asyncio.to_thread(voice_service.analyze, streamed, *live_args) == (response, usage)
             trailer[:] = [{"choices": [{"delta": None, "finish_reason": "length"}]}, meter]
             with pytest.raises(agent_api.OutputTokenLimit) as limited:
                 await asyncio.to_thread(voice_service.analyze, streamed, *live_args)
@@ -205,6 +214,11 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
             for invalid in (
                 [meter],
                 [stop_event, {"choices": [{"delta": {"content": "unwanted"}}]}],
+                [stop_event, {"choices": [{**empty_stop, "index": 1}]}],
+                [stop_event, {"choices": [{**empty_stop, "finish_reason": "length"}]}],
+                [stop_event, {"choices": [{**empty_stop, "delta": {"content": "unwanted"}}]}],
+                [stop_event, {"choices": [{**empty_stop, "delta": {"reasoning_content": "unwanted"}}]}],
+                [stop_event, {"choices": [{**empty_stop, "message": {"tool_calls": [{"id": "unsafe"}]}}]}],
                 [{"choices": [{"finish_reason": "stop", "message": {"tool_calls": [{"id": "unsafe"}]}}]}],
             ):
                 trailer[:] = invalid
