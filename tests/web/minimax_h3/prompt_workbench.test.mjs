@@ -877,8 +877,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
 
     // Analyze without a writer. Saving the result and writing with it each require another action.
     const sample = { id: 'voice', root: 'input', path: 'lead.wav', kind: 'audio', clip: { start: 1, end: 4 } };
-    const resources = (item) => {
-      widget(studio, 'resources_json').value = JSON.stringify({ ...data, references: [...data.references, item] });
+    const resources = (...items) => {
+      widget(studio, 'resources_json').value = JSON.stringify({ ...data, references: [...data.references, ...items] });
     };
     resources(sample);
     const audioProfile = { kind: 'audio', id: 'listener', label: 'Voice', model: 'listen', revision: 'v2', ready: true };
@@ -1101,12 +1101,48 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     const reused = posted('generate').options;
     assert(!('audio_analysis' in reused));
     assert(Object.values(reused.reference_notes).includes('New edit'));
+    // A repeated selection shares one retry even when it appears after the limit.
+    const clips = [
+      row,
+      ...[2, 3, 4, 5].map((group) => ({ ...row, group, id: `take-${group}`, name: `take-${group}.wav` })),
+      { ...row, id: 'lead-copy' },
+    ];
+    resources(...clips.map(({ id, name }) => ({ ...sample, id, path: name })));
+    await refresh();
     const reanalyze = openAudio();
     tick('Reanalyze saved or cached clips', reanalyze);
-    api.responses.push(jsonResponse(202, { id: 'reanalyze' }), jsonResponse(200, { state: 'cancelled' }));
+    const batch = { ...upload, revision: 'batch', remaining_retries: 3, audio: clips };
+    api.responses.push(jsonResponse(202, { id: 'reanalyze' }), jsonResponse(200, { state: 'awaiting_approval', review: batch }));
     find(reanalyze, 'Analyze audio').onclick();
     await settle();
     assert.deepEqual(posted('analyze-audio').options, { ...analysis.options, saved: [record], reanalyze: true });
+    const retryReview = {
+      ...batch,
+      revision: 'retry',
+      audio: clips.map((item) => ({ ...item, status: 'failed', retryable: true })),
+    };
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'retry_available', review: retryReview }));
+    await find(body, 'Approve upload').onclick();
+    assert.deepEqual(
+      posted('approve').audio_ids,
+      clips.map((item) => item.id),
+    );
+    t.mock.timers.tick(750);
+    await settle();
+    const retryAudio = find(body, 'Approve audio retry');
+    assert(!retryAudio.disabled);
+    tick('Upload take-4.wav');
+    assert(retryAudio.disabled);
+    const second = find(body, 'Upload take-2.wav');
+    second.checked = false;
+    second.onchange();
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'cancelled' }));
+    await retryAudio.onclick();
+    assert.deepEqual(posted('retry'), { revision: 'retry', audio_ids: ['voice', 'take-3', 'lead-copy', 'take-4'] });
+    t.mock.timers.tick(750);
+    await settle();
+    resources(sample);
+    await refresh();
     const previousDialog = openAudio();
     assert(!find(previousDialog, 'Reanalyze saved or cached clips').checked);
 

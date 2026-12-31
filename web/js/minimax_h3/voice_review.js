@@ -56,8 +56,17 @@ function check(name, checked, change) {
 
 export function uploadReview(run, review, retry, approve) {
   const eligible = (item) => (retry ? item.retryable : item.status === 'pending');
-  // Reopening the same review must not reselect clips the user unchecked.
-  run.selectedUploads ??= new Map(review.audio.filter(eligible).map((item) => [item.id, item]));
+  // Initialize once per review. References to the same selection share one retry.
+  if (!run.selectedUploads) {
+    run.selectedUploads = new Map();
+    const groups = new Set();
+    for (const item of review.audio) {
+      if (!eligible(item)) continue;
+      if (retry && groups.size >= review.remaining_retries && !groups.has(item.group)) continue;
+      groups.add(item.group);
+      run.selectedUploads.set(item.id, item);
+    }
+  }
   const selected = run.selectedUploads;
   const estimate = el('strong', { role: 'status' });
   function update() {
