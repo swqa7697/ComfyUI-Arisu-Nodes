@@ -302,13 +302,17 @@ class GenerationJob:
                         raise ValueError("Approved audio call limit reached.")
                     audio.started += 1
                     audio.seconds += sample.selection.duration
-                owner.agents.log(f"[progress] Audio analysis · call {audio.started} of {audio.maximum}")
+                group = audio.rows[ids[0]]["group"]
+                owner.agents.log(f"[progress] Clip {group} · call {audio.started} of {audio.maximum}")
                 try:
-                    result, usage = voice_service.analyze(audio.profile, key, wav, self.deadline, job.cancelled)
+                    result, usage = voice_service.analyze(
+                        audio.profile, key, wav, self.deadline, job.cancelled, owner.agents, audio.started
+                    )
                 except ValueError as error:
                     usage = error.usage if isinstance(error, agent_api.InvalidResponse) else None
                     refused = isinstance(error, voice_service.Refusal)
                     message = "Audio service declined the clip." if refused else "Audio analysis failed or returned invalid data."
+                    owner.agents.log("[error] " + message)
                     with self.lock:
                         audio.uncertain = True
                         for identifier in ids:

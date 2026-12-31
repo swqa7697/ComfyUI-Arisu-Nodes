@@ -895,6 +895,8 @@ function openEditor(ui, title, openerKey) {
     state.refreshEditor = null;
     if (nodes.get(node) !== state) return;
     render(node);
+    // The delayed close event must not take focus back from a new launcher.
+    if (state.body.contains(document.activeElement)) return;
     const opener =
       (openerKey ? Array.from(state.body.querySelectorAll('[data-focus]')).find((button) => button.dataset.focus === openerKey) : null) ??
       state.body.querySelector(`[data-editor="${title}"]`) ??
@@ -1076,6 +1078,7 @@ function render(node) {
           ? [ui.button(job === run ? 'Cancel generation' : 'Cancel analysis', () => sessions.cancelGeneration(job), job.cancelling)]
           : []),
         ...sessions.reviewButton(job),
+        ...sessions.audioButton(job),
         reviewButton,
       ]),
     ]),

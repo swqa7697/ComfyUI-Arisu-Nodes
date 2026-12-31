@@ -161,10 +161,10 @@ def audio_profile(value: Any) -> Dict[str, Any]:
     if (
         generation.get("max_tokens_field") not in ("max_tokens", "max_completion_tokens")
         or generation.get("structured_output") not in ("json_object", "json_schema")
-        or generation.get("stream", False) is not False
+        or type(generation.get("stream", False)) is not bool
     ):
-        raise ValueError("Select a supported token field and a non-streaming JSON response.")
-    data["generation"] = {**generation, "stream": False}
+        raise ValueError("Select a supported token field, JSON response format and streaming option.")
+    data["generation"] = {"stream": False, **generation}
     if data.get("pricing") is not None:
         prices = _fields(data["pricing"], {"currency", "per_minute"})
         if not re.fullmatch("[A-Z]{3}", prices.get("currency", "")) or not re.fullmatch(

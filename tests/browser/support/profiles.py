@@ -6,7 +6,7 @@ import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page, Route, expect
@@ -60,10 +60,12 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
         "Price per minute": "0.12",
     }.items():
         settings.get_by_label(key, exact=True).fill(value)
+    settings.get_by_label("Stream responses", exact=True).check()
     contained(page, ".arisu-agents .profiles")
     settings.locator(".profiles").evaluate("el => el.scrollTop = 0")
     screenshot(page, name, "audio-editor")
-    settings.get_by_role("button", name="Save profile").click()
+    with page.expect_request("**/arisu/workbench/profiles") as created:
+        settings.get_by_role("button", name="Save profile").click()
     settings.get_by_role("button", name="Use profile").click()
     analyze = page.get_by_role("button", name="Analyze audio", exact=True)
     expect(analyze).to_be_enabled()
@@ -95,6 +97,16 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     expect(checkbox).not_to_be_checked()
     checkbox.check()
     dialog.get_by_role("button", name="Approve upload").click()
+    activity_button = director.get_by_role("button", name="Audio Activity")
+    activity_button.click()
+    activity = page.get_by_role("dialog", name="Audio Activity")
+    expect(activity.locator(".log-analysis")).to_contain_text("Checking the speaker")
+    expect(activity.locator(".log-analysis")).to_contain_text("phrase endings")
+    expect(director.get_by_role("button", name="Review analysis", include_hidden=True)).to_have_count(1)
+    expect(dialog).to_have_count(0)
+    contained(page, "dialog.audio-activity")
+    screenshot(page, name, "audio-activity")
+    page.keyboard.press("Escape")
     done = dialog.get_by_role("button", name="Done", exact=True)
     expect(done).to_be_visible()
     approve = dialog.get_by_role("button", name="Approve and generate")
@@ -103,6 +115,11 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     dialog.get_by_label("Accent", exact=True).fill("Sichuan accent")
     dialog.get_by_label("Texture", exact=True).fill("slightly husky")
     expect(done).to_be_disabled()
+    log = dialog.get_by_role("button", name="Audio Activity")
+    log.press("Enter")
+    expect(activity.locator(".log-analysis")).to_contain_text("phrase endings")
+    activity.get_by_role("button", name="Close").click()
+    expect(log).to_be_focused()
     # Reopen on the same turn, before the browser delivers the old dialog's close event.
     director.get_by_role("button", name="Review analysis", include_hidden=True).evaluate(
         """button => { document.querySelector('dialog.delivery[open]').close(); button.click(); }"""
@@ -117,7 +134,7 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     screenshot(page, name, "audio-result")
     serialized = page.evaluate("id=>JSON.stringify(window.comfyAPI.app.app.graph.getNodeById(id).serialize())", film_id)
     assert "slightly husky" not in serialized and "moderate" not in serialized and "voice_profile" not in serialized
-    assert "audio.example.org" not in serialized and "voice-model" not in serialized
+    assert "audio.example.org" not in serialized and "voice-model" not in serialized and "Checking the speaker" not in serialized
     dialog.get_by_role("button", name="Save analysis result", exact=True).click()
     expect(dialog.get_by_role("button", name="Analysis saved", exact=True)).to_be_disabled()
     saved_voices = "id => window.comfyAPI.app.app.graph.getNodeById(id).serialize().properties.arisuVoiceProfiles"
@@ -126,6 +143,10 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     assert result["voice_profile"]["texture"] == "slightly husky" and result["observed_delivery"]["tone"] == "calm"
     done.click()
     expect(director.locator(".status")).to_contain_text("Audio review finished")
+    activity_button.press("Enter")
+    expect(activity.locator(".log-analysis")).to_contain_text("phrase endings")
+    page.keyboard.press("Escape")
+    expect(activity_button).to_be_focused()
     assert len(server.generation_requests) == writing_jobs
     assert page.evaluate(film_json, film_id) == original
 
@@ -343,6 +364,29 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     expect(prompt_note).to_have_value("A different speaker note.")
     assert not page.evaluate(saved_voices, prompt_id)
 
+    # A service can return a valid profile without sharing any reasoning.
+    connection = created.value.post_data_json
+    connection["profile"]["generation"]["stream"] = False
+    profiles.change(connection)
+    launcher.click()
+    service_picker.select_option(label="Voice studio")
+    analyze.click()
+    dialog.get_by_role("button", name="Approve upload").click()
+    expect(done).to_be_visible()
+    page.keyboard.press("Escape")
+    prompt_activity = panel.get_by_role("button", name="Audio Activity")
+    expect(prompt_activity).to_be_in_viewport()
+    screenshot(page, name, "prompt-audio-activity")
+    prompt_activity.click()
+    expect(activity.locator(".log-line")).to_have_count(2)
+    expect(activity.locator(".log-analysis")).to_have_count(0)
+    screenshot(page, name, "audio-no-reasoning")
+    page.keyboard.press("Escape")
+    expect(prompt_activity).to_be_focused()
+    panel.get_by_role("button", name="Review analysis").click()
+    dialog.get_by_role("button", name="Cancel job").click()
+    expect(panel.locator(".status")).to_contain_text("Audio analysis cancelled")
+
 
 def inspect_profiles(page: Page, server: FixtureServer, name: str):
     """Exercise shared API and local profiles, approval, revision and cancellation without Docker."""
@@ -360,6 +404,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
         }
         review: Dict[str, Any] = {}
         audio_request: Dict[str, Any] = {}
+        audio_activity: Optional[ApiActivity] = None
         operations = Operations()
         approved = 0
         cancelled = False
@@ -414,7 +459,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
             }
 
         def handle(route: Route):
-            nonlocal approved, cancelled, audio_request
+            nonlocal approved, cancelled, audio_request, audio_activity
             request = route.request
             action = urlsplit(request.url).path.partition("/arisu/workbench/")[2]
             data = request.post_data_json if request.method == "POST" else {}
@@ -445,9 +490,11 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     route.fulfill(json={"models": ["suggested-model"]})
             elif action == "analyze-audio":
                 audio_request = data
+                operations.begin_logs("audio", "analyze-audio", "synthetic-audio")
                 (source,) = data["sources"]
-                assert data["workbench"] == "director" and "prompt" not in data and "director" not in data
-                assert source["kind"] == "audio" and source["note"] == "The heroine's voice."
+                notes = {"director": "The heroine's voice.", "prompt": "A different speaker note."}
+                assert "prompt" not in data and "director" not in data
+                assert source["kind"] == "audio" and source["note"] == notes[data["workbench"]]
                 assert data["options"]["mode"] == "voice_profile"
                 sample = audio_sample(source)
                 sample.update(status="pending", bytes=215000, amount="0.01", currency="USD", group=1)
@@ -527,6 +574,14 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 if review["stage"] == "audio" and action.endswith("/approve"):
                     sample = review["audio"][0]
                     assert data == {"revision": "upload", "audio_ids": [sample["id"]]}
+                    operations.log("[progress] Clip 1 · call 1 of 1")
+                    audio_activity = ApiActivity(operations, "", 1, reasoning_only=True)
+                    if profiles.resolve({"agent": "audio", **submission["options"]})["generation"]["stream"]:
+                        audio_activity.add("analysis", "Checking the speaker’s pitch and articulation.")
+                        audio_activity.flush()
+                    else:
+                        audio_activity.flush(final=True)
+                        audio_activity = None
                     traits = {"pitch": None, "timbre": "warm", "texture": "husky", "resonance": None}
                     style = {
                         "vocal_character": "poised",
@@ -569,6 +624,9 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                     route.fulfill(body=server.png, content_type="image/png")
                 elif cancelled:
                     route.fulfill(json={"state": "cancelled"})
+                elif analyzing and audio_activity:
+                    status["audio"]["calls_completed"] = 0
+                    route.fulfill(json={**status, "state": "generating", "phase": "audio"})
                 elif approved and analyzing:
                     route.fulfill(json={**status, "state": "complete", "draft": ""})
                 elif approved == 1 and review["stage"] in ("plan", "refine"):
@@ -626,7 +684,15 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                 route.fulfill(json={"released": True})
             elif action == "logs":
                 query = parse_qs(urlsplit(request.url).query)
-                if "job" in query and request.headers.get("x-arisu-owner") == server.generation_requests[-1]["owner"]:
+                if query.get("job") == ["synthetic-audio"]:
+                    assert request.headers["x-arisu-owner"] == audio_request["owner"]
+                    # Keep the call open through the first poll to exercise the live viewer.
+                    if audio_activity and int(query["cursor"][0]):
+                        audio_activity.add("analysis", " I hear clear consonants and a slight rise at phrase endings.")
+                        audio_activity.flush(final=True)
+                        audio_activity = None
+                    route.fulfill(json=operations.read_logs(query.get("session", [""])[0], int(query["cursor"][0]), "synthetic-audio"))
+                elif "job" in query and request.headers.get("x-arisu-owner") == server.generation_requests[-1]["owner"]:
                     route.fulfill(json=operations.read_logs(query.get("session", [""])[0], int(query["cursor"][0]), query["job"][0]))
                 else:
                     route.fulfill(json={"session": "", "cursor": 0, "lines": []})

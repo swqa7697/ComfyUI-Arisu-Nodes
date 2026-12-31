@@ -39,7 +39,7 @@ export const audioCost = (amount, currency) =>
   amount == null ? 'Cost unknown' : `Est. ${currency} ${Number(Number(amount).toPrecision(6))}`;
 function source(item) {
   return el('div', { className: 'voice-card', role: 'group', ariaLabel: item.name || item.id }, [
-    text('strong', [item.name, item.id].filter(Boolean).join(' · ')),
+    text('strong', [item.group && `Clip ${item.group}`, item.name, item.id].filter(Boolean).join(' · ')),
     text(
       'p',
       `${time(item.start)}–${time(item.end)} s · ${time(item.seconds)} s${item.saved ? ' · From saved analysis' : item.cached ? ' · Cached in this session' : ''}`,

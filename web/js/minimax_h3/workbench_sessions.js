@@ -2,6 +2,7 @@ import { api } from '../../../../scripts/api.js';
 import { app } from '../../../../scripts/app.js';
 import { el } from '../common/dom.js';
 import { observeWorkflowLoads } from '../common/selection_context.js';
+import { audioActivityButton } from './agent_activity.js';
 import { generationProgress, reviewDelivery, reviewTitle, usageSummary } from './agent_review.js';
 import { workbenchRequest } from './agent_settings.js';
 import { executionTarget } from './settings_broadcast.js';
@@ -118,6 +119,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.preview?.close();
     if (run.analysis) {
       run.analysis.disposed = true;
+      run.analysis.activity?.close();
       run.analysis.preview?.close();
     }
     if (run.authorization) void workbenchRequest('/release', { workflow: run.workflow, owner: run.authorization }).catch(() => {});
@@ -152,6 +154,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
       for (const owned of sessions.values())
         for (const run of owned.values()) {
           run.activity?.close();
+          run.analysis?.activity?.close();
           currentJob(run).preview?.close();
         }
     },
@@ -175,6 +178,12 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
 
   function wait(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function audioButton(run) {
+    const activity = audioActivityButton(run);
+    run.audioButton = activity[0];
+    return activity;
   }
 
   function reviewButton(run) {
@@ -216,7 +225,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     function present() {
       if (!node || loading || run.owner !== workflowOwner() || run.node !== node) return;
       if (run.epoch !== epoch || run.review?.review.revision !== revision) return;
-      const editor = nodes.get(node)?.dialog;
+      const editor = run.backend === 'audio' && run.activity?.open ? run.activity : nodes.get(node)?.dialog;
       if (editor?.open) editor.addEventListener('close', present, { once: true });
       else if (!document.querySelector?.('dialog[open]')) reviewDelivery(run, cancelGeneration);
     }
@@ -243,6 +252,7 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     const session = nodes.get(node)?.run;
     if (!session || currentJob(session).running) return;
     session.activity?.close();
+    session.analysis?.activity?.close();
     session.analysis = null;
     if (analyzing) {
       session.authorization ??= identity();
@@ -342,6 +352,11 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         // A freshly compiled voice preview supersedes a poll already in flight.
         if (beforePoll !== run.review?.review.revision) continue;
         run.backend = job.backend ?? run.backend;
+        // Saved results and cache hits have no service call or reasoning to display.
+        if (analyzing && !run.activityJob && job.audio?.calls_started) {
+          run.activityJob = run.job;
+          updateRun(run);
+        }
         if (analyzing && !run.cacheCleared && (job.audio?.calls_completed || job.review?.audio?.some((row) => row.cached)))
           session.hasAudioCache = true;
         run.timingUnavailable = false;
@@ -414,5 +429,5 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
     run.node = null;
     bindSession(node);
   }
-  return { bindSession, views, updateRun, generate, analyze, cancelGeneration, resetSession, reviewButton, remove };
+  return { bindSession, views, updateRun, generate, analyze, cancelGeneration, resetSession, reviewButton, audioButton, remove };
 }

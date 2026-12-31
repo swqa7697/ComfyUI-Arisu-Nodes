@@ -1,4 +1,4 @@
-"""One approved WAV per fixed voice-description request, without tools or activity text."""
+"""One approved WAV per request, with provider reasoning separate from validated voice traits."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import threading
 from typing import Any, Dict, Optional, Tuple
 
 from . import agent_api
+from .agent_activity import ApiActivity, Operations
 from .agent_backends import MAX_REQUEST
 from .core import h3_json
 
@@ -116,7 +117,7 @@ def _payload(profile: Dict[str, Any], encoded: str) -> bytes:
         "messages": [{"role": "system", "content": task}, {"role": "user", "content": content}],
         options["max_tokens_field"]: options["output_tokens"],
         "response_format": response,
-        "stream": False,
+        "stream": options["stream"],
     }
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
 
@@ -127,16 +128,17 @@ def request_size(profile: Dict[str, Any], wav_bytes: int) -> int:
 
 
 def analyze(
-    profile: Dict[str, Any], key: str, wav: bytes, deadline: float, cancelled: threading.Event
+    profile: Dict[str, Any], key: str, wav: bytes, deadline: float, cancelled: threading.Event, operations: Operations, call: int
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, int]]]:
-    """Send only the approved sample. Keep provider responses and credentials out of diagnostics."""
+    """Show only redacted reasoning. Keep the raw answer out of activity, even on validation failure."""
     limit = min(MAX_REQUEST, profile["capabilities"]["max_request_bytes"])
     if request_size(profile, len(wav)) > limit:
         raise ValueError("The selected sample exceeds the audio request limit.")
     body = _payload(profile, base64.b64encode(wav).decode("ascii"))
     if len(body) > limit:
         raise ValueError("The encoded request exceeds the audio request limit.")
-    result = asyncio.run(agent_api.exchange(profile, key, body, deadline, cancelled))
+    activity = ApiActivity(operations, key, call, reasoning_only=True)
+    result = asyncio.run(agent_api.exchange(profile, key, body, deadline, cancelled, activity))
     try:
         if len(result.text.encode()) > 32 * 1024:
             raise ValueError

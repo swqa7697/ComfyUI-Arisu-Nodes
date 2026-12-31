@@ -22,6 +22,7 @@ from aiohttp.test_utils import TestServer
 from src.arisu_nodes.common.media import revision_for
 from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE
 from src.arisu_nodes.minimax_h3 import voice_media, voice_service
+from src.arisu_nodes.minimax_h3.agent_activity import Operations
 from src.arisu_nodes.minimax_h3.agent_backends import Profiles
 from src.arisu_nodes.minimax_h3.core import Resource
 from tests.support.media import make_av
@@ -91,6 +92,11 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
     assert not profiles.change({**ref, "action": "duplicate"})["profile"]["ready"]
     saved = profiles.resolve({"agent": "audio", "selection_id": row["id"], "revision": row["revision"]})
     with pytest.raises(ValueError):
+        profiles.change({**ref, "action": "edit", "profile": {**profile, "generation": {**profile["generation"], "stream": 1}}})
+    streaming = {**profile, "generation": {**profile["generation"], "stream": True}}
+    live = profiles.change({"kind": "audio", "action": "create", "profile": streaming, "secret": secret})["profile"]
+    streamed = profiles.resolve({"agent": "audio", "selection_id": live["id"], "revision": live["revision"]})
+    with pytest.raises(ValueError):
         profiles.credential({**saved, "protocol": "writing", "models_path": None})
 
     traits = {"pitch": None, "timbre": "warm", "texture": "husky", "resonance": None}
@@ -109,15 +115,17 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
         "speaking_style": style,
         "observed_delivery": {"pace": None, "tone": "reassuring", "emotion": "relief", "intensity": "soft"},
     }
-    message = {"role": "assistant", "content": json.dumps(response)}
+    message = {"role": "assistant", "content": json.dumps(response), "reasoning_content": "Listening " + secret}
     received = []
+    operations = Operations()
+    operations.begin_logs("audio", "analyze-audio", "voice")
 
-    async def endpoint(request: web.Request) -> web.Response:
+    async def endpoint(request: web.Request) -> web.StreamResponse:
         assert request.headers["Authorization"] == "Bearer " + secret
         raw = await request.read()
-        assert len(raw) == voice_service.request_size(saved, selection.wav_bytes)
         assert all(value.encode() not in raw for value in (item.path, item.id, secret))
         body = json.loads(raw)
+        assert len(raw) == voice_service.request_size(streamed if body["stream"] else saved, selection.wav_bytes)
         assert "tools" not in body
         [system, user] = body["messages"]
         assert system["role"] == "system"
@@ -128,6 +136,27 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
             actual = np.frombuffer(clip.readframes(8000), dtype="<i2")
             assert not actual[:3900].any() and not actual[4500:].any() and actual[4100] < -9000
         received.append(True)
+        if body["stream"]:
+            stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await stream.prepare(request)
+            chunks = (
+                {"reasoning_content": "Checking pitch " + secret[:8]},
+                {"reasoning_content": secret[8:] + " " + block["input_audio"]["data"], "content": message["content"][:30]},
+                {"reasoning_content": " and tone", "content": message["content"][30:]},
+            )
+            for index, delta in enumerate(chunks):
+                chunk = {"choices": [{"delta": delta, "finish_reason": "stop" if index == len(chunks) - 1 else None}]}
+                await stream.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+                if not index:
+                    # Hold the answer until the first redacted preview is available.
+                    for _ in range(100):
+                        if "Checking pitch" in str(operations.read_logs(job="voice")):
+                            break
+                        await asyncio.sleep(0.02)
+                    else:
+                        raise AssertionError("Missing live preview")
+            await stream.write(b"data: [DONE]\n\n")
+            return stream
         return web.json_response({"choices": [{"message": message, "finish_reason": "stop"}]})
 
     async def scenario():
@@ -141,12 +170,20 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
                 return original(session, method, fixture.make_url("/v1/chat/completions"), **kwargs)
 
             monkeypatch.setattr(aiohttp.ClientSession, "request", route)
-            args = (profiles.credential(saved), wav, deadline, stop)
+            args = (profiles.credential(saved), wav, deadline, stop, operations, 1)
             result, _ = await asyncio.to_thread(voice_service.analyze, saved, *args)
             assert result == response
             with pytest.raises(ValueError):
                 await asyncio.to_thread(voice_service.analyze, {**saved, "capabilities": {"max_request_bytes": len(wav)}}, *args)
             assert len(received) == 1
+            live_args = (profiles.credential(streamed), wav, deadline, stop, operations, 2)
+            assert (await asyncio.to_thread(voice_service.analyze, streamed, *live_args))[0] == response
+            logs = operations.read_logs(job="voice")["lines"]
+            entries = [entry for line in logs for entry in json.loads(line.removeprefix("ARISU_ACTIVITY "))["entries"]]
+            assert len({entry["id"] for entry in entries}) == 2 and all(entry["kind"] == "analysis" for entry in entries)
+            assert "Listening" in str(logs) and "and tone" in str(logs)
+            assert all(marker not in str(logs) for marker in (secret[:8], "UklGR", "voice_profile", "Sichuan"))
+            message.pop("reasoning_content")
             unusable = {
                 "status": "unusable",
                 "reason": "multiple_speakers",
@@ -177,6 +214,7 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
                 with pytest.raises(ValueError) as raised:
                     await asyncio.to_thread(voice_service.analyze, saved, *args)
                 assert secret not in str(raised.value)
+            assert all(value not in str(operations.read_logs()) for value in (secret, "voice_profile", "unwanted", "Sichuan"))
 
     asyncio.run(scenario())
     changed = profiles.change({**ref, "action": "edit", "profile": {**profile, "chat_path": "other"}})

@@ -172,6 +172,7 @@ function connectionForm(saved, fetchModels, audio) {
     generation.structured_output ?? (audio ? 'json_object' : 'fenced_json'),
   );
   const timeout = numeric('Timeout (seconds)', generation.timeout_seconds ?? 120, 1, 3600);
+  const stream = check('Stream responses', generation.stream);
   const currency = input('Currency', pricing?.currency, { placeholder: '3-letter code', maxLength: 3 });
   for (const control of [bytes, output, timeout]) control.required = true;
   const readGeneration = () => ({
@@ -179,6 +180,7 @@ function connectionForm(saved, fetchModels, audio) {
     max_tokens_field: tokenField.value,
     structured_output: structured.value,
     timeout_seconds: readNumber(timeout),
+    stream: stream.control.checked,
   });
   if (audio) {
     const language = input('Language hint', saved.language ?? 'auto', { placeholder: 'auto or e.g. zh-CN' });
@@ -188,6 +190,8 @@ function connectionForm(saved, fetchModels, audio) {
         note('Use a Chat Completions endpoint that accepts WAV input and returns structured voice descriptions. Saving sends no audio.'),
         ...connection,
         fields(field(model), field(language), field(structured)),
+        stream.field,
+        note('Enable streaming only if the service supports it for audio. Audio Activity shows any reasoning the service shares.'),
         title('Limits'),
         fields(field(bytes), field(output), field(tokenField), field(timeout)),
         title('Pricing · optional'),
@@ -200,7 +204,7 @@ function connectionForm(saved, fetchModels, audio) {
           protocol: 'audio_chat',
           language: language.value.trim() || 'auto',
           capabilities: { max_request_bytes: readNumber(bytes) },
-          generation: { ...readGeneration(), stream: false },
+          generation: readGeneration(),
         });
         if (price.value || currency.value) data.profile.pricing = { currency: currency.value.toUpperCase(), per_minute: price.value };
         return data;
@@ -221,7 +225,6 @@ function connectionForm(saved, fetchModels, audio) {
   vision.control.onchange = updateVision;
   updateVision();
   const effort = select('Reasoning effort', [{ id: '', label: 'Model default' }, ...API_EFFORTS], generation.reasoning_effort ?? '');
-  const stream = check('Stream responses', generation.stream);
   const temperature = numeric('Temperature', generation.temperature ?? '', 0, 2, 'any');
   const topP = numeric('Top P', generation.top_p ?? '', 0, 1, 'any');
   const seed = numeric('Seed', generation.seed ?? '', 0, Number.MAX_SAFE_INTEGER);
@@ -271,7 +274,6 @@ function connectionForm(saved, fetchModels, audio) {
         generation: {
           ...readGeneration(),
           reasoning_effort: effort.value || undefined,
-          stream: stream.control.checked,
           temperature: readNumber(temperature),
           top_p: readNumber(topP),
           seed: readNumber(seed),
