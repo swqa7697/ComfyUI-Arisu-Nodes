@@ -21,7 +21,7 @@ from aiohttp.test_utils import TestServer
 
 from src.arisu_nodes.common.media import revision_for
 from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE
-from src.arisu_nodes.minimax_h3 import voice_media, voice_service
+from src.arisu_nodes.minimax_h3 import agent_api, voice_media, voice_service
 from src.arisu_nodes.minimax_h3.agent_activity import Operations
 from src.arisu_nodes.minimax_h3.agent_backends import Profiles
 from src.arisu_nodes.minimax_h3.core import Resource
@@ -116,6 +116,7 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
         "observed_delivery": {"pace": None, "tone": "reassuring", "emotion": "relief", "intensity": "soft"},
     }
     message = {"role": "assistant", "content": json.dumps(response), "reasoning_content": "Listening " + secret}
+    trailer = []
     received = []
     operations = Operations()
     operations.begin_logs("audio", "analyze-audio", "voice")
@@ -145,7 +146,8 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
                 {"reasoning_content": " and tone", "content": message["content"][30:]},
             )
             for index, delta in enumerate(chunks):
-                chunk = {"choices": [{"delta": delta, "finish_reason": "stop" if index == len(chunks) - 1 else None}]}
+                finish = "stop" if not trailer and index == len(chunks) - 1 else None
+                chunk = {"choices": [{"delta": delta, "finish_reason": finish}]}
                 await stream.write(("data: " + json.dumps(chunk) + "\n\n").encode())
                 if not index:
                     # Hold the answer until the first redacted preview is available.
@@ -155,6 +157,8 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
                         await asyncio.sleep(0.02)
                     else:
                         raise AssertionError("Missing live preview")
+            for chunk in trailer:
+                await stream.write(("data: " + json.dumps(chunk) + "\n\n").encode())
             await stream.write(b"data: [DONE]\n\n")
             return stream
         return web.json_response({"choices": [{"message": message, "finish_reason": "stop"}]})
@@ -183,6 +187,29 @@ def test_approved_clip_is_trimmed_before_resampling_and_analysis(tmp_path: Path,
             assert len({entry["id"] for entry in entries}) == 2 and all(entry["kind"] == "analysis" for entry in entries)
             assert "Listening" in str(logs) and "and tone" in str(logs)
             assert all(marker not in str(logs) for marker in (secret[:8], "UklGR", "voice_profile", "Sichuan"))
+            # A finish-only choice can omit delta. Usage is metadata, never a second answer.
+            usage = {"prompt_tokens": 123, "completion_tokens": 456}
+            meter = {"choices": [], "usage": usage}
+            stop_event = {"choices": [{"index": 0, "finish_reason": "stop"}]}
+            trailer[:] = [stop_event, meter]
+            assert await asyncio.to_thread(voice_service.analyze, streamed, *live_args) == (response, usage)
+            trailer[:] = [meter, {"choices": [{"delta": {"role": None}, "finish_reason": "stop"}]}]
+            assert await asyncio.to_thread(voice_service.analyze, streamed, *live_args) == (response, usage)
+            trailer[:] = [{"choices": [{"delta": None, "finish_reason": "length"}]}, meter]
+            with pytest.raises(agent_api.OutputTokenLimit) as limited:
+                await asyncio.to_thread(voice_service.analyze, streamed, *live_args)
+            assert limited.value.usage == usage
+            trailer[:] = [{"choices": [{"finish_reason": "content_filter"}]}]
+            with pytest.raises(voice_service.Refusal):
+                await asyncio.to_thread(voice_service.analyze, streamed, *live_args)
+            for invalid in (
+                [meter],
+                [stop_event, {"choices": [{"delta": {"content": "unwanted"}}]}],
+                [{"choices": [{"finish_reason": "stop", "message": {"tool_calls": [{"id": "unsafe"}]}}]}],
+            ):
+                trailer[:] = invalid
+                with pytest.raises(agent_api.InvalidResponse):
+                    await asyncio.to_thread(voice_service.analyze, streamed, *live_args)
             message.pop("reasoning_content")
             unusable = {
                 "status": "unusable",

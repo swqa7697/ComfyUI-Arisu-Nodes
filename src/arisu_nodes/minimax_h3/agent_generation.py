@@ -311,7 +311,15 @@ class GenerationJob:
                 except ValueError as error:
                     usage = error.usage if isinstance(error, agent_api.InvalidResponse) else None
                     refused = isinstance(error, voice_service.Refusal)
-                    message = "Audio service declined the clip." if refused else "Audio analysis failed or returned invalid data."
+                    if refused:
+                        message = "Audio service declined the clip."
+                    elif isinstance(error, agent_api.OutputTokenLimit):
+                        message = "The audio service reached its output token limit. Reasoning also counts toward this limit."
+                    elif isinstance(error, agent_api.InvalidResponse):
+                        # Only the transport's fixed diagnostics are safe for both Activity and the review.
+                        message = str(error)
+                    else:
+                        message = "Audio analysis failed. Check the audio service and try again."
                     owner.agents.log("[error] " + message)
                     with self.lock:
                         audio.uncertain = True

@@ -152,6 +152,8 @@ Activity shows the reasoning the service shares in `reasoning_content`. With **S
 
 Only the current operation’s activity is available. Reasoning stays out of saved results, workflows and writing requests. The [API stream and reasoning preview limits](#api-profiles) also apply to audio. The final voice description must fit within 32 KiB.
 
+If you see reasoning followed by an error, check **Audio Activity** or the clip card before retrying. The service still needs to finish the answer and return a valid voice profile. If the stream ends without a completion marker, turn off **Stream responses** and start a new analysis. If the service reaches the token limit, check **Output limit (tokens)**. Reasoning can use part of that limit. A retry uses the original settings and may incur another charge.
+
 #### Review the voice and performance
 
 | Group | What to check | Use in the next draft |

@@ -143,21 +143,25 @@ class _Answer:
             if all(type(n) is int and 0 <= n <= 10**9 for n in counts.values()):
                 self.usage = counts
         choices = value.get("choices")
-        if stream and choices == [] and isinstance(usage, dict) and self.finish_reason:
+        if stream and choices == [] and isinstance(usage, dict):
             return
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict) or self.finish_reason:
             raise InvalidResponse("Expected exactly one assistant answer.")
         choice = choices[0]
+        finish = choice.get("finish_reason")
         message = choice.get("delta" if stream else "message")
-        if (
-            choice.get("index", 0) != 0
-            or not isinstance(message, dict)
-            or message.get("role", "assistant" if stream else None) != "assistant"
-        ):
+        # A standalone finish event may omit delta or send null instead of {}.
+        # Never discard a message or a tool request masquerading as a finish event.
+        if stream and message is None and finish is not None and choice.keys() <= {"index", "delta", "finish_reason", "logprobs"}:
+            message = {}
+        if choice.get("index", 0) != 0 or not isinstance(message, dict):
+            raise InvalidResponse("Invalid assistant response.")
+        role = message.get("role")
+        if role != "assistant" and not (stream and role is None):
             raise InvalidResponse("Invalid assistant response.")
         if any(message.get(key) for key in ("tool_calls", "function_call", "audio", "tool_call_id")):
             raise InvalidResponse("The API attempted an unsupported tool or audio response.")
-        if message.get("refusal") or choice.get("finish_reason") == "content_filter":
+        if message.get("refusal") or finish == "content_filter":
             raise Refusal("The API declined the request.")
         text = message.get("content")
         if text is not None:
@@ -169,9 +173,9 @@ class _Answer:
                     f"The assistant answer exceeds the Workbench limit of {OUTPUT_LIMIT // 1024} KiB. Request a shorter answer."
                 )
             self.content.extend(encoded)
-        self.finish_reason = choice.get("finish_reason")
-        if self.finish_reason not in (None, "stop", "length"):
+        if finish not in (None, "stop", "length"):
             raise InvalidResponse("The API did not confirm normal completion.")
+        self.finish_reason = finish
         reasoning = message.get("reasoning_content")
         if text or (isinstance(reasoning, str) and reasoning):
             self.progress()
@@ -187,8 +191,10 @@ class _Answer:
                 "Increase Requested tokens or lower Reasoning effort in the profile, then start a new generation."
             )
         text = self.content.decode("utf-8")
-        if self.finish_reason != "stop" or not text.strip():
-            raise InvalidResponse("The API did not finish a nonempty answer.")
+        if self.finish_reason != "stop":
+            raise InvalidResponse("The API did not confirm normal completion.")
+        if not text.strip():
+            raise InvalidResponse("The API returned no answer text.")
         return GenerationResult(text, self.usage)
 
 
@@ -335,18 +341,18 @@ async def exchange(
             activity.flush(final=True)
         return result
     except aiohttp.ConnectionTimeoutError:
-        raise ValueError("The connection to the API timed out.") from None
+        raise InvalidResponse("The connection to the API timed out.") from None
     except aiohttp.SocketTimeoutError:
         seconds = profile["generation"]["timeout_seconds"]
-        raise ValueError(f"The API stream timed out after {seconds} s without data.") from None
+        raise InvalidResponse(f"The API stream timed out after {seconds} s without data.") from None
     except asyncio.TimeoutError:
         if data is not None and profile["generation"]["stream"] and time.monotonic() < deadline:
-            raise ValueError("The API request timed out before the stream started.") from None
-        raise ValueError("The API request timed out.") from None
+            raise InvalidResponse("The API request timed out before the stream started.") from None
+        raise InvalidResponse("The API request timed out.") from None
     except InvalidResponse:
         raise
     except (OSError, aiohttp.ClientError, UnicodeError, ValueError):
-        raise ValueError("Could not reach the configured HTTPS endpoint or read its response.") from None
+        raise InvalidResponse("Could not reach the configured HTTPS endpoint or read its response.") from None
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

@@ -1374,8 +1374,12 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         if profile.get("protocol") == "audio_chat":
             assert block["type"] == "input_audio"
             uploads.append(block["input_audio"]["data"])
-            if len(uploads) <= 3:
+            if len(uploads) == 1:
                 raise agent_api.InvalidResponse("Temporary failure")
+            if len(uploads) == 2:
+                return GenerationResult('{"private-field":1,"private-field":2}')
+            if len(uploads) == 3:
+                return GenerationResult('{"private-field":"unreviewed"}')
             reply = {
                 "status": "ok",
                 "reason": None,
@@ -1546,9 +1550,16 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
             assert (await client.post("/arisu/workbench" + path + "/approve", json=decision)).status == 404
             await post(path + "/approve", decision)
             await post(path + "/approve", decision, 409)
+            failures = set()
             for attempt in range(retries):
                 retry_review = (await poll(path, "retry_available"))["review"]
                 assert not calls and retry_review["stage"] == "audio" and len(uploads) == before + attempt + 1
+                # Distinguish transport, JSON and trait failures without exposing provider data.
+                [reason] = {row["error"] for row in retry_review["audio"] if row["retryable"]}
+                logs = owner.agents.read_logs(job=path.split("/")[-1])["lines"]
+                assert reason and reason not in failures and reason in logs[-1]
+                assert "private-field" not in str((retry_review, logs))
+                failures.add(reason)
                 await post(path + "/retry", {**decision, "revision": retry_review["revision"]})
             review = (await poll(path, "awaiting_approval"))["review"]
         assert review["stage"] == "audio_result" and not calls
