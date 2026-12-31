@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
-from contract import INPUTS, SKILL, MissingFile, context, skill_text
+from contract import INPUTS, MAX_TEXT, SKILL, MissingFile, context, skill_text
 
 ROOT = INPUTS
 MAX_MESSAGE = 1024 * 1024
@@ -21,7 +21,9 @@ class InvalidArguments(ValueError):
 def call(name: str, arguments: Dict[str, Any], root: Path = ROOT, skill: Path = SKILL) -> Dict[str, Any]:
     """Read metadata and skill text only, never image bytes."""
     if name == "get_context" and arguments == {}:
-        value = json.dumps(context(root), ensure_ascii=False)
+        value = json.dumps(context(root), ensure_ascii=False, separators=(",", ":"))
+        if len(value.encode("utf-8")) > MAX_TEXT:
+            raise ValueError("serialized context exceeds limit")
     elif name == "read_skill" and isinstance(arguments, dict) and set(arguments) == {"path"} and isinstance(arguments["path"], str):
         try:
             value = skill_text(arguments["path"], skill)
@@ -36,9 +38,8 @@ def call(name: str, arguments: Dict[str, Any], root: Path = ROOT, skill: Path = 
                 "content": [
                     {
                         "type": "text",
-                        "text": "No staged skill document exists at that relative path. Read SKILL.md for the main guide. "
-                        "For Director, copy the writer's path from director.writing_skills in get_context. "
-                        "Resolve each reference from that writer's directory and retry read_skill.",
+                        "text": "That document is unavailable. Check guide_documents in get_context. "
+                        "Resolve references relative to the directory containing SKILL.md and retry read_skill.",
                     }
                 ],
             }
@@ -64,8 +65,7 @@ def respond(message: Dict[str, Any], root: Path = ROOT, skill: Path = SKILL) -> 
                 },
                 {
                     "name": "read_skill",
-                    "description": "Read SKILL.md for the main guide. In Director, read writers at their director.writing_skills[].path "
-                    "and resolve references from the selected writer's directory.",
+                    "description": "Read a document from the current guide. Use exact relative paths from guide_documents in get_context.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {"path": {"type": "string"}},

@@ -7,9 +7,11 @@ import { moveItem, resourceId } from '../common/shared.js';
 import { registerTakeSource } from '../common/take_sources.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
 import { agentStatus, openAgentSettings } from './agent_settings.js';
+import { filmAgents } from './director_agents.js';
 import {
   ASPECTS,
   clearLocations,
+  DEFAULT_DIRECTOR,
   emptyPlan,
   OVERLAP_WINDOWS,
   readDocument,
@@ -30,9 +32,10 @@ import {
   takeLocation,
 } from './director_render.js';
 import { applyDraft, openDirectorReview } from './director_review.js';
-import { DIRECTOR_STYLE } from './director_style.js';
 import { executionTarget } from './settings_broadcast.js';
-import { generationTime, workbenchSessions } from './workbench_sessions.js';
+import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
+import { audioLauncher, installWorkbenchStyles, retainFocus } from './workbench_dialog.js';
+import { currentJob, generationTime, workbenchSessions } from './workbench_sessions.js';
 
 const TYPE = 'ArisuMiniMaxH3DirectorWorkbench';
 const nodes = new WeakMap();
@@ -57,7 +60,21 @@ const sessions = workbenchSessions(
 );
 const filmWidget = (node) => node.widgets.find((w) => w.name === 'film_json');
 const read = (node) => readDocument(filmWidget(node).value);
-const selectedAgent = (node) => (node.properties?.directorAgent === 'grok' ? 'grok' : 'codex');
+function directorAgents(node, state) {
+  return filmAgents(node, state, (modify, fromPicker = false) => {
+    if (nodes.get(node) !== state) return;
+    node.graph?.beforeChange?.();
+    if (fromPicker) node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
+    try {
+      node.properties ??= {};
+      modify(node.properties);
+    } finally {
+      node.graph?.afterChange?.();
+      if (fromPicker) node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
+    }
+    render(node);
+  });
+}
 const selected = (doc) => doc.segments.find((segment) => segment.id === doc.selected);
 const label = (textContent) => el('span', { textContent });
 const row = (children) => el('div', { className: 'actions' }, children);
@@ -123,15 +140,30 @@ function controls(node) {
     } else input.oninput = () => update(input.value);
     return el('label', { className: 'field' }, [label(name), input]);
   }
-  function select(name, value, choices, update) {
+  function select(name, value, choices, update, caption = name) {
     const input = el(
       'select',
       { ariaLabel: name },
       choices.map(([id, title]) => el('option', { value: id, textContent: title })),
     );
     input.value = value;
-    input.onchange = () => update(input.value);
-    return el('label', { className: 'field' }, [label(name), input]);
+    if (state.dialog?.classList.contains('film-setup')) {
+      const showSelection = () => {
+        input.title = input.selectedOptions[0]?.text ?? '';
+      };
+      showSelection();
+      input.addEventListener('change', showSelection);
+    }
+    // The modal handles keyboard selection without a canvas mouseup to record the edit.
+    input.onchange = () => {
+      node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
+      try {
+        update(input.value);
+      } finally {
+        node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
+      }
+    };
+    return el('label', { className: 'field' }, [label(caption), input]);
   }
   function check(name, checked, update, disabled = false) {
     const input = el('input', { type: 'checkbox', checked: !!checked, ariaLabel: name, disabled });
@@ -155,16 +187,20 @@ function controls(node) {
   };
 }
 const paired = (...items) => el('div', { className: 'paired' }, items);
-function skillChoices(state, current) {
+function directorSkills(state) {
+  return state.agents?.director_skills ?? [{ id: DEFAULT_DIRECTOR, name: 'sequence-director' }];
+}
+function skillChoices(catalog, current) {
+  const choices = catalog.map(({ id, name }) => [id, id.startsWith('custom:') ? `${name} · custom` : name]);
+  if (current && !catalog.some((s) => s.id === current)) choices.push([current, `${current} (unavailable)`]);
+  return choices;
+}
+function writerChoices(state, current) {
   const catalog = state.agents?.writing_skills ?? [
     { id: 'bundled:no-ref', name: 'no-ref' },
     { id: 'bundled:with-ref', name: 'with-ref' },
   ];
-  return [
-    ['', 'Automatic'],
-    ...catalog.map((s) => [s.id, s.name]),
-    ...(current && !catalog.some((s) => s.id === current) ? [[current, current + ' (unavailable)']] : []),
-  ];
+  return [['', 'Automatic'], ...skillChoices(catalog, current)];
 }
 function hasInstructions(input, message) {
   input.setCustomValidity(input.value.trim() ? '' : message);
@@ -183,7 +219,7 @@ function filmRequirements(ui, doc) {
   );
   field.classList.add('film-requirements');
   const input = field.querySelector('textarea');
-  input.rows = 11;
+  input.rows = 14;
   input.placeholder = 'Describe the film in your own words, or paste a Markdown brief.';
   return field;
 }
@@ -227,7 +263,7 @@ function generationRange(ui, film) {
     const input = el('input', { type: 'range', min: '5', max: '15', step: '0.1', value, ariaLabel: name });
     const display = label('');
     const show = () => {
-      display.textContent = input.value + ' s';
+      display.textContent = `${input.value} s`;
       input.setAttribute('aria-valuetext', display.textContent);
     };
     show();
@@ -257,59 +293,69 @@ function generationRange(ui, film) {
         next.film.max_seconds = lastHigh;
       }, false);
   }
-  return [paired(low.field, high.field), warning];
+  return [low.field, high.field, warning];
 }
 
-function filmView(ui, doc) {
+function filmView(ui, doc, agents) {
   const f = doc.film;
-  const update = (key) => (value) =>
-    ui.change((next) => {
-      next.film[key] = value;
-    }, false);
+  const update =
+    (key, refresh = false) =>
+    (value) =>
+      ui.change((next) => {
+        next.film[key] = value;
+      }, refresh);
   const minutes = runtimeMinutes(f.target_runtime);
   const legacyTarget =
     f.target_runtime && minutes === ''
-      ? row([meta('Saved target: ' + f.target_runtime), ui.button('Clear target', () => saveTarget(null))])
+      ? row([meta(`Saved target: ${f.target_runtime}`), ui.button('Clear target', () => saveTarget(null))])
       : null;
   const saveTarget = (value) => {
-    update('target_runtime')(value === null ? '' : value + ' min');
+    update('target_runtime')(value === null ? '' : `${value} min`);
     legacyTarget?.remove();
   };
   return [
     columns(
       filmRequirements(ui, doc),
-      el('div', { className: 'stack' }, [
-        group('Canvas & Timing', [
-          paired(
-            ui.select(
-              'Film Aspect Ratio',
-              f.aspect_ratio,
-              ASPECTS.map((k) => [k, k]),
-              update('aspect_ratio'),
-            ),
-            filmNumber('Megapixels', f.megapixels, { min: '0.1', max: '16', required: true }, update('megapixels')),
+      group('Canvas & Timing', [
+        paired(
+          ui.select(
+            'Film Aspect Ratio',
+            f.aspect_ratio,
+            ASPECTS.map((k) => [k, k]),
+            update('aspect_ratio'),
           ),
-          ...generationRange(ui, f),
-          filmNumber('Target Film Runtime (minutes, optional)', minutes, { min: '0', placeholder: 'Approximate total length' }, saveTarget),
-          ...(legacyTarget ? [legacyTarget] : []),
-        ]),
-        group('Planning', [
-          paired(
-            ui.select('Writing Skill for the Film', f.writing_skill, skillChoices(ui.state, f.writing_skill), update('writing_skill')),
-            ui.select(
-              'Keyframe Picture Tags',
-              f.frame_picture_tags,
-              [
-                ['after_refs', 'After references'],
-                ['before_refs', 'Before references'],
-                ['none', 'No keyframe tags'],
-              ],
-              update('frame_picture_tags'),
-            ),
-          ),
-        ]),
+          filmNumber('Megapixels', f.megapixels, { min: '0.1', max: '16', required: true }, update('megapixels')),
+        ),
+        ...generationRange(ui, f),
+        filmNumber('Target Film Runtime (minutes, optional)', minutes, { min: '0', placeholder: 'Approximate total length' }, saveTarget),
+        ...(legacyTarget ? [legacyTarget] : []),
+        ui.select(
+          'Keyframe Picture Tags',
+          f.frame_picture_tags,
+          [
+            ['after_refs', 'After references (default)'],
+            ['before_refs', 'Before references'],
+            ['none', 'No keyframe tags'],
+          ],
+          update('frame_picture_tags'),
+        ),
       ]),
     ),
+    el('div', { className: 'film-agents' }, [
+      agents.director.panel(
+        ui,
+        ui.select(
+          'Director Skill',
+          f.director_skill,
+          skillChoices(directorSkills(ui.state), f.director_skill),
+          update('director_skill', true),
+        ),
+      ),
+      agents.writer.panel(
+        ui,
+        ui.select('Writing Skill for the Film', f.writing_skill, writerChoices(ui.state, f.writing_skill), update('writing_skill')),
+      ),
+    ]),
     ...(doc.outline
       ? [
           el('details', {}, [
@@ -318,7 +364,8 @@ function filmView(ui, doc) {
             el('p', { textContent: doc.continuity }),
             ...Object.entries(doc.coverage).map(([requirement, ids]) => {
               const segments = doc.segments.flatMap((segment, i) => (ids.includes(segment.id) ? [i + 1] : []));
-              return el('p', { textContent: requirement + ' — ' + (segments.length ? 'Segment ' + segments.join(', ') : 'Uncovered') });
+              const coverage = segments.length ? `Segment ${segments.join(', ')}` : 'Uncovered';
+              return el('p', { textContent: `${requirement} — ${coverage}` });
             }),
           ]),
         ]
@@ -479,7 +526,7 @@ function bindingsView(ui, doc, seg) {
     columns(
       group('Asset Bindings', [meta('Only these assets are sent to Hybrid for this segment.'), bindingView(ui, doc, seg)]),
       group('Writing Skill', [
-        ui.select('Segment Writing Skill', seg.skill, skillChoices(ui.state, seg.skill), (v) =>
+        ui.select('Segment Writing Skill', seg.skill, writerChoices(ui.state, seg.skill), (v) =>
           modify((s) => {
             s.skill = v;
             s.skill_locked = !!v;
@@ -566,6 +613,40 @@ async function startRender(ui, remaining) {
   }
 }
 
+function voiceSources(doc, segment) {
+  if (!segment) return doc.assets;
+  const bound = new Map(segment.bindings.filter((binding) => binding.role === 'audio').map((binding) => [binding.asset_id, binding]));
+  return doc.assets
+    .filter((asset) => bound.has(asset.id))
+    .map((asset) => ({
+      ...asset,
+      clip: bound.get(asset.id).clip ?? asset.clip,
+    }));
+}
+
+function verifyVoice(doc, segment) {
+  return (current, item) => {
+    const next = read(current);
+    checkVoiceSource(
+      doc.assets.find((row) => row.id === item.id),
+      next.assets.find((row) => row.id === item.id),
+    );
+    if (!segment) return;
+    const currentSegment = next.segments.find((s) => s.id === segment.id && s.uid === segment.uid);
+    const bound = (seg) => seg?.bindings.find((binding) => binding.asset_id === item.id && binding.role === 'audio');
+    if (!bound(currentSegment) || JSON.stringify(bound(currentSegment)) !== JSON.stringify(bound(segment)))
+      throw new Error('The segment binding changed. Reopen the review.');
+  };
+}
+
+function analyzeAudio(node, selectedSegment) {
+  // Notes and clip overrides can change without rebuilding the editor.
+  const current = read(node);
+  const segment = selectedSegment && current.segments.find((s) => s.id === selectedSegment.id && s.uid === selectedSegment.uid);
+  if (selectedSegment && !segment) return;
+  return sessions.analyze(node, 'director', voiceSources(current, segment), verifyVoice(current, segment));
+}
+
 async function generate(ui, task) {
   const { state, node } = ui;
   const doc = read(node);
@@ -573,30 +654,37 @@ async function generate(ui, task) {
   const refine = task === 'refine';
   const draft = refine ? state.revisions.get(doc.selected) : null;
   let submittedRun;
-  await sessions.generate(node, async (_, run) => {
-    submittedRun = run;
-    const previousSegment = index > 0 && doc.segments[index].transition === 'continuation' ? index : null;
-    const submitted = refine ? { request: draft.request, previousSegment, uid: doc.segments[index].uid } : { brief: doc.film.brief };
-    submitted.assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
-    run.directorSubmission = submitted;
-    state.message = '';
-    const target = executionTarget(node);
-    if (!target) throw new Error('The Director is absent from this workflow.');
-    const agent = selectedAgent(node);
-    const predecessor = refine && (await revisionFootage(node, doc, index));
-    if (refine) submitted.context = predecessor ? `Requested tail frames from segment ${index}.` : 'Using the film plan.';
-    return {
-      node_id: target.id,
-      prompt: { [target.id]: { class_type: TYPE, inputs: { film_json: JSON.stringify(doc) } } },
-      director: {
-        task,
-        request: draft?.request ?? '',
-        reselect_skill: !!draft?.reselect && !doc.segments[index]?.skill_locked,
-        ...(predecessor && { predecessor }),
-      },
-      options: { agent },
-    };
-  });
+  await sessions.generate(
+    node,
+    async (_, run) => {
+      submittedRun = run;
+      const previousSegment = index > 0 && doc.segments[index].transition === 'continuation' ? index : null;
+      const submitted = refine ? { request: draft.request, previousSegment, uid: doc.segments[index].uid } : { brief: doc.film.brief };
+      submitted.assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
+      run.directorSubmission = submitted;
+      if (run.hasAudio) run.verifyVoiceSource = verifyVoice(doc, refine ? doc.segments[index] : null);
+      state.message = '';
+      const target = executionTarget(node);
+      if (!target) throw new Error('The Director is absent from this workflow.');
+      const { options, error } = directorAgents(node, state);
+      if (error) throw new Error(error);
+      const reselect = !!draft?.reselect && !doc.segments[index]?.skill_locked;
+      const predecessor = refine && (await revisionFootage(node, doc, index));
+      if (refine) submitted.context = predecessor ? `Requested tail frames from segment ${index}.` : 'Using the film plan.';
+      return {
+        node_id: target.id,
+        prompt: { [target.id]: { class_type: TYPE, inputs: { film_json: JSON.stringify(doc) } } },
+        director: {
+          task,
+          request: submitted.request ?? '',
+          reselect_skill: reselect,
+          ...(predecessor && { predecessor }),
+        },
+        options,
+      };
+    },
+    voiceSources(doc, refine ? doc.segments[index] : null),
+  );
   // Keep failed requests for a retry, and preserve edits made while the submitted revision was running.
   if (draft && submittedRun?.hasOutput && state.revisions.get(doc.selected) === draft) {
     state.revisions.delete(doc.selected);
@@ -615,7 +703,8 @@ function review(ui) {
         const draft = JSON.parse(run.draft);
         change(run.node, (doc) => applyDraft(doc, draft, run.directorSubmission));
         if (draft.segments) nodes.get(run.node)?.revisions.clear();
-        run.status = 'Draft applied';
+        if (!run.analysis?.running) run.analysis = null;
+        run.status = ['Draft applied', run.usage].filter(Boolean).join(' · ');
         sessions.updateRun(run);
       } catch (e) {
         ui.error(e.message);
@@ -645,35 +734,14 @@ function launcher(ui, title) {
   return button;
 }
 
-// A render can follow a select change, a graph edit, or an asynchronous status update.
-// Keep the active control, caret and scroll when its part of the form still exists.
-function retainFocus(root) {
-  const active = document.activeElement;
-  if (!root.contains(active)) return () => {};
-  const asset = active.closest('[data-asset]')?.dataset.asset;
-  const key = (control) => control.dataset.focus ?? control.ariaLabel ?? control.textContent;
-  const selector = 'button,input,textarea,select,summary';
-  const matches = () =>
-    Array.from(root.querySelectorAll(selector)).filter(
-      (control) =>
-        control.tagName === active.tagName && key(control) === key(active) && control.closest('[data-asset]')?.dataset.asset === asset,
-    );
-  const index = matches().indexOf(active);
-  const start = active.selectionStart,
-    end = active.selectionEnd;
-  return () => {
-    const next = matches()[index];
-    next?.focus({ preventScroll: true });
-    if (start != null && next?.setSelectionRange) next.setSelectionRange(start, end);
-  };
-}
-
 function openEditor(ui, title, openerKey) {
   const { state, node } = ui;
   if (state.dialog?.open) return;
   const segmentEditor = title === SEGMENT;
+  const planning = title === FILM;
   let tab = PROMPT;
   const dialog = el('dialog', { className: 'arisu-director-dialog', ariaLabel: title });
+  dialog.classList.toggle('film-setup', planning);
   dialog.classList.toggle('segment-dialog', segmentEditor);
   dialog.classList.toggle('compact', title === LIBRARY);
   const close = ui.button('×', () => dialog.close());
@@ -684,7 +752,11 @@ function openEditor(ui, title, openerKey) {
   const heading = text('h2', title);
   const context = text('small', '');
   const browse = title === LIBRARY ? assetButton(ui, 'Browse assets', 'plus', () => browseAssets(ui)) : null;
-  const clearSegments = title === FILM ? ui.button('Clear all segments', () => confirmClearSegments(ui, dialog, clearSegments)) : null;
+  const settings = planning
+    ? ui.button('Settings', () => openAgentSettings().addEventListener('close', () => refresh(node), { once: true }))
+    : null;
+  settings?.setAttribute('aria-haspopup', 'dialog');
+  const clearSegments = planning ? ui.button('Clear all segments', () => confirmClearSegments(ui, dialog, clearSegments)) : null;
   clearSegments?.setAttribute('aria-haspopup', 'dialog');
   const headActions = row(browse ? [browse, close] : [close]);
   const head = el('header', { className: 'dialog-head bar' }, [el('div', { className: 'dialog-title' }, [heading, context]), headActions]);
@@ -694,7 +766,7 @@ function openEditor(ui, title, openerKey) {
     const button = ui.button(name, () => {
       tab = name;
       body.scrollTop = 0;
-      state.refreshEditor(ui.read());
+      state.refreshEditor({ doc: ui.read() });
     });
     button.setAttribute('role', 'tab');
     button.id = `director-tab-${segmentId}-${index}`;
@@ -721,7 +793,7 @@ function openEditor(ui, title, openerKey) {
   closeOnBackdropClick(dialog);
   dialog.addEventListener('keydown', (event) => event.stopPropagation());
   state.dialog = dialog;
-  state.refreshEditor = (doc) => {
+  state.refreshEditor = ({ doc }) => {
     const seg = selected(doc);
     if (segmentEditor && (!seg || seg.id !== segmentId)) {
       dialog.close();
@@ -745,21 +817,34 @@ function openEditor(ui, title, openerKey) {
       browse.disabled = doc.assets.length >= 256;
     }
     const top = body.scrollTop;
-    const planOpen = body.querySelector('details')?.open;
-    if (title === FILM) body.replaceChildren(...filmView(ui, doc));
+    const planOpen = planning && body.querySelector('details')?.open;
+    const revising = segmentEditor && tab === REVISION;
+    const agents = planning || revising ? directorAgents(node, state) : null;
+    if (planning) {
+      body.replaceChildren(...filmView(ui, doc, agents));
+      headActions.replaceChildren(...audioAnalysis(state, doc.assets).writingControls(), close);
+    }
     if (title === LIBRARY) body.replaceChildren(...libraryView(ui, doc));
     if (segmentEditor) {
       const view = { [PROMPT]: promptView, [DIRECTION]: directionView, [BINDINGS]: bindingsView, [REVISION]: revisionView }[tab];
       body.replaceChildren(...view(ui, doc, seg));
     }
-    const planning = title === FILM;
-    if (planning || (segmentEditor && tab === REVISION)) {
-      const provider = state.agents?.agents?.[selectedAgent(node)];
+    if (revising) {
+      body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
+      const audio = audioAnalysis(state, voiceSources(doc, seg));
+      const analyze = () => {
+        dialog.close();
+        return analyzeAudio(node, seg);
+      };
+      body.append(...audio.controls(() => render(node), analyze, { segmentOnly: true }));
+    }
+    if (agents) {
+      const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
       if (clearSegments) {
         const records = node.properties?.directorRenders;
         const hasWork =
           doc.segments.length ||
-          state.run?.running ||
+          currentJob(state.run)?.running ||
           state.run?.status ||
           state.revisions.size ||
           records?.pending ||
@@ -767,32 +852,16 @@ function openEditor(ui, title, openerKey) {
         clearSegments.disabled = !hasWork || !!state.rendering;
       }
       foot.replaceChildren(
-        row([
-          ui.select(
-            'Agent',
-            selectedAgent(node),
-            [
-              ['codex', 'Codex'],
-              ['grok', 'Grok'],
-            ],
-            (v) => {
-              node.graph?.beforeChange?.();
-              node.graph?.canvasAction?.((canvas) => canvas.emitBeforeChange?.());
-              try {
-                node.properties ??= {};
-                node.properties.directorAgent = v;
-              } finally {
-                node.graph?.afterChange?.();
-                node.graph?.canvasAction?.((canvas) => canvas.emitAfterChange?.());
-              }
-              render(node);
-            },
-          ),
-          ui.button('Agent settings', () => openAgentSettings(selectedAgent(node))),
-          ...(!provider?.ready
-            ? [provider?.update_required ? text('p', provider.error, 'update-required') : meta('Agent unavailable')]
-            : []),
-        ]),
+        ...(settings ? [settings] : []),
+        meta(
+          missingDirector
+            ? 'Choose an available Director Skill in Film Setup.'
+            : agents.error
+              ? 'Check the agent settings.'
+              : revising
+                ? 'Agent changes apply to the whole film.'
+                : 'Edits are saved as you work.',
+        ),
         row([
           ...(clearSegments ? [clearSegments] : []),
           action(
@@ -804,7 +873,7 @@ function openEditor(ui, title, openerKey) {
               dialog.close();
               return generate(ui, planning ? 'plan' : 'refine');
             },
-            !provider?.ready || state.run?.running,
+            missingDirector || !!agents.error || currentJob(state.run)?.running,
           ),
         ]),
       );
@@ -815,7 +884,7 @@ function openEditor(ui, title, openerKey) {
       );
     else foot.replaceChildren();
     foot.hidden = !planning && !segmentEditor;
-    if (planOpen && body.querySelector('details')) body.querySelector('details').open = true;
+    if (planOpen && doc.outline) body.querySelector('details').open = true;
     body.scrollTop = top;
     restore();
   };
@@ -826,18 +895,19 @@ function openEditor(ui, title, openerKey) {
     state.refreshEditor = null;
     if (nodes.get(node) !== state) return;
     render(node);
+    // The delayed close event must not take focus back from a new launcher.
+    if (state.body.contains(document.activeElement)) return;
     const opener =
       (openerKey ? Array.from(state.body.querySelectorAll('[data-focus]')).find((button) => button.dataset.focus === openerKey) : null) ??
       state.body.querySelector(`[data-editor="${title}"]`) ??
       state.body.querySelector('.timeline-head button');
     opener?.focus({ preventScroll: true });
   };
-  state.refreshEditor(ui.read());
+  state.refreshEditor({ doc: ui.read() });
   document.body.append(dialog);
   dialog.showModal();
-  ((browse && !browse.disabled ? browse : body.querySelector('input,textarea,button:enabled,select')) ?? close).focus({
-    preventScroll: true,
-  });
+  const first = browse && !browse.disabled ? browse : body.querySelector('input,textarea,button:enabled,select,summary');
+  (first ?? close).focus({ preventScroll: true });
 }
 
 function sequenceView(ui, doc, times) {
@@ -860,12 +930,8 @@ function sequenceView(ui, doc, times) {
     button.append(
       text('span', number, 'index'),
       text('span', intent, 'intent'),
-      text('small', secondsLabel(t.start) + ' – ' + secondsLabel(t.end), 'card-time'),
-      text(
-        'small',
-        (seg.transition === 'continuation' ? 'Continuation' : 'Hard cut') + ' · ' + seg.bindings.length + ' assets',
-        'card-detail',
-      ),
+      text('small', `${secondsLabel(t.start)} – ${secondsLabel(t.end)}`, 'card-time'),
+      text('small', `${seg.transition === 'continuation' ? 'Continuation' : 'Hard cut'} · ${seg.bindings.length} assets`, 'card-detail'),
     );
     const edit = ui.button('Edit', () => {
       selectSegment();
@@ -967,43 +1033,54 @@ function render(node) {
   const restore = retainFocus(body);
   const listTop = body.querySelector('.timeline')?.scrollTop ?? 0;
   const timelinePane = sequenceView(ui, doc, times);
-  const status = label(run.status ?? '');
-  const elapsed = label(run.elapsedMs != null ? ' · ' + generationTime(run) : '');
+  const job = currentJob(run);
+  const status = label(job.status ?? '');
+  const elapsed = label(job.elapsedMs != null ? ` · ${generationTime(job)}` : '');
   state.statusElement = status;
   state.timeElement = elapsed;
   const summary = [
     String(doc.film.aspect_ratio).split(' ')[0],
     doc.segments.length + (doc.segments.length === 1 ? ' segment' : ' segments'),
-    ...(times.length ? [secondsLabel(times.at(-1).end) + ' estimated'] : []),
-    ...(doc.film.target_runtime ? ['Target ' + doc.film.target_runtime] : []),
+    ...(times.length ? [`${secondsLabel(times.at(-1).end)} estimated`] : []),
+    ...(doc.film.target_runtime ? [`Target ${doc.film.target_runtime}`] : []),
   ];
   const library = launcher(ui, LIBRARY);
   library.ariaLabel = LIBRARY;
   library.append(text('span', String(doc.assets.length), 'count'));
-  const provider = state.agents?.agents?.[selectedAgent(node)];
+  const audio = audioAnalysis(state, doc.assets);
+  const editors = row([
+    launcher(ui, FILM),
+    library,
+    ...audioLauncher(state, audio, {
+      refresh: () => render(node),
+      analyze: () => analyzeAudio(node),
+      fallback: `[data-editor="${LIBRARY}"]`,
+    }),
+  ]);
+  const agents = directorAgents(node, state);
   const message = state.message || ((run.running || run.hasOutput) && run.directorSubmission?.context);
   const feedback = el('div', { className: 'status', role: 'status' }, [
-    ...(provider?.update_required
-      ? [text('p', provider.error, 'update-required')]
-      : !run.status && !state.message
-        ? [label((selectedAgent(node) === 'codex' ? 'Codex' : 'Grok') + (provider?.ready ? ' ready' : ' unavailable'))]
-        : []),
+    ...(!job.status && !state.message ? [agents.error ? text('p', agents.error, 'update-required') : label(`${agents.label} ready`)] : []),
     status,
     elapsed,
-    ...(message ? [label(' ' + message)] : []),
+    ...(message ? [label(` ${message}`)] : []),
   ]);
   const reviewButton = ui.button('Review Draft', () => review(ui), !run.started && !run.running && !run.hasOutput);
   if (run.hasOutput) reviewButton.className = 'review';
   body.replaceChildren(
-    el('header', { className: 'film-head bar' }, [
-      el('div', {}, [text('h2', 'Film Overview'), meta(summary.join(' · '))]),
-      row([launcher(ui, FILM), library]),
-    ]),
+    el('header', { className: 'film-head bar' }, [el('div', {}, [text('h2', 'Film Overview'), meta(summary.join(' · '))]), editors]),
     el('div', { className: 'workspace' }, [timelinePane]),
     renderControls(ui, doc),
     el('footer', { className: 'bar' }, [
       feedback,
-      row([...(run.running ? [ui.button('Cancel generation', () => sessions.cancelGeneration(run), run.cancelling)] : []), reviewButton]),
+      row([
+        ...(job.running
+          ? [ui.button(job === run ? 'Cancel generation' : 'Cancel analysis', () => sessions.cancelGeneration(job), job.cancelling)]
+          : []),
+        ...sessions.reviewButton(job),
+        ...sessions.audioButton(job),
+        reviewButton,
+      ]),
     ]),
   );
   timelinePane.scrollTop = listTop;
@@ -1016,7 +1093,7 @@ function render(node) {
   }
   state.selected = doc.selected;
   restore();
-  if (state.dialog?.open) state.refreshEditor(doc);
+  if (state.dialog?.open) state.refreshEditor({ doc, audio });
 }
 async function refresh(node) {
   const state = nodes.get(node);
@@ -1069,7 +1146,7 @@ app.registerExtension({
   name: 'Arisu.MiniMaxH3.DirectorWorkbench',
   init: installSelectionGuards,
   setup() {
-    document.head.append(el('style', { textContent: DIRECTOR_STYLE }));
+    installWorkbenchStyles();
     installDirectorQueue(sessions.views);
   },
   beforeRegisterNodeDef(nodeType, nodeData) {
@@ -1112,7 +1189,12 @@ app.registerExtension({
       const w = filmWidget(this);
       if (linked || !preservingSelections() || !app.configuringGraph) {
         w.value = clearLocations(w.value);
-        if (this.properties) delete this.properties.directorRenders;
+        if (this.properties) {
+          delete this.properties.directorRenders;
+          delete this.properties.arisuAudioServiceId;
+        }
+        if (this.properties?.directorAgent === 'api') delete this.properties.directorSelectionId;
+        if (this.properties?.writerAgent === 'api') delete this.properties.writerSelectionId;
         if (linked) notify('warn', 'Film location wire removed. Reselect assets.');
       } else {
         try {

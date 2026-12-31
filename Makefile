@@ -1,5 +1,6 @@
 SHELL := /bin/bash
-.SHELLFLAGS := -euo pipefail -c
+# SSH can make noninteractive Bash read startup files that assume PS1 is set.
+.SHELLFLAGS := --norc -euo pipefail -c
 .DEFAULT_GOAL := help
 .PHONY: browser-install test-browser inspect-browser help install uninstall clean build test test-unit test-web test-comfyui test-count comfyui-path lint format tidy upgrade bump-major bump-minor bump-patch release-commit tag
 
@@ -38,8 +39,8 @@ uninstall: ## Remove .venv, caches, and build outputs (keeps uv.lock)
 clean: ## Remove caches and build outputs (keeps .venv)
 	@bash scripts/clean.sh
 
-build: ## Build wheel + sdist into dist/
-	@uv build
+build: ## Build wheel + sdist into .build/dist/
+	@uv build --out-dir .build/dist
 
 # The web lane: Node's built-in runner, no package.json or node_modules. --import needs
 # the ./ prefix or the path is read as a bare specifier; the glob is quoted so Node,

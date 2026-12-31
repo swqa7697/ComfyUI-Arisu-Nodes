@@ -121,6 +121,7 @@ node.zip
 .codex/
 
 # --- local additions ---
+.build/
 .venv/
 .ruff_cache/
 .misc/

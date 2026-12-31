@@ -1298,6 +1298,94 @@ def finalized_markdown(text: str) -> str:
     return content
 
 
+_SOUND_FIELDS = ("overall_soundscape", "non_diegetic_music")
+_WRITER_FIELDS = {
+    "bundled:no-ref": ("integrated_multimodal_description", *_SOUND_FIELDS),
+    "bundled:with-ref": ("subject_definitions", "summary", "retention_analysis", "detailed_description", *_SOUND_FIELDS),
+}
+_FIELD_LINE = re.compile(r"^[ \t]*(" + "|".join(sorted(set().union(*_WRITER_FIELDS.values()))) + r"):", re.MULTILINE)
+
+
+def validate_writer_prompt(prompt: str, skill: str):
+    """Check writer prose independently of its Markdown or structured-response envelope."""
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
+        raise ValueError("Expected one complete prompt of up to 65,536 characters.")
+    if "ARISU_POLICY_REFUSAL" in prompt:
+        raise ValueError("Request refused by Workbench policy.")
+    if re.search(
+        r"[\x00\ud800-\udfff]|```|^[ \t]*~{3,}|<\||"
+        r"</?(?:think(?:ing)?|analysis|reasoning|tool(?:_calls?|_use|_response)?|function_call|invoke)(?:\s|/?>)|"
+        r'"(?:tool_calls?|function_call|reasoning_content)"\s*:',
+        prompt,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        raise ValueError("The prompt contains invalid text, a nested fence, reasoning or a tool record.")
+    expected = _WRITER_FIELDS.get(skill)
+    if expected is None:
+        return
+    if len(prompt) > 7000:
+        raise ValueError("The selected writer allows at most 7,000 characters per prompt.")
+    headers = list(_FIELD_LINE.finditer(prompt))
+    if tuple(match[1] for match in headers) != expected:
+        raise ValueError("Return the selected writer's fields in order: " + ", ".join(expected))
+    for i, match in enumerate(headers):
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(prompt)
+        if not prompt[match.end() : end].strip():
+            raise ValueError("Complete all required fields of the selected writer.")
+
+
+def writer_prompt(text: str, skill: str) -> str:
+    """Extract one complete writer answer, retaining its indentation and line breaks."""
+    prompt = finalized_markdown(text)
+    validate_writer_prompt(prompt, skill)
+    return prompt
+
+
+def audio_sources(value: Any) -> Tuple[Tuple[Resource, ...], Dict[str, str]]:
+    """Parse only explicitly selected, active, independent recordings and their notes."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 256:
+        raise ValueError("Select independent audio references.")
+    sources = []
+    notes = {}
+    for entry in value:
+        if not isinstance(entry, dict) or entry.get("kind") != "audio" or "muted" in entry:
+            raise ValueError("Select active standalone audio only.")
+        fields = dict(entry)
+        note = fields.pop("note", "")
+        if not isinstance(note, str) or len(note) > 4096 or "\x00" in note:
+            raise ValueError("Invalid audio note.")
+        try:
+            source = parse_resource({**fields, "muted": False})
+        except OverflowError:
+            raise ValueError("Invalid audio selection.") from None
+        if source.id in notes or "\x00" in source.id:
+            raise ValueError("Invalid or duplicate audio ID.")
+        sources.append(source)
+        notes[source.id] = note
+    return tuple(sources), notes
+
+
+def audio_options(value: Any, *, analyze: bool = False) -> Dict[str, Any]:
+    """Writing accepts workflow results only. Only standalone analysis may select a service."""
+    allowed = {"mode", "saved"}
+    if analyze:
+        allowed.update(("selection_id", "revision", "reanalyze"))
+    if not isinstance(value, dict) or value.get("mode") != "voice_profile" or set(value) - allowed:
+        raise ValueError("Invalid audio options. Use Analyze audio to request a new analysis.")
+    saved = value.get("saved", [])
+    if not isinstance(saved, list) or len(saved) > 64 or type(value.get("reanalyze", False)) is not bool:
+        raise ValueError("Invalid saved voice selection.")
+    # A workflow may have no compatible results left. An explicit empty list keeps
+    # the writing review in place without selecting an upload destination.
+    if not analyze and "saved" not in value:
+        raise ValueError("Choose saved voice results for writing.")
+    if analyze and (not saved or value.get("reanalyze") or "selection_id" in value or "revision" in value):
+        for key in ("selection_id", "revision"):
+            if not isinstance(value.get(key), str) or not 1 <= len(value[key]) <= 256 or "\x00" in value[key]:
+                raise ValueError("Choose a saved audio analysis service.")
+    return dict(value)
+
+
 def workbench_options(value: Any) -> Dict[str, Any]:
     """Validate the generation snapshot without allowing executable configuration."""
     if not isinstance(value, dict):
@@ -1306,6 +1394,8 @@ def workbench_options(value: Any) -> Dict[str, Any]:
     if type(enabled) is not bool:
         raise ValueError("invalid motion_enabled")
     result = {"motion_enabled": enabled}
+    if "audio_analysis" in value:
+        result["audio_analysis"] = audio_options(value["audio_analysis"])
     for key, default, limit in (
         ("agent", "codex", 16),
         ("skill", "bundled:with-ref", 160),
@@ -1317,7 +1407,15 @@ def workbench_options(value: Any) -> Dict[str, Any]:
         if not isinstance(item, str) or len(item) > limit or "\x00" in item:
             raise ValueError("invalid " + key)
         result[key] = item
-    if result["agent"] not in AGENT_IDS:
+    if result["agent"] in ("api", "native"):
+        for key in ("selection_id", "revision"):
+            item = value.get(key)
+            if not isinstance(item, str) or not 1 <= len(item) <= 256 or "\x00" in item:
+                raise ValueError("Select a saved profile in Workbench.")
+            result[key] = item
+        if set(value) - set(result) - {"context_length", "reference_notes", "frame_picture_tags"}:
+            raise ValueError("Unknown Workbench option. Configure the connection in Settings.")
+    elif result["agent"] not in AGENT_IDS:
         raise ValueError("unsupported agent")
     length = str(value.get("context_length", "22"))
     if length not in MOTION_WINDOWS:

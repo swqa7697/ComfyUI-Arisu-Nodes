@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List
 
-WORKERS = ("proxy", "workbench", "video")
+WORKERS = ("proxy", "workbench", "video", "voice")
 
 
 def worker_environment() -> Dict[str, str]:
@@ -33,6 +33,8 @@ def main():
         from arisu_nodes.minimax_h3.proxy_worker import main as run
     elif sys.argv[1] == "video":
         from arisu_nodes.common.video_worker import main as run
+    elif sys.argv[1] == "voice":
+        from arisu_nodes.minimax_h3.voice_media import main as run
     else:
         from arisu_nodes.minimax_h3.workbench_media import main as run
     run()

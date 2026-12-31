@@ -38,7 +38,11 @@ of releases to the maintainer.
   [review-comments-fix](../review-comments-fix/SKILL.md) with the PR URL and head SHA.
   If unavailable in the catalog, follow the [feedback procedure](../review-comments-fix/references/feedback.md)
   and [engineering procedure](../review-comments-fix/references/engineering.md) directly.
-  Publish validated fixes together by cause. Repeat the loop even for a CI-only fix.
+  Follow the [false positive discussion loop](../review-comments-fix/references/feedback.md#false-positive-discussion-loop)
+  for disputed findings. Publish validated fixes together by cause and verify
+  the automatic review after every push, including CI-only fixes. Consider a
+  manual [Greptile summary refresh](references/loop.md#check-the-greptile-summary-after-resolution)
+  only when the round has no fixes to publish.
 - Refresh stale authored fields and check labels against the final diff, including
   when a blocker prevents full verification. Read back the PR and revisit new work.
   Report the URL, labels, published and reviewed SHAs, each check and provider,

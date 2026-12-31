@@ -13,16 +13,22 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
 from ..common.media import MediaRef
 from ..worker import worker_command, worker_environment
-from .agent_docker import ASSETS, AgentBusy, DockerAgents
+from .agent_activity import AgentBusy
+from .agent_backends import Profiles
+from .agent_context import Delivery, hybrid_tags
+from .agent_docker import ASSETS, DockerAgents, cli_selection
+from .agent_generation import GenerationJob
 from .core import (
+    AGENT_IDS,
     CLIP_FRAME_STEP,
     FPS,
     MOTION_SAMPLE_LIMIT,
@@ -30,15 +36,17 @@ from .core import (
     MotionFootageError,
     ResourceBundle,
     VideoSettings,
-    finalized_markdown,
+    audio_options,
+    audio_sources,
     validate_bundle,
     validate_masked_overlap,
     workbench_options,
 )
 from .director import segment_frames
 from .director_media import verify_director_video
-from .director_task import DIRECTOR_SKILL, DirectorTask
+from .director_task import DirectorTask, copy_documents
 from .media import validate_workbench_source
+from .voice_review import VoiceCache, VoiceReview
 from .workbench_context import context_inputs
 from .workbench_images import IMAGE_LIMIT, PROCESSING, encode_image
 
@@ -49,26 +57,65 @@ PREPARATION_TIMEOUT = 10 * 60
 GENERATION_TIMEOUT = 60 * 60
 
 
-def skill_catalog(directory: Path) -> Dict[str, Path]:
-    """Discover only bounded, contained skill folders from administrator locations."""
+def _role_options(value: Dict[str, Any], skill: str) -> Dict[str, Any]:
+    """Accept only agent selection fields. The film owns all creative inputs."""
+    selection = {"model"} if value.get("agent", "codex") in AGENT_IDS else {"selection_id", "revision"}
+    if value.keys() - {"agent", "effort", *selection}:
+        raise ValueError("Unsupported Director option.")
+    base = dict(value)
+    overrides = {key: base.pop(key) for key in ("effort", "model") if key in base}
+    return {**workbench_options({**base, "skill": skill}), **overrides}
+
+
+def _director_roles(value: Any, skill: str) -> List[Dict[str, Any]]:
+    """Share the Director model by default, with independent effort inheritance."""
+    if not isinstance(value, dict):
+        raise TypeError("Invalid Director options.")
+    director = dict(value)
+    writer = director.pop("writer", {})
+    if not isinstance(writer, dict):
+        raise TypeError("Invalid Writer options.")
+    roles = [_role_options(director, skill)]
+    if "agent" not in writer:
+        if writer.keys() - {"effort"}:
+            raise ValueError("Select a Writer agent before choosing a different model.")
+        if not writer and "effort" not in director:
+            return roles
+        director.pop("effort", None)
+        writer = {**director, **writer}
+    roles.append(_role_options(writer, skill))
+    return roles
+
+
+def skill_catalog(directory: Path, *, directors: bool = False) -> Dict[str, Path]:
+    """Discover bounded guides for one role. Keep published flat custom writers readable."""
+    role = "director" if directors else "writing"
     result = {}
-    for prefix, root in (("bundled", ASSETS / "skills"), ("custom", directory / "skills")):
-        if not root.is_dir() or root.is_symlink():
+    for prefix, base in (("bundled", ASSETS / "skills"), ("custom", directory / "skills")):
+        if base.parent.is_symlink() or base.is_symlink() or not base.is_dir():
             continue
-        for child in sorted(root.iterdir()):
-            if len(result) >= 256:
-                break
-            if not child.is_dir() or child.is_symlink() or child.resolve().parent != root.resolve():
+        roots = [base / role]
+        if not directors and prefix == "custom":
+            roots.append(base)
+        for root in roots:
+            if root.is_symlink() or not root.is_dir():
                 continue
-            definition = child / "SKILL.md"
-            if not definition.is_file() or definition.is_symlink():
-                continue
-            paths = list(child.rglob("*"))
-            if any(p.is_symlink() or (not p.is_file() and not p.is_dir()) for p in paths):
-                continue
-            if sum(p.stat().st_size for p in paths if p.is_file()) > 16 * 1024 * 1024:
-                continue
-            result[prefix + ":" + child.name] = child
+            for child in sorted(root.iterdir()):
+                if len(result) >= 256:
+                    break
+                key = prefix + ":" + child.name
+                if key in result or len(key) > 160 or child.is_symlink() or not child.is_dir() or child.resolve().parent != root.resolve():
+                    continue
+                definition = child / "SKILL.md"
+                if definition.is_symlink() or not definition.is_file():
+                    continue
+                paths = list(child.rglob("*"))
+                if root == base and child.name in ("director", "writing") and any(p.name == "SKILL.md" and p != definition for p in paths):
+                    continue  # A role directory cannot also expose the guides below it as one legacy writer.
+                if any(p.is_symlink() or (not p.is_file() and not p.is_dir()) for p in paths):
+                    continue
+                if sum(p.stat().st_size for p in paths if p.is_file()) <= 16 * 1024 * 1024:
+                    result[key] = child
     return result
 
 
@@ -88,6 +135,7 @@ class Generation:
     prepared: threading.Event = field(default_factory=threading.Event)
     preparation_done: threading.Event = field(default_factory=threading.Event)
     director: Optional[DirectorTask] = None
+    writer: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
     cpu_context: bool = False
     context_graph: Dict[str, Any] = field(default_factory=dict)
     vae_revision: str = ""
@@ -104,6 +152,15 @@ class Generation:
     queue_finished: Optional[Callable[[], bool]] = None
     generation_started: Optional[float] = None
     finished_at: Optional[float] = None
+
+    generation: Optional[GenerationJob] = None
+    audio: Optional[VoiceReview] = None
+    analysis_workbench: str = ""
+    phase: str = "prepare"
+    owner_token: str = ""
+    submission_id: str = ""
+    prompt_id: Optional[str] = None
+    director_tail_frames: Optional[bool] = None
 
     def check_preparation_time(self):
         """Stop cancelled or expired work before handing off to the agent."""
@@ -130,7 +187,13 @@ class Generation:
             end = self.finished_at if self.finished_at is not None else time.monotonic()
             elapsed = max(0, int((end - self.generation_started) * 1000))
         result = {"id": self.id, "state": state, "error": self.error, "draft": self.draft, "generation_elapsed_ms": elapsed}
-        if state == "complete" and self.director and self.director.task == "refine":
+        if self.generation:
+            result.update(self.generation.public())
+            if result["state"] != "complete":
+                result["draft"] = ""
+        if self.director_tail_frames is not None:
+            result["director_tail_frames"] = self.director_tail_frames
+        elif (state == "complete" or self.generation) and self.director and self.director.task == "refine":
             result["director_tail_frames"] = bool(self.motion)
         return result
 
@@ -237,16 +300,23 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
     }
     if not job.director and "frame_picture_tags" in job.options:
         context["frame_picture_tags"] = job.options["frame_picture_tags"]
+    if not job.director:
+        context["hybrid_tags"] = hybrid_tags(context)
     return context
 
 
 class Workbench:
-    """Own one generation until its CPU preparation and Docker container exit."""
+    """Own one generation until every worker, queue entry and transport exits."""
+
+    generation_timeout = GENERATION_TIMEOUT
 
     def __init__(self, directory: Path, temp: Path):
         self.directory = directory
         self.temp = temp
         self.agents = DockerAgents(directory)
+        self.profiles = Profiles(directory)
+        self.voices = VoiceCache()
+        self.server: Any = None
         self.jobs: Dict[str, Generation] = {}
         self.cache: Dict[str, Dict[str, Any]] = {}
         self.released: Dict[str, float] = {}
@@ -256,58 +326,100 @@ class Workbench:
         self, node_id: str, workflow: str, options: Any, graph: Dict[str, Any], director: Optional[DirectorTask] = None
     ) -> Generation:
         """Reserve the shared agent guard and issue a fresh preparation capability."""
-        if director and isinstance(options, dict):
-            # All creative inputs, including timing and writing skills, come from the film snapshot.
-            options = {"agent": options.get("agent", "codex"), "skill": DIRECTOR_SKILL}
-        options = workbench_options(options)
-        if options["skill"] not in skill_catalog(self.directory) or (options["skill"] == DIRECTOR_SKILL and not director):
+        audio = None
+        if isinstance(options, dict) and "audio_analysis" in options:
+            options = dict(options)
+            choice = audio_options(options.pop("audio_analysis"))
+            audio = VoiceReview(choice["saved"])
+        roles = _director_roles(options, director.document["film"]["director_skill"]) if director else [workbench_options(options)]
+        options = roles[0]
+        if options["skill"] not in skill_catalog(self.directory, directors=director is not None):
+            if director:
+                raise ValueError("Select an available Director skill in Film Setup.")
             raise ValueError("selected skill is unavailable")
-        # Let discovery finish, then reserve without another poll taking the guard.
+        cli_agents = {role["agent"] for role in roles if role["agent"] in AGENT_IDS}
         with self.agents.discovery:
-            status = self.agents.status()
-            provider = status.get("agents", {}).get(options["agent"], {})
-            if not status["docker"] or not provider.get("ready"):
-                if provider.get("update_required"):
-                    raise ValueError(provider["error"])
-                raise ValueError("complete agent setup before generating")
-            if not self.agents.guard.acquire(blocking=False):
-                raise AgentBusy("Workbench is busy")
-        destination: Optional[Path] = None
-        try:
-            # A cached Ready response can outlive the image or its local build inputs.
-            self.agents.require_current_image(options["agent"])
-            self.temp.mkdir(parents=True, exist_ok=True)
-            if self.temp.is_symlink():
-                raise ValueError("invalid cache destination")
-            self.reap()
-            with self.lock:
-                if workflow in self.released:
-                    raise ValueError("workflow was closed during preparation")
+            status = self.agents.status() if cli_agents else {}
+            selections = [cli_selection(status, role) if role["agent"] in AGENT_IDS else self.profiles.resolve(role) for role in roles]
             identifier = uuid.uuid4().hex
-            destination = self.temp / identifier
-            destination.mkdir(mode=0o700)
             job = Generation(
                 identifier,
                 node_id,
                 workflow,
                 options,
-                provider["selection"].copy(),
-                destination,
+                selections[0],
+                self.temp / identifier,
                 graph,
                 director=director,
+                audio=audio,
+                writer=(roles[1], selections[1]) if len(roles) > 1 and roles[1] != options else None,
             )
-            if not director:
-                graph[node_id]["inputs"]["prepare_job"] = identifier
+            if not self.agents.guard.acquire(blocking=False):
+                raise AgentBusy("Workbench is busy")
+        return self._register(job, cli_agents)
+
+    def create_audio(self, node_id: str, workflow: str, workbench: str, options: Any, sources: Any, roots: Dict[str, str]) -> Generation:
+        """Reserve an audio-only job without resolving a writing role or issuing a preparation capability."""
+        items, notes = audio_sources(sources)
+        choice = audio_options(options, analyze=True)
+        settings = {"agent": "audio"}
+        profile = {}
+        if "selection_id" in choice:
+            settings.update(selection_id=choice["selection_id"], revision=choice["revision"])
+            profile = self.profiles.resolve(settings)
+        audio = VoiceReview(choice.get("saved", []), profile=profile, reanalyze=choice.get("reanalyze", False))
+        identifier = uuid.uuid4().hex
+        job = Generation(
+            identifier,
+            node_id,
+            workflow,
+            {**settings, "reference_notes": notes},
+            profile,
+            self.temp / identifier,
+            {},
+            analysis_workbench=workbench,
+            audio=audio,
+            resources=ResourceBundle(audios=items),
+            roots=roots,
+        )
+        if not self.agents.guard.acquire(blocking=False):
+            raise AgentBusy("Workbench is busy")
+        return self._register(job, set())
+
+    def _register(self, job: Generation, cli_agents: Set[str]) -> Generation:
+        """Publish one guarded job and release the guard on any admission failure."""
+        created = False
+        try:
+            # A cached Ready response can outlive the image or its local build inputs.
+            for agent in cli_agents:
+                self.agents.require_current_image(agent)
+            self.temp.mkdir(parents=True, exist_ok=True)
+            if self.temp.is_symlink():
+                raise ValueError("invalid cache destination")
+            self.reap()
+            if job.analysis_workbench:
+                try:
+                    job.resources = ResourceBundle(
+                        audios=tuple(validate_workbench_source(job.roots, item) for item in job.resources.audios)
+                    )
+                except (OSError, ValueError, KeyError):
+                    raise ValueError("Cannot verify the selected audio sources. Reselect them and try again.") from None
+            job.directory.mkdir(mode=0o700)
+            created = True
+            job.generation = GenerationJob(self, job)
+            if not job.director and not job.analysis_workbench:
+                job.graph[job.node_id]["inputs"]["prepare_job"] = job.id
             with self.lock:
-                if workflow in self.released:
+                if job.workflow in self.released:
                     raise ValueError("workflow was closed during preparation")
-                self.jobs[identifier] = job
-            self.agents.begin_logs(options["agent"], "generate", job.id)
-            self.agents.log("[prepare] Preparing workflow and selected references…")
+                self.jobs[job.id] = job
+            self.agents.begin_logs(job.options["agent"], "analyze-audio" if job.analysis_workbench else "generate", job.id)
+            message = "Checking audio selections…" if job.analysis_workbench else "Preparing workflow and selected references…"
+            self.agents.log("[prepare] " + message)
             return job
         except BaseException:
-            if destination is not None:
-                shutil.rmtree(destination, ignore_errors=True)
+            if created:
+                shutil.rmtree(job.directory, ignore_errors=True)
             self.agents.guard.release()
             raise
 
@@ -322,7 +434,7 @@ class Workbench:
     def preparation(self, identifier: str, node_id: Optional[str] = None) -> Generation:
         """Require a current, matching, unconsumed preparation job."""
         job = self.get(identifier)
-        if job.state != "preparing" or job.prepared.is_set():
+        if job.analysis_workbench or job.state != "preparing" or job.prepared.is_set():
             raise ValueError("Workbench preparation expired")
         job.check_preparation_time()
         if node_id is not None and str(node_id) != job.node_id:
@@ -413,6 +525,7 @@ class Workbench:
 
     def reap(self, workflow: Optional[str] = None):
         """Expire idle caches and finished jobs, or release a closed workflow."""
+        self.voices.clear(workflow)
         if self.temp.is_symlink():
             return
         now = time.monotonic()
@@ -460,10 +573,16 @@ class Workbench:
             job.check_preparation_time()
             if job.error:
                 raise ValueError(job.error)
+            if job.analysis_workbench:
+                if job.generation is None or job.resources is None:
+                    raise ValueError("Audio analysis is unavailable.")
+                job.generation.analyze()
+                terminal_state = "complete"
+                return
             if job.director:
                 job.resources = job.director.prepare_resources(job.roots)
             elif job.cpu_context:
-                values = context_inputs(job.context_graph, job.node_id, job.roots)
+                values = context_inputs(job.context_graph, job.node_id, job.roots, defer_audio=bool(job.audio))
                 job.settings = values.get("video_settings")
                 job.resources = values.get("resources")
             else:
@@ -513,7 +632,8 @@ class Workbench:
                         sent = True
                         job.check_preparation_time()
                 if process.returncode:
-                    logger.warning("Workbench media worker: %s", stderr[-4000:])
+                    if not job.generation or job.generation.cli:
+                        logger.warning("Workbench media worker: %s", stderr[-4000:])
                     raise ValueError("selected media could not be prepared")
                 staged = json.loads(stdout)
                 if predecessor:
@@ -525,14 +645,14 @@ class Workbench:
             skills = skill_catalog(self.directory)
             staged_skill = job.directory / "skill"
             if job.director:
-                director_context = job.director.stage(staged_skill, skills, max(0, CACHE_LIMIT - self.used_bytes()))
+                director_context = job.director.stage(
+                    staged_skill, skills, max(0, CACHE_LIMIT - self.used_bytes()), skill_catalog(self.directory, directors=True)
+                )
             else:
                 skill = skills.get(job.options["skill"])
                 if skill is None:
                     raise ValueError("selected skill is unavailable")
-                if sum(p.stat().st_size for p in skill.rglob("*") if p.is_file()) + self.used_bytes() > CACHE_LIMIT:
-                    raise ValueError("Workbench media cache capacity exceeded")
-                shutil.copytree(skill, staged_skill)
+                copy_documents(skill, staged_skill, CACHE_LIMIT - self.used_bytes())
             if predecessor and job.motion:
                 try:
                     verify_director_video(job.roots, predecessor)
@@ -546,41 +666,13 @@ class Workbench:
             metadata = json.dumps(manifest, ensure_ascii=False).encode()
             if len(metadata) > 1024 * 1024:
                 raise ValueError("The prepared context exceeds the single-task 1 MiB budget. Shorten notes or reduce the asset library.")
-            (job.directory / "context.json").write_bytes(metadata)
             self.enforce_budget()
             for item in resources.sources():
                 validate_workbench_source(job.roots, item)
-            # Docker's fixed unprivileged UID can differ from the host owner's UID.
-            # These are exclusively staged files, never hard links to source originals.
-            job.directory.chmod(0o755)
-            for path in job.directory.rglob("*"):
-                path.chmod(0o755 if path.is_dir() else path.stat().st_mode | 0o444)
             job.check_preparation_time()
-            job.generation_started = time.monotonic()
-            job.state = "generating"
-            try:
-                final = self.agents.generate(
-                    job.options["agent"],
-                    job.directory,
-                    staged_skill,
-                    job.selection,
-                    job.cancelled,
-                    job.generation_started + GENERATION_TIMEOUT,
-                )
-            except TimeoutError as error:
-                raise ValueError(f"Agent generation timed out after {GENERATION_TIMEOUT // 60} minutes.") from error
-            if job.director:
-                # Only this job's staged library media can identify a binding. Motion stills belong to the predecessor.
-                source_ids = {item.id for item in resources.sources()}
-                attachment_sources = {
-                    asset["id"]: asset["resource_id"]
-                    for asset in assets
-                    if asset["role"] in ("reference", "first_keyframe", "last_keyframe", "reference_video_frame")
-                    and asset["resource_id"] in source_ids
-                }
-                draft = job.director.result(final, job.roots, attachment_sources=attachment_sources)
-            else:
-                draft = finalized_markdown(final)
+            if job.generation is None:
+                raise ValueError("Generation is unavailable.")
+            draft = job.generation.generate(manifest)
             if job.cancelled.is_set():
                 raise ValueError("generation cancelled")
             job.draft = draft
@@ -588,14 +680,16 @@ class Workbench:
         except Exception as error:
             if job.cancelled.is_set():
                 logger.info("Workbench generation cancelled")
-                job.error = "generation cancelled"
+                job.error = "Audio analysis cancelled" if job.analysis_workbench else "generation cancelled"
                 terminal_state = "cancelled"
             else:
-                logger.exception("Workbench generation failed")
-                job.error = str(error) if isinstance(error, ValueError) else "Prompt generation failed; see server logs."
+                if not job.audio and (not job.generation or job.generation.cli):
+                    logger.exception("Workbench generation failed")
+                operation = "Audio analysis" if job.analysis_workbench else "Prompt generation"
+                job.error = str(error) if isinstance(error, ValueError) else f"{operation} failed; see server logs."
         finally:
-            job.finished_at = time.monotonic()
-            job.state = terminal_state
+            if job.generation:
+                job.generation.finish()
             job.cancelled.set()
             if process and process.poll() is None:
                 process.kill()
@@ -607,8 +701,50 @@ class Workbench:
             if job.taken:
                 job.preparation_done.wait()
             shutil.rmtree(job.directory, ignore_errors=True)
+            if job.generation:
+                # Keep only owner-scoped progress and the validated draft for browser recovery.
+                if job.director and job.director.task == "refine":
+                    job.director_tail_frames = bool(job.motion)
+                job.director = job.writer = job.resources = job.settings = job.motion_source = job.previous_prompt = job.queue_finished = (
+                    None
+                )
+                job.audio = None
+                job.motion = []
+                job.graph, job.context_graph, job.roots, job.selection, job.options = {}, {}, {}, {}, {}
+            job.finished_at = time.monotonic()
+            job.state = terminal_state
             self.agents.finish_logs(job.state)
             self.agents.guard.release()
+
+    def generate_cli(self, job: Generation, delivery: Delivery, deadline: float) -> str:
+        """Expose just the current assignment and its guide for one fresh CLI process."""
+        guide = delivery.mount
+        if guide is None or guide.is_symlink() or not guide.resolve().is_relative_to(job.directory.resolve()):
+            raise ValueError("The selected guide is unavailable.")
+        inputs = job.directory / "inputs"
+        with ExitStack() as cleanup:
+            inputs.mkdir()
+            cleanup.callback(shutil.rmtree, inputs)
+            # Move the private staged files temporarily. A second set of cache entries
+            # would double the byte reservation for a large library on every call.
+            metadata = delivery.request.text.encode()
+            if self.used_bytes() + len(metadata) > CACHE_LIMIT:
+                raise ValueError("Workbench media cache capacity exceeded")
+            (inputs / "context.json").write_bytes(metadata)
+            for source in delivery.request.images:
+                staged = source.rename(inputs / source.name)
+                cleanup.callback(staged.rename, source)
+            # Docker's fixed unprivileged UID can differ from the host owner's UID.
+            for folder in (inputs, guide):
+                folder.chmod(0o755)
+                for path in folder.rglob("*"):
+                    path.chmod(0o755 if path.is_dir() else path.stat().st_mode | 0o444)
+            if job.cancelled.is_set() or time.monotonic() >= deadline:
+                raise ValueError("Generation cancelled or timed out.")
+            try:
+                return self.agents.generate(job.options["agent"], inputs, guide, job.selection, job.cancelled, deadline)
+            except TimeoutError as error:
+                raise ValueError(f"Agent generation timed out after {GENERATION_TIMEOUT // 60} minutes.") from error
 
     def close(self):
         """Request cancellation; the owning workers retain their guards until exit."""

@@ -98,19 +98,55 @@ overwrite another contributor's work.
 
 Diagnose available failures while other signals are pending. Collect all known feedback even if
 a provider was skipped or timed out. Let applicable in-progress attempts finish where possible
-before batching fixes. Respect draft and review controls. Do not alter filters, post bot
-commands, request repeated reviews or create empty commits to provoke a trigger. On an actual
-timeout, outage or missing expected result, continue independent fixes and report any unresolved
-coverage.
+before batching fixes. Respect draft and review controls. Keep authorized questions in the
+original review thread. Never alter filters or create empty commits to provoke a trigger.
+The [Greptile summary check](#check-the-greptile-summary-after-resolution) is the only
+exception to the ban on bot commands and manual review requests. On a timeout, outage or
+missing expected result, continue independent fixes and report any unresolved coverage.
+
+### Check the Greptile summary after resolution
+
+**Decide once for the whole round, after [repair triage](#3-repair-publish-and-repeat).**
+If any confirmed review or CI issue needs a fix, or a push is pending, skip the manual request.
+This includes local fixes awaiting validation, commit or publication. After the push, use
+the automatic review on the new SHA to verify the summary and score. Never carry a manual
+request for the old SHA into the new round. If publication is blocked, report the blocker.
+
+Only consider a manual review when the round has no fixes to publish and the head is unchanged.
+
+1. **Compare the evidence.** After Greptile withdraws a finding and the thread is verified
+   resolved, let any active review finish. Re-read the latest verified summary by ID for the
+   current head. Record its URL, reviewed SHA, Confidence Score and verdict. Continue only
+   if the summary still counts the withdrawn claim as an active problem. A historical
+   mention, an unchanged score or a score below 5/5 alone gives no reason to rerun.
+2. **Limit manual requests to one per PR and head SHA.** Group withdrawn findings across
+   threads. Check prior requests, review IDs and running attempts before acting, including
+   on resumption. Recheck the open PR, head, [review eligibility](#expected-automation)
+   and any late findings or pending fixes before posting.
+   If a request already exists or delivery is uncertain, go directly to step 3 without
+   posting again. A manual review may consume credits. If excluded or outside explicit
+   user authorization, report the stale summary and stop the refresh. Otherwise post one
+   [top-level PR comment](https://www.greptile.com/docs/code-review/developer-essentials)
+   containing only `@greptileai` and save its permalink.
+3. **Verify the result.** Use the [polling limits](#2-wait-and-collect) above. Verify a new
+   completed Greptile review on that exact SHA and re-fetch the summary, including edits.
+   An earlier green check or a timestamp change alone is insufficient. If the head changes,
+   reassess on the new SHA. Re-read checks and [all feedback](../../review-comments-fix/references/feedback.md)
+   even without a push. Route new findings through the caller's normal discussion and repair
+   loop. Report the before and after scores, verdict, links and any stale claim or verification
+   blocker. Keep settled threads closed. Never retry for a higher score or require 5/5 to finish.
 
 ## 3. Repair, publish and repeat
 
-1. For actionable feedback announce `review-comments-fix` before using
+1. For actionable or disputed feedback announce `review-comments-fix` before using
    [review-comments-fix](../../review-comments-fix/SKILL.md) with the PR URL
    and expected SHA. If unavailable in the catalog follow the
    [feedback](../../review-comments-fix/references/feedback.md) and
    [engineering](../../review-comments-fix/references/engineering.md)
    procedures directly. Use the same diagnosis for CI failures.
+   Track each authorized [false positive discussion](../../review-comments-fix/references/feedback.md#false-positive-discussion-loop)
+   independently of CI and review checks. Revisit replies and edited objections even
+   on an unchanged head. Feed confirmed defects back into this repair round.
 2. Deduplicate across CI and reviewers. Validate a coherent batch, retaining
    evidence per finding. Preserve pending release edits, including staged changes.
    For a release follow the [release repair rules](../../release-pr/SKILL.md#verify-hosted-ci-and-repair-failures)
@@ -130,7 +166,9 @@ coverage.
 Return success only on a stable published SHA with passing applicable CI, completed reviews from
 all expected providers, no in-progress attempts, complete fresh retrieval and no actionable
 unresolved issues. Require a verified fix, a demonstrated prior correction or evidence
-contradicting each claim. Distinguish excluded providers, thread state and any outstanding
+contradicting each claim. An authorized discussion remains pending until reassessment
+and verification of the requested thread actions. Report links to both sides of the exchange
+and any unresolved disagreement. Distinguish excluded providers, thread state and any outstanding
 manual actions. A review explicitly skipped by policy can be inapplicable. An unknown,
 untriggered or failed expected review remains unverified.
 

@@ -28,6 +28,10 @@ export const ACTIVITY_STYLE = `
  border:1px solid var(--border-color,#444);border-radius:10px;background:var(--comfy-menu-bg,#303030);color:var(--fg-color,#ddd);
  box-shadow:0 24px 64px #0009;font:13px/1.5 Arial,system-ui,sans-serif;}
 .arisu-activity-modal[open]{display:flex;flex-direction:column;overflow:hidden;}
+.arisu-activity-modal.audio-activity{width:min(780px,96vw);height:min(540px,90dvh)}
+.audio-activity .activity-bar{flex-wrap:wrap;gap:8px 12px}
+.audio-activity .activity-state{flex:1 1 200px;overflow-wrap:anywhere}
+.audio-activity .output-hint{margin:0;padding:0 18px 14px}
 .arisu-activity-modal::backdrop{background:#0009;backdrop-filter:blur(3px);}
 .arisu-activity-modal header{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border-color,#444);}
 .arisu-activity-modal header strong{flex:1;font-size:16px;}.arisu-activity-modal>.arisu-activity{padding:12px 18px 18px;}
@@ -125,9 +129,9 @@ function logLine(text) {
 }
 
 /** Incrementally append a session, retaining text and scroll position across polls. */
-export function createActivity(label = 'Agent Logs') {
+export function createActivity(label = 'Agent Logs', placeholder = 'No activity yet. Start an operation above.') {
   const output = el('div', { className: 'terminal', tabIndex: 0, ariaLabel: label });
-  output.dataset.placeholder = 'No activity yet. Start an operation above.';
+  output.dataset.placeholder = placeholder;
   const status = el('span', { className: 'activity-state', role: 'status', ariaLive: 'polite', textContent: 'Idle' });
   let following = true;
   let session = '';
@@ -239,11 +243,14 @@ export function createActivity(label = 'Agent Logs') {
     element,
     reset,
     showStatus,
-    async read({ job = '', agent = '', running = null, message = '' } = {}) {
+    async read({ job = '', authorization, agent = '', running = null, message = '' } = {}) {
       const current = epoch;
       const query = new URLSearchParams({ session, cursor: String(cursor), ...(job ? { job } : {}) });
       try {
-        const response = await api.fetchApi(`/arisu/workbench/logs?${query}`);
+        const response = await api.fetchApi(
+          `/arisu/workbench/logs?${query}`,
+          authorization ? { headers: { 'X-Arisu-Owner': authorization }, cache: 'no-store' } : undefined,
+        );
         if (!response.ok) throw new Error('Unable to read activity. Retrying…');
         const data = await response.json();
         if (epoch !== current) return false;
@@ -280,6 +287,70 @@ export function createActivity(label = 'Agent Logs') {
       }
     },
   };
+}
+
+function showActivity(dialog, activity, snapshot, onClose) {
+  let timer;
+  async function refresh() {
+    const state = snapshot();
+    dialog.refreshOutput();
+    if (!state.job) activity.showStatus(state.message || 'No generation yet', state.running);
+    const more = state.job ? await activity.read(state) : false;
+    if (dialog.open) timer = setTimeout(refresh, more ? 0 : 750);
+  }
+  closeOnBackdropClick(dialog);
+  dialog.onclose = () => {
+    clearTimeout(timer);
+    activity.reset();
+    dialog.remove();
+    onClose();
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+  void refresh();
+  return dialog;
+}
+
+/** Audio calls share the job log reader, while the writing draft stays in its own dialog. */
+export function audioActivityButton(run) {
+  if (run.backend !== 'audio' || !run.activityJob) return [];
+  const button = el('button', { textContent: 'Audio Activity', onclick: open });
+  button.setAttribute('aria-haspopup', 'dialog');
+  return [button];
+
+  function open() {
+    if (run.disposed || run.activity?.open) return;
+    const dialog = el('dialog', { className: 'arisu-activity-modal audio-activity', ariaLabel: 'Audio Activity' });
+    const activity = createActivity('Audio analysis log', 'Activity is no longer available for this analysis.');
+    const hint = el('p', { className: 'output-hint' });
+    dialog.append(
+      el('style', { textContent: ACTIVITY_STYLE }),
+      el('header', {}, [
+        el('strong', { textContent: 'Audio Analysis' }),
+        el('button', { textContent: 'Close', onclick: () => dialog.close() }),
+      ]),
+      activity.element,
+      hint,
+    );
+    dialog.addEventListener('keydown', (event) => event.stopPropagation());
+    dialog.refreshOutput = () => {
+      const remaining = run.review?.review.expires_in;
+      hint.textContent = Number.isFinite(remaining)
+        ? `Review expires in ${Math.ceil(remaining)} seconds. Close Activity to continue.`
+        : 'Reasoning shared by the audio service stays out of the workflow and writing requests.';
+    };
+    const snapshot = () => ({
+      job: run.activityJob,
+      authorization: run.authorization,
+      message: run.status,
+      running: run.running && !run.review,
+    });
+    run.activity = showActivity(dialog, activity, snapshot, () => {
+      if (run.activity !== dialog) return;
+      run.activity = null;
+      if (!run.disposed && !run.preview?.open) run.audioButton?.focus({ preventScroll: true });
+    });
+  }
 }
 
 let resultDialogId = 0;
@@ -347,15 +418,6 @@ export function openAgentActivity(snapshot, onClose, onEdit, onApply, review) {
     onEdit(draft.value);
     refreshOutput();
   };
-  let timer;
-  let closed = false;
-  async function refresh() {
-    const state = snapshot();
-    refreshOutput();
-    if (!state.job) activity.showStatus(state.message || 'No generation yet', state.running);
-    const more = state.job ? await activity.read(state) : false;
-    if (!closed) timer = setTimeout(refresh, more ? 0 : 750);
-  }
   dialog.refreshOutput = refreshOutput;
   dialog.append(
     el('style', { textContent: ACTIVITY_STYLE }),
@@ -368,16 +430,5 @@ export function openAgentActivity(snapshot, onClose, onEdit, onApply, review) {
     ...panels,
   );
   select(snapshot().draft ? 1 : 0);
-  closeOnBackdropClick(dialog);
-  dialog.onclose = () => {
-    closed = true;
-    clearTimeout(timer);
-    activity.reset();
-    dialog.remove();
-    onClose();
-  };
-  document.body.append(dialog);
-  dialog.showModal();
-  void refresh();
-  return dialog;
+  return showActivity(dialog, activity, snapshot, onClose);
 }

@@ -702,7 +702,7 @@ function render(node) {
     const lead = frames ? seconds((frames * description.fps[1]) / description.fps[0]) : FLAGS[status] || '—';
     const rest = [identity && `Take ${identity.short}`, entry.audio === 'none' && 'Muted', entry.range && 'Trimmed']
       .filter(Boolean)
-      .map((part) => ' · ' + part)
+      .map((part) => ` · ${part}`)
       .join('');
     const icon = () => {
       const span = el('span', { className: 'thumb', ariaHidden: 'true' });

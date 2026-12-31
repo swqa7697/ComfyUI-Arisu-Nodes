@@ -8,9 +8,13 @@ To use a single setting elsewhere, also connect `video_settings` to **MiniMax H3
 
 1. Open **Film Setup** (or **Set up the film** on an empty sequence) to write the **Film Requirements**. Use your own format, including Markdown, for the story, required events, exact words, or continuity instructions. Set the canvas size in megapixels and use the two sliders to choose a generation range within 5–15 seconds per segment. Enter an optional runtime target in minutes, including fractional minutes. The plan can run shorter or longer to give the action and dialogue the time they need.
 2. Open **Asset Library** to add images, videos, or audio and give each asset a note. Mute an asset to keep it in the library and exclude it from planning. Drag an asset by its handle to reorder the library, or focus the handle and press the up or down arrow key. Each asset keeps its notes and segment bindings when moved. Select its thumbnail to edit the default crop or clip. For video, choose whether to include its soundtrack.
-3. Choose **Plan the film**. The selected Workbench agent prepares the outline, continuity decisions, requirement coverage, and all segment prompts in one task. Agent setup is shared with Prompt Workbench. For both planning and segment refinement, the agent has up to 60 minutes after input preparation finishes.
+3. In **Film Setup**, [choose the agents](#choose-an-agent-and-review-calls) for **Director** and **Writer**. Select a **Director Skill** and optionally a **Writing Skill for the Film**. Choose **Plan the film**. The director designs the sequence, continuity, requirement coverage, transitions, bindings and writer assignments. Workbench validates the design and runs a fresh writer for each segment in order. For API or local generation, review the inputs and approve each proposed stage. Planning and refinement each have up to 60 minutes from the first call.
 4. Compare the submitted requirements with the coverage the Director identified, the segments that cover each item, and the estimated runtime. Apply the plan in one edit. To change the whole sequence, edit **Film Requirements** and choose **Replan the film**. Undo restores the previous plan. If a plan exceeds the agent budget, reduce the brief or the requested scope and try again.
 5. A film-wide writing skill applies to all segments except those with a locked choice. Automatic selection records the skill and its reason for each segment.
+
+Each segment uses the film’s **Writer** agent and its assigned writing skill. It receives the film brief, outline and continuity, its assigned requirements and media, the previous ending and accepted prompt, and the next opening when available. A writer cannot modify the design or another writer's prompt.
+
+Administrators can add a director at `user/__arisu_nodes/skills/director/<name>/SKILL.md`. Give instructions for both `director.task` values, `plan` and `refine`. The host supplies the design schema and a catalog of eligible writers. Choose from their IDs and bind prepared assets by `asset_id` and `role`. The host preserves existing crop, clip and soundtrack overrides on retained bindings during revision. Leave the H3 text to the [assigned writer](../ArisuMiniMaxH3PromptWorkbench/en.md#writing-skills).
 
 To start over, open **Film Setup**, choose **Clear all segments**, then confirm with **Clear segments**. The next plan starts from your film requirements, settings and asset library. Clearing removes all segments, prompts, the outline, continuity decisions, requirement coverage and render records from the workflow. It also discards pending drafts and cancels active planning or revision. One workflow Undo restores the applied plan, selection and render records. Previously rendered files stay on disk.
 
@@ -18,15 +22,51 @@ A shot change can happen within a segment. For example, if a character has no vi
 
 A film can contain up to 128 segments and 256 library assets. The saved film document is limited to 1 MiB. Each structured agent result is limited to 256 KiB of UTF-8 text, including all prompts and planning fields. The bundled writing skills' 7000-character prompt limit applies separately to each segment, before JSON escaping. The with-ref 350–500-word target applies to each prompt's detailed description. The provider’s context and output limits can be lower.
 
-If Director reports an outdated agent image, open **Agent settings**, select the named provider, and click **Update CLI** before planning or refining a segment.
+## Choose an agent and review calls
+
+In **Film Setup**, choose **Director Agent** for planning and revision and **Writer Agent** for the segment prompts. Open **Settings** at the bottom left to manage [shared agents and profiles](../ArisuMiniMaxH3PromptWorkbench/en.md#agent-setup). After saving a profile, close Settings and select it in either agent menu. A normal Run uses the selected finalized segment without contacting an agent.
+
+- **Same as Director** follows the director’s agent and model. This is the default for new and existing workflows.
+- **Inherit** uses the selected agent’s saved setting for that role. A director override leaves the writer’s effort unchanged. For example, select one API profile for both roles and choose `max` for the director and `high` for the writer if the model supports both.
+- **API** uses the model in the selected profile. Choose a **Reasoning effort** the provider supports. With **Inherit** and a profile set to **Model default**, Workbench omits `reasoning_effort`. The explicit `none` option requests no reasoning.
+- **Codex** and **Grok Build** offer the models and effort levels available to your account. Select the same CLI explicitly in both roles to pick different models. If the saved effort is unavailable for the chosen model, **Inherit** shows the compatible default.
+- For local generation, [save a profile under **Local Models**](../ArisuMiniMaxH3PromptWorkbench/en.md#local-models). Select the saved profile for either role. If the generator supports **Thinking**, choose **Inherit**, **on** or **off**.
+
+Save the workflow to keep these choices. The same controls in **Revise Prompt** apply to the whole film. Edits affect future jobs and leave shared settings unchanged. Reselect API profiles after importing or duplicating a node.
+
+For API and local generation, check **Review inputs** before approving. An API receives the film context and the listed director documents and media. A local model runs on this ComfyUI server and waits its turn on the queue. Inspect any reduced frame sampling. Render settings and source media stay unchanged.
+
+Planning starts with one outline call. Once Director validates the outline, **Review changes** shows the writers, skills and images for the proposed sequence. Allow one further call per segment. For example, seven segments need eight calls in total on the first attempt. A segment revision takes two calls, one to revise the design and one to rewrite the selected prompt. The **Call limit** counts attempts across the whole job. With separate role settings, the first approval covers the director alone. Check the writer’s model, destination, effort and images before approving the next stage. Each API call uses its profile’s rates. Workbench totals reported costs separately for each currency. Estimates can differ from the final charge.
+
+When **Use saved analysis** is off or unavailable, a Codex or Grok director starts automatically. Writers using the same CLI also start automatically. When the backend changes, review the writer before its first request. **Total step limit** counts each API or local call and each Docker task as one step. A CLI task can make several model calls.
+
+For new dialogue in a reference voice, identify each speaker in **Asset Notes**. You can write with notes alone or [configure Audio Analysis](../ArisuMiniMaxH3PromptWorkbench/en.md#audio-analysis). With a previously installed Codex or Grok image, select **Update CLI** for each provider before generating.
+
+- Add or unmute a standalone audio clip in **Asset Library**. Close the library and open **Audio Analysis** on the Director Workbench node. Choose an **Audio service** and click **Analyze audio** to review the clips at their library selections. No film plan or writing agent is required. In **Revise Prompt**, the same action uses only the selected segment’s active audio bindings, including clip overrides. Soundtracks and the previous segment’s audio stay out of analysis.
+- In **Review audio**, **Upload** starts checked for each eligible clip. Uncheck any clips you want to exclude before choosing **Approve upload**. For retries, Workbench preselects the first eligible clips up to the [remaining retry limit](../ArisuMiniMaxH3PromptWorkbench/en.md#limits-and-session-cache). Adjust the selection before choosing **Approve audio retry**. Clear all checkboxes to **Continue without upload**.
+- Open [**Audio Activity**](../ArisuMiniMaxH3PromptWorkbench/en.md#follow-audio-analysis) on the node or in **Review analysis** to follow each call and any reasoning the service shares. Enable **Stream responses** in the audio profile for live updates on supported services.
+- Edit [voice qualities and speaking style](../ArisuMiniMaxH3PromptWorkbench/en.md#review-the-voice-and-performance), choose **Update preview** after changes and click **Save analysis result** for each result you want to keep. **Done** ends the review. The current film, draft, revision request and asset notes remain intact. Save the workflow to keep the node’s **Audio service** choice and saved results. Reselect the service after importing the workflow or duplicating the node.
+- **Plan the film** and **Refine current segment** never upload or analyze recordings. **Use saved analysis** is on by default when saved results are available. Review, edit or exclude matching results before approving the director. Select the sample’s pace, tone, emotion or intensity only when it fits the new scene. Turn off **Use saved analysis** to rely on notes alone.
+- With saved analysis enabled, review the proposed segments and approve the writer separately, even with **Same as Director**. Each segment receives voice descriptions only for its bound samples with matching selections. A different selection falls back to notes. The plan and earlier prompts may also mention voices. Switching providers can share that text with a new recipient.
+- Manage [saved results](../ArisuMiniMaxH3PromptWorkbench/en.md#keep-a-voice-for-another-shot) in **Audio Analysis**. Choose **Review saved analysis** to edit them without a service. For a fresh analysis, select a service, check **Reanalyze saved or cached clips** if shown, click **Analyze audio** and approve the clips. Save again to replace a result.
+
+Open **Review Draft → Activity** to follow each API call and retry. Activity shows any reasoning the provider shares. Expand **Agent response** to read the reply. Only validated replies contribute to the film draft.
+
+With **Stream responses** on, each block of incoming data restarts the API profile’s timeout. With streaming off, the timeout covers the entire call. The director, writers, later approvals and retries share the same 60-minute limit.
+
+Workbench accepts up to 64 MiB per API stream, including repeated event metadata. The 2 MiB reasoning preview limit only stops further updates to that preview. See [API Profiles](../ArisuMiniMaxH3PromptWorkbench/en.md#api-profiles) for the other response limits. If a stream exceeds 64 MiB, turn off **Stream responses** or lower **Reasoning effort** and start a new plan or revision. **Approve retry** uses the original settings.
+
+A review expires after five minutes. **Cancel job** discards work in progress. The director and all writers share three retries per writing job. A separate audio analysis job has its own 60-minute window and three retries. When **Review retry** is available, you can authorize another attempt at the failed segment and resume in order. Earlier successful steps stay with the active job. An interrupted remote request may still incur a charge. If the job expires, the selected profile changes or an input file is replaced, generate again. Only a complete, validated draft can be applied. Your current film remains editable throughout.
+
+If Director reports an outdated agent image, open **Film Setup → Settings**, select the named provider, and click **Update CLI** before planning or refining a segment.
 
 If Grok fails during planning or refinement, open **Generation Results → Activity** and expand **Grok result details**. Check the failure category, HTTP status and recognized error code when available. Workbench hides raw error messages to protect private inputs.
 
 For HTTP 403, check `reason`. A value of `permission` means Workbench could not identify why Grok denied the request. If Grok reports `content_policy`, review the film brief, segment instructions, assets and writing skill. For `subscription` or `model_access`, check whether your plan includes the selected model.
 
-For longer briefs and plans, open **Agent settings → Grok Build → Context window (tokens)**.
+For longer briefs and plans, open **Settings → Grok Build → Context window (tokens)**.
 Keep **Model default** or choose a larger window offered by the selected model.
-This setting applies to both film planning and segment refinement.
+This window applies to roles using the configured Grok model. Other Grok models use their own default window.
 
 ## Review a Segment
 
@@ -34,7 +74,7 @@ The **Sequence** cards show each segment’s intent, timing, transition, asset c
 
 Prompt tags follow the segment’s input order. For example, `<Picture 1>` refers to the first numbered picture for the selected keyframe tag setting. A saved stable tag such as `<Picture:umbrella>` follows the asset with ID `umbrella` as bindings move. A draft that refers to a video preview uses the source video's library ID. If you mute, remove, or replace a source before applying a draft, **Review Draft** identifies the affected segment. Unmute or restore the submitted source to apply that draft, or generate a new one with the current library.
 
-To revise one segment, select it and open **Revise Prompt**. Describe the change for that segment and choose **Refine current segment**. The Director reads the whole plan and uses this request for the selected segment only. For a continuation, Director verifies the previous take’s saved video and samples its final seconds on the CPU. These stills remain available for revision if you remove the latent. If the video is missing or cannot be read, Director uses the film plan alone. The draft review shows which context it used. You can describe any sound you heard or want to change in the same request. The agent receives still images and text. Review the proposed replacement before applying it. Neighbor suggestions are advisory.
+To revise one segment, select it and open **Revise Prompt**. Describe the change for that segment and choose **Refine current segment**. The director reads the whole plan and revises the selected design. Its writer receives the original prompt and the revision request. For a continuation, Director verifies the previous take’s saved video and samples its final seconds on the CPU. These stills remain available if you remove the latent. If the video is missing or cannot be read, Director uses the film plan alone. If the new design opens with a cut, the writer receives no predecessor stills. The draft review shows which context it used. Include any sound you heard or want to change in the request. Review the proposed replacement before applying it. Neighbor suggestions are advisory.
 
 ## Render and Resume
 

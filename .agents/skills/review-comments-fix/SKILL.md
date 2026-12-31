@@ -1,6 +1,6 @@
 ---
 name: review-comments-fix
-description: "Investigate and fix actionable CodeRabbit or Greptile feedback on a current or specified ComfyUI-Arisu-Nodes PR. Use for review comments, CodeRabbit fix, Greptile fix, or PR review triage. Reconcile evidence and validate fixes locally."
+description: "Investigate CodeRabbit or Greptile feedback on a current or specified ComfyUI-Arisu-Nodes PR. Use for PR review triage, verified fixes and in-thread discussion of false positives."
 ---
 
 # Review comments for ComfyUI-Arisu-Nodes
@@ -36,8 +36,13 @@ thread resolution to explicitly authorized actions.
    confirmed defects. Leave version choices to the release workflow.
 3. For changes run the [project checks](references/engineering.md#project-checks).
    Inspect the final diff and callers. Fetch the PR head, threads and summaries
-   again and reconcile changed commits or feedback. Standalone work can finish
-   without waiting for another review cycle.
-4. Report the reviewed SHA and findings with links, decisions, supporting evidence,
+   again and reconcile changed commits or feedback.
+4. For disputed findings follow the [false positive discussion loop](references/feedback.md#false-positive-discussion-loop).
+   Continue authorized discussions through reassessment even when no push is needed.
+   Check Greptile's summary and Confidence Score after triage. Defer to automatic
+   review whenever this round has fixes to publish.
+   Return to step 2 for new evidence or a confirmed defect.
+5. Report the reviewed SHA and findings with links, decisions, supporting evidence,
    changes, checks and blockers. Distinguish local fixes, published fixes and
-   GitHub thread state. If no findings apply, leave the tree unchanged.
+   GitHub thread state. Link the exchange and identify any pending reply.
+   If no findings apply, leave the tree unchanged.

@@ -9,6 +9,7 @@ import shutil
 import threading
 import uuid
 from fractions import Fraction
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -158,10 +159,11 @@ def test_video_routes_describe_plan_and_delete_confirmed_videos(tmp_path: Path, 
             # Preflight never writes: no export directory was reserved.
             assert not (output / PROJECT / "exports").exists()
 
+            oversized = json.dumps({**request, "document": {**document, "padding": "x" * (1024 * 1024)}})
             for status, kwargs in (
                 (403, {"json": request, "headers": {"Origin": "http://elsewhere.example"}}),
                 (415, {"data": json.dumps(request)}),
-                (413, {"json": {**request, "document": {**document, "padding": "x" * (1024 * 1024)}}}),
+                (413, {"data": BytesIO(oversized.encode()), "headers": {"Content-Type": "application/json"}}),
                 (400, {"json": {**request, "extra": 1}}),
                 (400, {"json": {**request, "project": "../films"}}),
                 (400, {"json": {**request, "document": {**document, "entries": [{**entry(first), "path": "/etc/passwd"}]}}}),

@@ -121,19 +121,32 @@ class FixtureServer:
             "installed": True,
             "authenticated": True,
             "policy_ready": True,
-            "policy_revision": 7,
+            "policy_revision": 8,
             "ready": self.available,
             "version": "fixture",
             "models": [{"id": "fixture", "name": "Fixture model", "efforts": ["medium"]}],
             "selection": {"model": "fixture", "effort": "medium"},
         }
+        writers = [
+            {"id": "bundled:with-ref", "name": "with-ref", "source": "bundled"},
+            {"id": "bundled:no-ref", "name": "no-ref", "source": "bundled"},
+            {"id": "custom:boat", "name": "boat", "source": "custom"},
+        ]
         return {
             "docker": True,
             "agents": {
-                "codex": info,
+                "codex": {
+                    **info,
+                    "models": [*info["models"], {"id": "prose", "name": "Prose model", "efforts": ["low", "high"]}],
+                },
                 "grok": {**info, "models": [{**info["models"][0], "context_windows": [256000, 500000], "default_context_window": 256000}]},
             },
-            "skills": [{"id": "bundled:with-ref", "name": "with-ref", "source": "bundled"}],
+            "skills": writers,
+            "writing_skills": writers,
+            "director_skills": [
+                {"id": "bundled:sequence-director", "name": "sequence-director", "source": "bundled"},
+                {"id": "custom:pond", "name": "pond", "source": "custom"},
+            ],
         }
 
     def draft(self) -> str:
@@ -557,6 +570,8 @@ class FixtureServer:
             self.generation_requests.append(await request.json())
             return web.json_response({"id": "fixture-job"})
         if path == "/arisu/workbench/jobs/fixture-job":
+            if request.headers.get("X-Arisu-Owner") != self.generation_requests[-1]["owner"]:
+                return web.json_response({"error": "Unavailable job."}, status=400)
             self.polls += 1
             if self.fail_generation:
                 return web.json_response({"state": "failed", "error": "Simulated provider unavailable", "generation_elapsed_ms": 12500})

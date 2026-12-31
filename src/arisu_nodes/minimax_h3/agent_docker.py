@@ -5,16 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import shutil
 import subprocess
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 from ..common.paths import read_configuration, save_workbench_preferences
+from .agent_activity import MAX_LOG_LINE, MAX_OPERATION_LOG, AgentBusy, Operations, _activity_entries
 from .core import AGENT_IDS, BASIC_EFFORTS
 
 logger = logging.getLogger(__name__)
@@ -23,10 +23,8 @@ BASE_IMAGE = "python:3.13-slim-trixie"
 LABEL = "org.arisu.workbench.instance"
 PROVIDER_LABEL = "org.arisu.workbench.provider"
 IMAGE_SOURCE_LABEL = "org.arisu.workbench.source"
-POLICY_REVISION = 7
+POLICY_REVISION = 8
 MAX_OUTPUT = 2 * 1024 * 1024
-MAX_LOG_LINE = 1024 * 1024
-MAX_OPERATION_LOG = 16 * 1024 * 1024
 PROVIDER_FAILURES = {
     "turn_limit": "{provider} reached its limit on the number of turns for this request.",
     "structured_output": "{provider} exhausted its attempts to produce structured output.",
@@ -59,10 +57,6 @@ GROK_FAILURES = {
 }
 
 
-class AgentBusy(ValueError):
-    """An agent operation already owns the service."""
-
-
 class AgentExitError(ValueError):
     """The supervised process exited with a nonzero status."""
 
@@ -71,41 +65,45 @@ class AgentUpdateRequired(ValueError):
     """The installed agent image must be rebuilt for this Workbench."""
 
 
-def _activity_entries(text: str, *, large_grok_results: bool = False) -> List[Dict[str, str]]:
-    """Decode the runner's activity envelope before accepting its text."""
-    record = json.loads(text.removeprefix("ARISU_ACTIVITY "))
-    if (
-        not isinstance(record, dict)
-        or set(record) != {"version", "entries"}
-        or type(record["version"]) is not int
-        or record["version"] != 1
-        or not isinstance(record["entries"], list)
-    ):
-        raise ValueError("invalid activity envelope")
-    for entry in record["entries"]:
-        # Only the host creates append records. Provider messages are
-        # full snapshots, including those from existing Docker images.
-        if (
-            not isinstance(entry, dict)
-            or set(entry) != {"id", "kind", "text", "details"}
-            or not all(isinstance(value, str) for value in entry.values())
-            or entry["kind"] not in ("analysis", "agent", "tool", "details", "progress", "error")
-        ):
-            raise ValueError("invalid activity entry")
-    entries = record["entries"]
-    if large_grok_results:
-        if not entries or any(entry["kind"] != "tool" or entry["text"] != "Tool result" for entry in entries):
-            raise ValueError("expected Grok tool results")
-        # Only serialized tool text can use the larger frame budget. Count the
-        # remaining wire bytes, including IDs, repeated fields and whitespace.
-        details_size = sum(len(json.dumps(entry["details"], ensure_ascii=False).encode("utf-8")) - 2 for entry in entries)
-        if len(text.encode("utf-8")) - details_size > MAX_LOG_LINE:
-            raise ValueError("oversized tool result envelope")
-    return entries
-
-
 def _supports_context_window(agent: str, model: Dict[str, Any], size: Any) -> bool:
     return agent == "grok" and type(size) is int and size > 0 and size in model.get("context_windows", [])
+
+
+def _selection(agent: str, model: Dict[str, Any], choice: Dict[str, Any]) -> Dict[str, Any]:
+    """Inherit compatible settings only. Grok context windows belong to a specific model."""
+    efforts = model.get("efforts", [])
+    effort = choice.get("effort")
+    selection = {
+        "model": model["id"],
+        "effort": effort if effort in efforts else "medium" if "medium" in efforts else next(iter(efforts), ""),
+    }
+    window = choice.get("context_window")
+    if choice.get("model") == model["id"] and _supports_context_window(agent, model, window):
+        selection["context_window"] = window
+    return selection
+
+
+def cli_selection(status: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, Any]:
+    """Freeze a ready CLI selection and validate explicit overrides against its discovery result."""
+    agent = options["agent"]
+    provider = status.get("agents", {}).get(agent, {})
+    if not status.get("docker") or not provider.get("ready"):
+        if provider.get("update_required"):
+            raise ValueError(provider["error"])
+        raise ValueError("complete agent setup before generating")
+    choice = provider["selection"].copy()
+    if "model" not in options and "effort" not in options:
+        return choice
+    identifier = options.get("model", choice["model"])
+    model = next((item for item in provider.get("models", []) if item["id"] == identifier), None)
+    if model is None:
+        raise ValueError("Choose an available CLI model.")
+    if "effort" in options:
+        effort = options["effort"]
+        if effort not in BASIC_EFFORTS or effort not in model.get("efforts", []):
+            raise ValueError("Choose a supported reasoning effort for this CLI model.")
+        choice["effort"] = effort
+    return _selection(agent, model, choice)
 
 
 def image_source_digest(agent: str) -> str:
@@ -131,21 +129,13 @@ def image_source_digest(agent: str) -> str:
     return digest.hexdigest()
 
 
-class DockerAgents:
+class DockerAgents(Operations):
     """Manage only this installation's labelled images, volumes and containers."""
 
     def __init__(self, directory: Path):
+        super().__init__()
         self.directory = directory
         self.namespace = "arisu-workbench-" + hashlib.sha256(str(directory).encode()).hexdigest()[:12]
-        self.guard = threading.Lock()
-        self.discovery = threading.RLock()
-        self.stopping = threading.Event()
-        self.logs: List[str] = []
-        self.log_lock = threading.Lock()
-        self.log_bytes = 0
-        self.log_items: Dict[Tuple[str, str], Dict[str, str]] = {}
-        self.log_session: Dict[str, Any] = {}
-        self.operation: Optional[Dict[str, Any]] = None
         self.preferences: Dict[str, Any] = {}
         self._status: Dict[str, Any] = {}
         self._checked = 0.0
@@ -217,93 +207,6 @@ class DockerAgents:
             raise ValueError("Could not inspect the Workbench agent image.") from error
         if policy != str(POLICY_REVISION) or source != image_source_digest(agent):
             raise AgentUpdateRequired(f"The {agent.capitalize()} image is out of date. Select Update CLI in Agent settings.")
-
-    def begin_logs(self, agent: str, action: str, job: str = ""):
-        """Replace the previous session only after the caller owns the operation guard."""
-        with self.log_lock:
-            self.operation = {"agent": agent, "action": action, "state": "running"}
-            self.logs.clear()
-            self.log_bytes = 0
-            self.log_items.clear()
-            self.log_session = {"session": uuid.uuid4().hex, "agent": agent, "action": action, "job": job, "state": "running"}
-
-    def finish_logs(self, state: str):
-        """Retain the current session for its open viewers until the next operation."""
-        with self.log_lock:
-            self.log_session["state"] = state
-            if self.operation:
-                self.operation["state"] = state
-
-    def read_logs(self, session: str = "", cursor: int = 0, job: str = "") -> Dict[str, Any]:
-        """Page the current session atomically, without replaying old jobs or history."""
-        with self.log_lock:
-            if job and job != self.log_session.get("job"):
-                return {"session": "", "lines": [], "cursor": 0, "more": False}
-            start = min(cursor, len(self.logs)) if session == self.log_session.get("session") else 0
-            end, size = start, 0
-            while end < len(self.logs) and end - start < 128 and size < 256 * 1024:
-                size += len(self.logs[end])
-                end += 1
-            return {**self.log_session, "lines": self.logs[start:end], "cursor": end, "more": end < len(self.logs)}
-
-    def log(self, text: str) -> int:
-        """Retain redacted updates; return their byte charge for the operation budget."""
-
-        def redact(value: Any) -> Any:
-            if isinstance(value, dict):
-                return {key: redact(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [redact(item) for item in value]
-            if not isinstance(value, str):
-                return value
-            value = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", value)
-            value = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
-            value = re.sub(r"(?i)(bearer\s+|(?:access_token|refresh_token|api_key)[\"' :=]+)\S+", r"\1[redacted]", value)
-            value = re.sub(r"\b(?:sk-|xai-)[A-Za-z0-9_-]{16,}", "[redacted]", value)
-            return "".join(c for c in value if c in "\n\t" or ord(c) >= 32)
-
-        raw_size = len(text.encode("utf-8")) + 1
-        entries = None
-        if text.startswith("ARISU_ACTIVITY "):
-            try:
-                entries = redact(_activity_entries(text))
-            except (ValueError, RecursionError):
-                text = "[details] Invalid activity record"
-        else:
-            text = redact(str(text))
-        with self.log_lock:
-            updates: Dict[Tuple[str, str], Dict[str, str]] = {}
-            if entries is not None:
-                compact = []
-                for entry in entries:
-                    if not entry["id"]:
-                        compact.append(entry)
-                        continue
-                    key = entry["kind"], entry["id"]
-                    previous = updates.get(key, self.log_items.get(key))
-                    if previous == entry:
-                        continue
-                    updates[key] = entry
-                    if previous and all(entry[field].startswith(previous[field]) for field in ("text", "details")):
-                        # Compare complete redacted snapshots, so credentials split
-                        # across provider chunks never bypass redaction in a suffix.
-                        compact.append(
-                            {**entry, **{field: entry[field][len(previous[field]) :] for field in ("text", "details")}, "append": True}
-                        )
-                    else:
-                        compact.append(entry)
-                if not compact:
-                    return 0
-                text = "ARISU_ACTIVITY " + json.dumps({"version": 1, "entries": compact}, ensure_ascii=False)
-            size = len(text.encode("utf-8")) + 1
-            if self.log_bytes + size > MAX_OPERATION_LOG:
-                raise ValueError("operation log exceeds 16 MiB; stopped without truncating output")
-            self.logs.append(text)
-            self.log_bytes += size
-            self.log_items.update(updates)
-            # Malformed frames and plain diagnostics cannot evade the transport
-            # limit by collapsing to a short redacted message.
-            return size if entries is not None else max(size, raw_size)
 
     def run_args(self, agent: str, name: str, image: Optional[str] = None) -> List[str]:
         """Apply the same isolation to discovery, login and generation."""
@@ -389,15 +292,7 @@ class DockerAgents:
                 model = next((m for m in models if m["id"] == choice.get("model")), None)
                 model = model or next((m for m in models if m.get("default")), None) or next(iter(models), None)
                 if model:
-                    efforts = model.get("efforts", [])
-                    effort = choice.get("effort")
-                    info["selection"] = {
-                        "model": model["id"],
-                        "effort": effort if effort in efforts else "medium" if "medium" in efforts else next(iter(efforts), ""),
-                    }
-                    window = choice.get("context_window")
-                    if choice.get("model") == model["id"] and _supports_context_window(agent, model, window):
-                        info["selection"]["context_window"] = window
+                    info["selection"] = _selection(agent, model, choice)
                 result["agents"][agent] = info
         except (OSError, ValueError, subprocess.SubprocessError):
             result["error"] = "Docker is unavailable to the ComfyUI server."
@@ -463,7 +358,7 @@ class DockerAgents:
                     if not line.startswith(
                         ("ARISU_RESULT ", "ARISU_AUDIT ", "ARISU_GROK_ERROR ", "ARISU_CODEX_ERROR ", "ARISU_WORKBENCH_ERROR ")
                     ):
-                        size = self.log(line.rstrip("\r\n"))
+                        size = self.log(line.rstrip("\r\n"), namespace=name if receive else None)
                     # Count new log content, not repeated full-text activity
                     # snapshots. Audits and final results retain their raw bound.
                     total += size
@@ -611,6 +506,7 @@ class DockerAgents:
                 response_error = {
                     "format": "Expected one nonempty fenced prompt. Use a text, markdown, or unlabeled fence. See the agent response in Generation Activity.",
                     "length": "The generated prompt exceeds the 65,536-character limit.",
+                    "skill_unread": "The agent did not read every required document for this task.",
                     "refused": "Workbench request refused by the prompt-only policy.",
                 }.get(reason, "The Workbench response failed validation. See Generation Activity.")
                 self.log("[error] " + response_error)
@@ -623,13 +519,16 @@ class DockerAgents:
                     "json": "The Director response contains incomplete or malformed JSON. See the agent response in the logs; a token limit has not been confirmed.",
                     "structure": "The Director response must contain a nonempty list of segment objects for a plan, or a segment object for a revision.",
                     "skill": "Each Director segment must name a writing skill from the catalog for this task.",
-                    "skill_unread": "The Director agent did not read every writing skill selected in the draft.",
+                    "skill_unread": "The agent did not read every required document for this Director task.",
                     "budget": "The Director task exceeded the provider context/output limit or the host's 256 KiB response limit. See the logs for the reported limit.",
                 }.get(reason, "The Director response failed validation. See the logs.")
             if line.startswith("ARISU_RESULT "):
                 result.append(json.loads(line.removeprefix("ARISU_RESULT "))["final"])
 
-        self.log("[job " + inputs.name + "] generating with " + agent)
+        # Activity IDs and snapshot deltas belong to this one CLI process.
+        with self.log_lock:
+            self.log_items.clear()
+        self.log("[progress] Generating with " + agent)
         try:
             self.stream(
                 [
@@ -655,7 +554,7 @@ class DockerAgents:
             raise ValueError(response_error)
         if incomplete:
             raise ValueError(
-                "The Director response is incomplete or exceeds the single-task context or output budget. Shorten the brief or target runtime and try again."
+                "The Director response is incomplete or exceeds the current stage’s context or output budget. Shorten the brief or target runtime and try again."
             )
         if len(result) != 1:
             raise ValueError("agent did not return one final response")

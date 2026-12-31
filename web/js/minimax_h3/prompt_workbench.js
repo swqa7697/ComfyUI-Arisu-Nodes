@@ -2,13 +2,14 @@
 import { app } from '../../../../scripts/app.js';
 import { forwardToCanvas, keepScrollWheel } from '../common/canvas_gestures.js';
 import { el } from '../common/dom.js';
-import { installSelectionGuards } from '../common/selection_context.js';
+import { installSelectionGuards, preservingSelections } from '../common/selection_context.js';
 import { hideWidget, setWidget } from '../common/widgets.js';
 import { ACTIVITY_STYLE, openAgentActivity } from './agent_activity.js';
-import { agentStatus, openAgentSettings } from './agent_settings.js';
+import { agentPicker, agentStatus } from './agent_settings.js';
 import { captureWorkbenchPrompt, effectiveBundles, inputSource } from './settings_broadcast.js';
-
-import { generationTime, workbenchSessions } from './workbench_sessions.js';
+import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
+import { audioLauncher, installWorkbenchStyles } from './workbench_dialog.js';
+import { currentJob, generationTime, workbenchSessions } from './workbench_sessions.js';
 
 const TYPE = 'ArisuMiniMaxH3PromptWorkbench';
 const nodes = new WeakMap();
@@ -23,6 +24,7 @@ const FIELDS = [
   'finalized_prompt',
   'prepare_job',
   'motion_enabled',
+  'selection_id',
 ];
 
 const STYLE = `
@@ -31,7 +33,7 @@ const STYLE = `
  --text:var(--input-text,#ccc);--label:color-mix(in srgb,var(--descrip-text,#aaa),var(--fg-color,#ddd) 30%);--accent:var(--arisu-accent);
  --image:var(--arisu-image);--video:var(--arisu-video);--audio:var(--arisu-audio);color:var(--text);font:12px/1.45 Arial,system-ui,sans-serif;}
 .arisu-workbench *{box-sizing:border-box;}.arisu-workbench .columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);
- gap:12px;height:100%;min-height:0;}.arisu-workbench .generation{display:flex;flex-direction:column;gap:10px;min-width:0;overflow:hidden;
+ gap:12px;height:100%;min-height:0;}.arisu-workbench .generation{display:flex;flex-direction:column;min-width:0;overflow:hidden;
  border:0;margin:0;padding:0;}.arisu-workbench .field{display:flex;flex-direction:column;gap:4px;min-width:0;}
 .arisu-workbench .label{color:var(--label);font-size:12px;line-height:20px;}
 .arisu-workbench input,.arisu-workbench textarea,.arisu-workbench select{color:var(--text);background:var(--surface);border:1px solid var(--line);
@@ -41,11 +43,18 @@ const STYLE = `
 .arisu-workbench textarea:focus,.arisu-workbench input:focus,.arisu-workbench select:focus{border-color:var(--accent);}
 .arisu-workbench :focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
 .arisu-workbench :is(textarea,input,select):focus{outline:none;box-shadow:inset 0 0 0 1px var(--accent);}
-.arisu-workbench .field:focus-within>.label,.arisu-workbench .final:focus-within>.label{color:var(--accent);}
+.arisu-workbench :is(.field,.final):focus-within>.label,.arisu-workbench .field:focus-within>.reference-head>.label{color:var(--accent);}
 .arisu-workbench .selectors{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;}
+.arisu-workbench :is(.section-title,.reference-head){display:flex;align-items:center;justify-content:space-between;gap:4px}
+.arisu-workbench .section-title>span{margin-right:auto}
+.arisu-workbench .section-title button{min-height:24px;padding:2px 7px;line-height:1.25;font-weight:550}
+.arisu-workbench .section-title button:focus-visible{outline-offset:-2px}
+.arisu-workbench .reference-head label.actions{cursor:pointer;gap:6px;flex-wrap:nowrap;min-height:20px}
+.arisu-workbench .reference-head input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.arisu-workbench .reference-head input[type=checkbox]{accent-color:var(--arisu-audio);width:15px;height:15px;min-height:0;margin:0;padding:0}
 .arisu-workbench .section-title{font-size:12px;line-height:20px;color:var(--text);font-weight:600;}
 .arisu-workbench .final>.label{font-weight:600;color:var(--text);}
-.arisu-workbench .generation>.section-title{margin-bottom:-6px;}
+.arisu-workbench .generation>.section-title{min-height:24px;align-items:start;flex-wrap:wrap;padding-inline-end:4px;}
 .arisu-workbench :is(input,textarea)::placeholder{color:var(--label);opacity:.75;}
 .arisu-workbench .context{border-top:1px solid var(--line);padding-top:8px;}
 .arisu-workbench .motion-switch{float:right;display:inline-flex;align-items:center;gap:6px;margin-left:8px;cursor:pointer;}
@@ -55,7 +64,7 @@ const STYLE = `
 .arisu-workbench .context summary:focus-visible{outline-offset:-2px;}
 .arisu-workbench .motion{border:1px solid var(--line);margin:0;padding:8px;border-radius:4px;background:color-mix(in srgb,var(--surface) 65%,var(--panel));
  display:flex;flex-direction:column;gap:6px;}.arisu-workbench .motion label{display:grid;grid-template-columns:1fr 90px;gap:8px;align-items:center;}
-.arisu-workbench .generation-fields{border:0;margin:0;display:flex;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:auto;padding:2px 4px 4px;scrollbar-width:thin;}
+.arisu-workbench .generation-fields{border:0;margin:0 0 10px;display:flex;flex:1;min-height:0;flex-direction:column;gap:10px;overflow:auto;padding:2px 4px 4px;scrollbar-width:thin;}
 .arisu-workbench .footer{flex-shrink:0;}.arisu-workbench fieldset:disabled{opacity:.6;}
 .arisu-workbench .references{border:1px solid var(--line);padding:8px;border-radius:4px;background:var(--surface);display:flex;flex-direction:column;gap:6px;max-height:210px;overflow:auto;}
 .arisu-workbench .reference{display:grid;grid-template-columns:4px minmax(70px,110px) minmax(0,1fr);align-items:center;gap:7px;min-width:0;}
@@ -156,7 +165,10 @@ const {
   views,
   updateRun,
   generate: startGeneration,
+  analyze,
   cancelGeneration,
+  reviewButton,
+  audioButton,
   remove,
 } = workbenchSessions(nodes, render, notify, {
   generating: 'Generating prompt…',
@@ -195,36 +207,81 @@ function applyOutput(node) {
   const run = nodes.get(node)?.run;
   if (!run?.draft?.trim()) return;
   edit(node, 'finalized_prompt', run.draft);
-  run.status = 'Output applied';
+  if (!run.analysis?.running) run.analysis = null;
+  run.status = ['Output applied', run.usage].filter(Boolean).join(' · ');
   updateRun(run);
 }
 
+function verifyVoice(snapshot) {
+  return (current, item) => {
+    const source = sourceSnapshot(current);
+    const original = snapshot.resources.find((row) => row.id === item.id);
+    const match = source.sourceId === snapshot.sourceId && source.resources.find((row) => row.id === item.id);
+    checkVoiceSource(original, match);
+  };
+}
+
+function analyzeAudio(node) {
+  const snapshot = sourceSnapshot(node);
+  const savedNotes = notes(node);
+  const sources = snapshot.resources.map((item) => ({ ...item, note: savedNotes[noteKey(snapshot.sourceId, item)] ?? '' }));
+  return analyze(node, 'prompt', sources, verifyVoice(snapshot));
+}
+
 function generate(node) {
-  return startGeneration(node, () => {
-    const snapshot = sourceSnapshot(node);
-    const prompt = captureWorkbenchPrompt(node);
-    const options = Object.fromEntries(
-      ['agent', 'skill', 'context_length', 'trigger_words', 'requirements', 'motion_enabled'].map((name) => [name, value(node, name)]),
-    );
-    options.reference_notes = notes(node);
-    options.source_id = snapshot.sourceId;
-    options.frame_picture_tags = prompt.framePictureTags;
-    return {
-      prompt: prompt.output,
-      node_id: prompt.nodeId,
-      options,
-    };
-  });
+  const snapshot = sourceSnapshot(node);
+  return startGeneration(
+    node,
+    (_, run) => {
+      const prompt = captureWorkbenchPrompt(node);
+      const options = Object.fromEntries(
+        ['agent', 'skill', 'context_length', 'trigger_words', 'requirements', 'motion_enabled'].map((name) => [name, value(node, name)]),
+      );
+      Object.assign(options, nodes.get(node).agentOptions);
+      options.reference_notes = notes(node);
+      options.source_id = snapshot.sourceId;
+      options.frame_picture_tags = prompt.framePictureTags;
+      if (run.hasAudio) run.verifyVoiceSource = verifyVoice(snapshot);
+      return {
+        prompt: prompt.output,
+        node_id: prompt.nodeId,
+        options,
+      };
+    },
+    snapshot.resources,
+  );
 }
 
 function render(node) {
   const state = nodes.get(node);
   if (!state) return;
   const run = state.run ?? { running: false, draft: '', status: '' };
+  const job = currentJob(run);
   const applied = run.hasOutput && run.draft === value(node, 'finalized_prompt');
   const source = sourceSnapshot(node);
-  const provider = state.agents?.agents?.[value(node, 'agent')];
-  const ready = state.agents?.docker && provider?.ready;
+  const choice = agentPicker(
+    state.agents,
+    value(node, 'agent') ?? 'codex',
+    value(node, 'selection_id') ?? '',
+    (kind, id, status = state.agents) => {
+      if (nodes.get(node) !== state) return;
+      node.graph?.beforeChange?.();
+      try {
+        setWidget(node, widget(node, 'agent'), kind);
+        const selection = widget(node, 'selection_id');
+        if (selection) setWidget(node, selection, id);
+        state.agents = status;
+      } finally {
+        node.graph?.afterChange?.();
+      }
+      render(node);
+      state.body.querySelector?.('[aria-label="Agent"]')?.focus();
+    },
+  );
+  state.agentOptions = choice.options;
+  const provider = choice.current;
+  const audio = audioAnalysis(state, source.resources);
+  const ready = provider.ready;
   function textField(name, label, multiline = false, placeholder = '') {
     const input = el(multiline ? 'textarea' : 'input', {
       value: value(node, name) ?? '',
@@ -294,7 +351,10 @@ function render(node) {
     ]);
   });
   const references = el('div', { className: 'field' }, [
-    el('span', { className: 'label', textContent: 'Reference Notes' }),
+    el('div', { className: 'reference-head' }, [
+      el('span', { className: 'label', textContent: 'Reference Notes' }),
+      ...audio.writingControls(),
+    ]),
     el(
       'div',
       { className: 'references', onwheel: keepScrollWheel },
@@ -304,7 +364,7 @@ function render(node) {
   const generateButton = el('button', {
     textContent: 'Generate Prompt',
     className: 'primary',
-    disabled: !ready || run.running,
+    disabled: !ready || job.running,
     onclick: () => void generate(node),
   });
   state.generateButton = generateButton;
@@ -316,6 +376,7 @@ function render(node) {
       run.activity = openAgentActivity(
         () => ({
           job: run.activityJob,
+          authorization: run.authorization,
           running: run.running,
           message: run.status,
           generationTime: generationTime(run),
@@ -338,21 +399,21 @@ function render(node) {
     },
   });
   state.activityButton = activityButton;
-  const actions = [activityButton, generateButton];
-  if (!ready && state.agents?.docker)
+  const actions = [...reviewButton(job), activityButton, generateButton];
+  if (!ready || provider.kind === 'api' || provider.kind === 'native')
     actions.unshift(
       el('button', {
-        textContent: provider?.update_required ? 'Agent settings' : 'Setup',
-        onclick: () => openAgentSettings(value(node, 'agent')),
+        textContent: provider?.update_required || ready ? 'Agent settings' : 'Setup',
+        onclick: () => choice.settings(),
       }),
     );
-  if (run.running)
+  if (job.running)
     actions.unshift(
       el('button', {
-        textContent: run.cancelling ? 'Cancelling…' : 'Cancel',
-        disabled: run.cancelling,
+        textContent: job.cancelling ? 'Cancelling…' : 'Cancel',
+        disabled: job.cancelling,
         onclick: () => {
-          void cancelGeneration(run);
+          void cancelGeneration(job);
           render(node);
         },
       }),
@@ -368,13 +429,13 @@ function render(node) {
     actions.unshift(state.applyButton);
   }
   const statusElement = el('span', {
-    className: `status${run.running ? ' running' : ''}`,
+    className: `status${job.running ? ' running' : ''}`,
     role: 'status',
     ariaLive: 'polite',
-    textContent: run.status || (ready ? 'Ready' : provider?.update_required ? '' : 'Complete agent setup to generate.'),
+    textContent: job.status || (ready ? 'Ready' : provider?.update_required ? '' : provider.error || 'Complete agent setup to generate.'),
   });
   state.statusElement = statusElement;
-  const time = generationTime(run);
+  const time = generationTime(job);
   state.timeElement = el('span', { className: 'generation-time', textContent: time ? ` · ${time}` : '', ariaLive: 'off' });
   const statusRow = el('div', { className: 'status-row' }, [
     ...(provider?.update_required ? [el('div', { className: 'update-required', role: 'status', textContent: provider.error })] : []),
@@ -399,20 +460,18 @@ function render(node) {
     ],
   );
   const left = el('div', { className: 'generation' }, [
-    el('div', { className: 'section-title', textContent: 'Prompt Direction' }),
-    el('fieldset', { className: 'generation-fields', disabled: !state.agents?.docker, onwheel: keepScrollWheel }, [
+    el('div', { className: 'section-title' }, [
+      el('span', { textContent: 'Prompt Direction' }),
+      ...audioLauncher(state, audio, {
+        refresh: () => render(node),
+        analyze: () => analyzeAudio(node),
+        fallback: '[aria-label="Agent"]',
+      }),
+      ...audioButton(job),
+    ]),
+    el('fieldset', { className: 'generation-fields', onwheel: keepScrollWheel }, [
       el('div', { className: 'selectors' }, [
-        el('label', { className: 'field' }, [
-          el('span', { className: 'label', textContent: 'Agent' }),
-          combo(
-            'agent',
-            [
-              { value: 'codex', label: 'Codex' },
-              { value: 'grok', label: 'Grok Build' },
-            ],
-            'Agent',
-          ),
-        ]),
+        el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Agent' }), choice.createPicker()]),
         el('label', { className: 'field' }, [el('span', { className: 'label', textContent: 'Skill' }), combo('skill', skills, 'Skill')]),
       ]),
       textField('requirements', 'Requirements', true, 'Describe the shot, motion, pacing…'),
@@ -424,13 +483,9 @@ function render(node) {
   ]);
   const final = textField('finalized_prompt', 'Finalized Prompt', true, 'Write a prompt here, or generate a draft to review…');
   final.className = 'final';
-  const unavailable = state.agents?.docker
-    ? ''
-    : state.agents
-      ? 'Docker unavailable · finalized prompt remains editable'
-      : 'Checking agent availability…';
-  if (unavailable) final.append(el('div', { className: 'status', textContent: unavailable }));
+  if (!state.agents) final.append(el('div', { className: 'status', textContent: 'Checking agent availability…' }));
   state.body.replaceChildren(el('style', { textContent: STYLE + ACTIVITY_STYLE }), el('div', { className: 'columns' }, [left, final]));
+  if (state.dialog?.open) state.refreshEditor({ audio });
 }
 
 async function refresh(node) {
@@ -461,6 +516,7 @@ async function refresh(node) {
 app.registerExtension({
   name: 'Arisu.MiniMaxH3.PromptWorkbench',
   init: installSelectionGuards,
+  setup: installWorkbenchStyles,
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== TYPE) return;
     function chain(name, callback) {
@@ -502,7 +558,8 @@ app.registerExtension({
       const values = info?.widgets_values;
       // A legacy positional save has prepare_job (text) in today's motion_enabled slot.
       // Its visual notes preceded the four saved text fields, and its switch was optional.
-      if (Array.isArray(values) && typeof values[9] === 'string') {
+      const legacy = Array.isArray(values) && typeof values[9] === 'string';
+      if (legacy) {
         const named = info.widgets_values_named;
         for (const [offset, name] of ['reference_notes', 'trigger_words', 'requirements', 'finalized_prompt'].entries()) {
           widget(this, name).value = named?.[name] ?? values[5 + offset];
@@ -511,6 +568,11 @@ app.registerExtension({
       }
       const state = nodes.get(this);
       if (!state) return;
+      state.dialog?.close();
+      const selection = widget(this, 'selection_id');
+      const resetProfiles = !preservingSelections() || !app.configuringGraph;
+      if (resetProfiles && this.properties) delete this.properties.arisuAudioServiceId;
+      if (selection && (legacy || (value(this, 'agent') === 'api' && resetProfiles))) selection.value = '';
       bindSession(this);
       for (const name of FIELDS) {
         const control = widget(this, name);
@@ -533,6 +595,7 @@ app.registerExtension({
     chain('onRemoved', function () {
       const state = nodes.get(this);
       if (!state) return;
+      state.dialog?.close();
       clearInterval(state.timer);
       remove(this);
       state.body.remove();

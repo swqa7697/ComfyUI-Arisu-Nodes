@@ -87,17 +87,21 @@ infer zero comments from `gh pr view --comments` alone.
 | --- | --- |
 | Confirmed | Trace the defect, implement a focused fix when authorized, validate, then identify its publication state. |
 | Already addressed | Identify the relevant lines or commit and demonstrate that the original case is covered. Distinguish unpublished work. |
-| False positive | Cite the precise contract, code path or reproduction contradicting the claim. Reassess when relevant code changes. |
+| False positive | Demonstrate why the reported failure cannot occur on the reviewed path. Follow the [discussion loop](#false-positive-discussion-loop) before resolving. |
 | Blocked | State the missing access, decision, validation or unresolved risk. Continue independent fixes. |
 
 ## Reconcile on GitHub only within explicit authority
 
-Return local results to the caller first. Reply or resolve only if authorized for those external
-actions. Check the latest replies to avoid duplication. Verify the thread belongs to the
-intended PR, the head still matches, every actionable finding in the thread is dealt with, and
-the verified commit is published. Cite evidence and checks. For a false positive explain the
-contradictory evidence. For summary-only items keep the original link and disposition in the
-report or a permitted reply.
+Return local results to the caller first. Reuse existing user authorization within its scope.
+Git permissions alone do not authorize replies, reopening, resolution or review requests.
+For read-only triage, report the evidence, proposed reply and thread state. If a discussion needs further
+authorization, ask only for the missing action. Keep summary-only findings in the report with
+their original links unless the user authorizes a separate discussion.
+
+Before each write, recheck the open PR, repository pair, head SHA, thread identity and latest
+replies. Stop writes on a closed, merged or retargeted PR. If the head changes, inspect the
+delta and reassess on the new published SHA. Before resolving, verify that every claim in the
+thread is settled and any required fix is published.
 
 Use `viewerCanResolve` and the specific thread ID with
 `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } } }`,
@@ -105,3 +109,41 @@ then read back resolution. Never bulk-resolve, dismiss reviews, silence a review
 autofix commands or resolve human discussions on a bot's behalf. Keep blocked items open.
 Without reply or resolution authority explicitly report GitHub state separately from the
 technical disposition.
+
+## False positive discussion loop
+
+Apply the [authorization and resolution checks](#reconcile-on-github-only-within-explicit-authority)
+to each disputed Greptile or CodeRabbit thread. Keep the discussion open through reassessment.
+
+1. **Verify the claim.** Trace the reported trigger through the actual callers and guards.
+   Test the failing scenario and a working control where practical. A failed reproduction
+   alone leaves the claim unverified. If a later commit fixed the issue, classify it as
+   already addressed and cite the fix.
+2. **Reply in the original thread.** Address `@greptileai` or `@coderabbitai` with a concise
+   explanation, a commit-pinned source link and the observed result. Ask the reviewer to
+   reassess and identify any remaining reachable path. Use the root review comment's REST
+   ID for `POST /repos/{owner}/{repo}/pulls/{number}/comments/{comment_id}/replies`.
+   Verify the posted reply and save its URL. On resumption or an ambiguous response, read
+   the thread first and continue from the last exchange without repeating the message.
+   Reopen a resolved thread only when explicitly requested and permitted.
+3. **Wait for the reviewer.** Poll the thread about every 30 seconds. Check new comments
+   and edits by the verified provider after the reply, along with the PR head and thread
+   state. Honor the user's deadline or apply the [review timeout](../../topic-pr/references/loop.md#2-wait-and-collect)
+   from the time of each substantive reply. Keep working on independent findings. A green
+   check, a reaction, an automatic resolution or silence cannot establish agreement.
+4. **Repeat on new evidence.** Test each counterexample or clarification against the current
+   code. If the claim still fails, answer the specific objection with fresh evidence and
+   return to step 3. If the reviewer identifies a real bug, reclassify it and follow the
+   [repair procedure](engineering.md) within the caller's scope. In a PR workflow verify the
+   published fix through the [CI and review loop](../../topic-pr/references/loop.md).
+5. **Confirm the outcome.** When the reviewer explicitly withdraws the claim or accepts
+   the explanation, verify that the evidence still holds and no objection remains. Resolve
+   the authorized thread if still open, read it back and link the reply and reassessment.
+   On timeout, access failure or repeated disagreement without new evidence, leave the
+   issue pending, report the precise blocker and resume from the latest reply when possible.
+6. **Decide on a manual refresh once per round.** Group verified Greptile resolutions, including on
+   resumption. Finish triaging all feedback and CI failures before considering a manual
+   review. If any fix needs publication, return it to the caller and use the automatic
+   review after the push. Follow the [Greptile summary check](../../topic-pr/references/loop.md#check-the-greptile-summary-after-resolution)
+   and report the score and summary separately from the thread outcome. Reassess new
+   evidence under the original request's scope.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arisu_nodes"
-version = "1.5.0"
+version = "1.6.0"
 description = "A package of useful ComfyUI nodes optimizing user experience."
 authors = [{ name = "swqa7697" }]
 readme = "README.md"
@@ -30,6 +30,7 @@ Icon = "https://raw.githubusercontent.com/swqa7697/ComfyUI-Arisu-Nodes/main/asse
 where = ["src"]
 
 [tool.pytest.ini_options]
+cache_dir = ".build/cache/pytest"
 testpaths = ["tests"]
 addopts = "-m 'not comfyui'"
 markers = [
@@ -38,6 +39,7 @@ markers = [
 ]
 
 [tool.ruff]
+cache-dir = ".build/cache/ruff"
 target-version = "py310"
 line-length = 140
 src = [".", "scripts", "src", "tests"]
