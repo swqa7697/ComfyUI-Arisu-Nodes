@@ -198,6 +198,7 @@ test('settings manage shared accounts, model options, logs and confirmed removal
     field('API key').value = 'new';
     field('Price per minute').value = '0.03';
     field('Currency').value = 'usd';
+    field('Stream responses').checked = true;
     api.responses.push(jsonResponse(200, {}), jsonResponse(200, status));
     await find(dialog, 'Save profile').onclick();
     const save = api.calls.findLast((call) => call.route.endsWith('/profiles'));
@@ -205,6 +206,7 @@ test('settings manage shared accounts, model options, logs and confirmed removal
     assert.equal(kind, 'audio');
     assert.equal(secret, 'new');
     assert.equal(profile.chat_path, 'chat');
+    assert.equal(profile.generation.stream, true);
     assert.deepEqual(profile.pricing, { currency: 'USD', per_minute: '0.03' });
     assert(!JSON.stringify(profile).includes('new') && !('vision' in profile.capabilities));
   } finally {

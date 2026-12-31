@@ -1,6 +1,7 @@
 // A review token and the preview images only live in the owning Workbench session.
 import { api } from '../../../../scripts/api.js';
 import { closeOnBackdropClick, el } from '../common/dom.js';
+import { audioActivityButton } from './agent_activity.js';
 import { workbenchRequest } from './agent_settings.js';
 import { audioCost, uploadReview, VOICE_STYLE, voicePreview, voiceReview } from './voice_review.js';
 
@@ -12,7 +13,7 @@ const STYLE = `
 .delivery header{justify-content:space-between;border-bottom:1px solid var(--border-color,#444)}
 .delivery footer{justify-content:flex-end;border-top:1px solid var(--border-color,#444)}
 .delivery :is(h2,h3,p,figure){margin:0;overflow-wrap:anywhere}
-.delivery h2{font-size:16px;font-weight:650}.delivery h3{font-size:14px;font-weight:600}
+.delivery h2{font-size:16px;font-weight:650;margin-right:auto}.delivery h3{font-size:14px;font-weight:600}
 .delivery :is(button,input,textarea){font:inherit;color:inherit;background:var(--comfy-input-bg,#222);border:1px solid var(--border-color,#555);border-radius:5px;min-height:34px;padding:5px 10px;box-sizing:border-box}
 .delivery button:disabled{opacity:.5;cursor:default}.delivery button.primary:enabled{border-color:var(--arisu-accent)}
 .delivery :focus-visible{outline:2px solid var(--arisu-blue);outline-offset:2px}
@@ -337,7 +338,11 @@ export function reviewDelivery(run, cancel, scrollTop = 0) {
   );
   dialog.append(
     el('style', { textContent: STYLE + VOICE_STYLE }),
-    el('header', {}, [text('h2', heading), el('button', { textContent: 'Close', onclick: () => dialog.close() })]),
+    el('header', {}, [
+      text('h2', heading),
+      ...audioActivityButton(run),
+      el('button', { textContent: 'Close', onclick: () => dialog.close() }),
+    ]),
     body,
     el('footer', {}, [
       error,

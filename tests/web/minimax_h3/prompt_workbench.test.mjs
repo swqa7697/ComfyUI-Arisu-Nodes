@@ -965,7 +965,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       },
     };
     const initial = { ...upload, stage: 'audio_result', revision: 'first', audio: [voice] };
-    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'awaiting_approval', review: initial }));
+    const analyzed = { calls_started: 1, calls_completed: 1, seconds: 3, usage: {} };
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'awaiting_approval', review: initial, audio: analyzed }));
     await find(body, 'Approve upload').onclick();
     assert.deepEqual(posted('approve'), { revision: 'upload', audio_ids: ['voice'] });
     t.mock.timers.tick(750);
@@ -984,6 +985,21 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     const accent = find(body, 'Accent');
     accent.value = 'Sichuan accent';
     accent.oninput();
+    api.responses.push((route, init) => {
+      if (init?.headers?.['X-Arisu-Owner'] !== analysis.owner || !route.includes('job=voice')) return jsonResponse(404, {});
+      return jsonResponse(200, {
+        session: 'voice',
+        cursor: 1,
+        lines: [framed({ id: 'call-1', kind: 'analysis', text: 'Listening for pauses', details: '' })],
+      });
+    });
+    find(body, 'Audio Activity').onclick();
+    await settle();
+    const audioActivity = find(body, 'Audio Activity');
+    assert(find(audioActivity, '[analysis] Listening for pauses'));
+    assert(!find(audioActivity, 'Output Prompt') && !JSON.stringify(saved()).includes('Listening for pauses'));
+    find(audioActivity, 'Close').onclick();
+    assert.equal(find(body, 'Accent').value, 'Sichuan accent');
     const editedStyle = { ...style, dialect: null, accent: accent.value };
     const approvedStyle = { vocal_character: 'poised', language: 'Mandarin', accent: accent.value };
     assert(staleApproval.disabled);
@@ -1064,6 +1080,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     find(panel(node), 'Generate Prompt').onclick();
     await settle();
     const written = posted('generate');
+    assert(!find(panel(node), 'Audio Activity') && !JSON.stringify(written).includes('Listening for pauses'));
     assert.notEqual(written.submission_id, analysis.submission_id);
     assert.equal(written.options.agent, 'codex');
     assert.deepEqual(written.options.audio_analysis, { mode: 'voice_profile', saved: [record] });

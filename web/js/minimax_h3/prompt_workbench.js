@@ -46,14 +46,15 @@ const STYLE = `
 .arisu-workbench :is(.field,.final):focus-within>.label,.arisu-workbench .field:focus-within>.reference-head>.label{color:var(--accent);}
 .arisu-workbench .selectors{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;}
 .arisu-workbench :is(.section-title,.reference-head){display:flex;align-items:center;justify-content:space-between;gap:4px}
-.arisu-workbench .section-title .audio-launcher{min-height:24px;padding:2px 7px;line-height:1.25;font-weight:550}
-.arisu-workbench .section-title .audio-launcher:focus-visible{outline-offset:-2px}
+.arisu-workbench .section-title>span{margin-right:auto}
+.arisu-workbench .section-title button{min-height:24px;padding:2px 7px;line-height:1.25;font-weight:550}
+.arisu-workbench .section-title button:focus-visible{outline-offset:-2px}
 .arisu-workbench .reference-head label.actions{cursor:pointer;gap:6px;flex-wrap:nowrap;min-height:20px}
 .arisu-workbench .reference-head input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .arisu-workbench .reference-head input[type=checkbox]{accent-color:var(--arisu-audio);width:15px;height:15px;min-height:0;margin:0;padding:0}
 .arisu-workbench .section-title{font-size:12px;line-height:20px;color:var(--text);font-weight:600;}
 .arisu-workbench .final>.label{font-weight:600;color:var(--text);}
-.arisu-workbench .generation>.section-title{min-height:24px;align-items:start;padding-inline-end:4px;}
+.arisu-workbench .generation>.section-title{min-height:24px;align-items:start;flex-wrap:wrap;padding-inline-end:4px;}
 .arisu-workbench :is(input,textarea)::placeholder{color:var(--label);opacity:.75;}
 .arisu-workbench .context{border-top:1px solid var(--line);padding-top:8px;}
 .arisu-workbench .motion-switch{float:right;display:inline-flex;align-items:center;gap:6px;margin-left:8px;cursor:pointer;}
@@ -167,6 +168,7 @@ const {
   analyze,
   cancelGeneration,
   reviewButton,
+  audioButton,
   remove,
 } = workbenchSessions(nodes, render, notify, {
   generating: 'Generating prompt…',
@@ -465,6 +467,7 @@ function render(node) {
         analyze: () => analyzeAudio(node),
         fallback: '[aria-label="Agent"]',
       }),
+      ...audioButton(job),
     ]),
     el('fieldset', { className: 'generation-fields', onwheel: keepScrollWheel }, [
       el('div', { className: 'selectors' }, [

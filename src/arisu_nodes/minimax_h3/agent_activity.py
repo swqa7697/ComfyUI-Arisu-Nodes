@@ -181,11 +181,14 @@ class Operations:
 class ApiActivity:
     """Batch one call's display-only text into the same snapshots as the CLI agents."""
 
-    def __init__(self, operations: Operations, secret: str, call: int):
+    def __init__(self, operations: Operations, secret: str, call: int, *, reasoning_only: bool = False):
         self.operations = operations
         self.secret = secret
         self.call = call
-        self.parts = {"analysis": bytearray(), "agent": bytearray()}
+        self.reasoning_only = reasoning_only
+        self.parts = {"analysis": bytearray()}
+        if not reasoning_only:
+            self.parts["agent"] = bytearray()
         self.pending: Set[str] = set()
 
     def add(self, kind: str, text: Any):
@@ -211,8 +214,13 @@ class ApiActivity:
         for kind, parts in self.parts.items():
             if parts and (kind in self.pending or final):
                 text = _redact(parts.decode("utf-8"), self.secret, final)
+                if self.reasoning_only:
+                    # Omit inline recordings and raw base64 WAV echoes, including across stream deltas.
+                    text = re.sub(r"""(?i:data:audio/[^\s"'<>)]*)|UklGR[A-Za-z0-9+/=]*""", "[audio omitted]", text)
                 if text:
                     entries.append({"kind": kind, "id": f"api:{self.call}:{kind}", "text": text, "details": ""})
         self.pending.clear()
         if entries:
             self.operations._store(entries, preview=True)
+        elif final and self.reasoning_only and "analysis" in self.parts:
+            self.operations.log("[progress] The audio service shared no reasoning for this call.")
