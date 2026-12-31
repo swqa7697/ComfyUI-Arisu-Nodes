@@ -1374,8 +1374,12 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         if profile.get("protocol") == "audio_chat":
             assert block["type"] == "input_audio"
             uploads.append(block["input_audio"]["data"])
-            if len(uploads) <= 3:
+            if len(uploads) == 1:
                 raise agent_api.InvalidResponse("Temporary failure")
+            if len(uploads) == 2:
+                return GenerationResult('{"private-field":1,"private-field":2}')
+            if len(uploads) == 3:
+                return GenerationResult('{"private-field":"unreviewed"}')
             reply = {
                 "status": "ok",
                 "reason": None,
@@ -1389,7 +1393,6 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     def native(_server: Any, _job: Any, _selection: Any, request: Any, _deadline: float) -> str:
         return respond("native", json.loads(request.text)["context"])
 
-    patch.setattr(agent_api, "exchange", exchange)
     audio = save("audio", {**remote, "protocol": "audio_chat", "model": "voice", "pricing": {"currency": "EUR", "per_minute": "1.5"}})
     audio.pop("agent")
     audio["mode"] = "voice_profile"
@@ -1546,9 +1549,16 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
             assert (await client.post("/arisu/workbench" + path + "/approve", json=decision)).status == 404
             await post(path + "/approve", decision)
             await post(path + "/approve", decision, 409)
+            failures = set()
             for attempt in range(retries):
                 retry_review = (await poll(path, "retry_available"))["review"]
                 assert not calls and retry_review["stage"] == "audio" and len(uploads) == before + attempt + 1
+                # Distinguish transport, JSON and trait failures without exposing provider data.
+                [reason] = {row["error"] for row in retry_review["audio"] if row["retryable"]}
+                logs = owner.agents.read_logs(job=path.split("/")[-1])["lines"]
+                assert reason and reason not in failures and reason in logs[-1]
+                assert "private-field" not in str((retry_review, logs))
+                failures.add(reason)
                 await post(path + "/retry", {**decision, "revision": retry_review["revision"]})
             review = (await poll(path, "awaiting_approval"))["review"]
         assert review["stage"] == "audio_result" and not calls
@@ -1564,6 +1574,26 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         assert not state["draft"] and not calls and not state["calls_started"]
         return state["audio"]
 
+    # Cancel an in-flight exchange. The call may be billable, but Activity must not report a service error.
+    started = threading.Event()
+
+    async def hold_upload(*_args: Any) -> GenerationResult:
+        started.set()
+        return await asyncio.Future()
+
+    with patch.context() as pending:
+        pending.setattr(agent_api, "_send", hold_upload)
+        path = await submit_audio(copies, audio, "prompt")
+        approval = await poll(path, "awaiting_approval")
+        await post(path + "/approve", {"revision": approval["review"]["revision"], "audio_ids": ["a"]})
+        assert await asyncio.to_thread(started.wait, 5)
+        await post("/release", {"id": approval["id"]})
+        cancelled = await poll(path, "cancelled")
+        logs = owner.agents.read_logs(job=approval["id"])
+        assert cancelled["audio"]["uncertain"] and logs["state"] == "cancelled"
+        assert not any(line.startswith("[error]") for line in logs["lines"]), logs["lines"]
+
+    patch.setattr(agent_api, "exchange", exchange)
     # Deduplicate the selected interval, then review and save each source independently.
     path, review = await analyze(copies, ["a", "copy"], retries=3)
     prompt_saved = {"mode": "voice_profile", "saved": [await checked(path, review, key) for key in ("a", "copy")]}
