@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
 ### Added
 
 - Use saved profiles for Chat Completions APIs or local ComfyUI models to draft prompts in Prompt Workbench and to plan films or revise segments in Director Workbench. Set reasoning effort for supported API models and test each connection with its saved token budget. Director Workbench matches attached images and video stills to their original library assets when a model cites an attachment ID. Follow API replies and provider reasoning in Activity. Both Workbenches accept API streams up to 64 MiB and continue receiving the answer after the reasoning preview fills up. Incoming stream data resets the profile timeout within the 60-minute generation limit.
