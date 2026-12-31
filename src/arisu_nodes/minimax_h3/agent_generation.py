@@ -320,13 +320,14 @@ class GenerationJob:
                         message = str(error)
                     else:
                         message = "Audio analysis failed. Check the audio service and try again."
-                    owner.agents.log("[error] " + message)
                     with self.lock:
                         audio.uncertain = True
+                        self._check()
                         for identifier in ids:
                             audio.rows[identifier].update(
                                 status="failed", error=message, retryable=not refused and self.retries < MAX_RETRIES
                             )
+                    owner.agents.log("[error] " + message)
                 else:
                     self._current(before_dispatch=False)
                     with owner.lock:

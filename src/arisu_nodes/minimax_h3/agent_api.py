@@ -323,9 +323,7 @@ async def exchange(
     answer = _Answer(activity, generation["timeout_seconds"] if profile_test and generation["stream"] else None)
     task = asyncio.create_task(_send(profile, key, data, deadline, answer))
     try:
-        while not task.done():
-            if cancelled.is_set():
-                raise ValueError("Generation cancelled.")
+        while not task.done() and not cancelled.is_set():
             now = time.monotonic()
             if now >= deadline:
                 raise asyncio.TimeoutError
@@ -334,12 +332,11 @@ async def exchange(
             await asyncio.wait((task,), timeout=min(0.1, deadline - now, answer.test_deadline - now))
             if activity and not task.done() and not cancelled.is_set():
                 activity.flush()
-        result = task.result()
-        if cancelled.is_set():
-            raise ValueError("Generation cancelled.")
-        if activity:
-            activity.flush(final=True)
-        return result
+        if not cancelled.is_set():
+            result = task.result()
+            if activity:
+                activity.flush(final=True)
+            return result
     except aiohttp.ConnectionTimeoutError:
         raise InvalidResponse("The connection to the API timed out.") from None
     except aiohttp.SocketTimeoutError:
@@ -356,3 +353,5 @@ async def exchange(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+    # Keep local cancellation outside the handler for transport and decoding errors.
+    raise ValueError("Generation cancelled.")

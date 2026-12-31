@@ -1393,7 +1393,6 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     def native(_server: Any, _job: Any, _selection: Any, request: Any, _deadline: float) -> str:
         return respond("native", json.loads(request.text)["context"])
 
-    patch.setattr(agent_api, "exchange", exchange)
     audio = save("audio", {**remote, "protocol": "audio_chat", "model": "voice", "pricing": {"currency": "EUR", "per_minute": "1.5"}})
     audio.pop("agent")
     audio["mode"] = "voice_profile"
@@ -1575,6 +1574,26 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         assert not state["draft"] and not calls and not state["calls_started"]
         return state["audio"]
 
+    # Cancel an in-flight exchange. The call may be billable, but Activity must not report a service error.
+    started = threading.Event()
+
+    async def hold_upload(*_args: Any) -> GenerationResult:
+        started.set()
+        return await asyncio.Future()
+
+    with patch.context() as pending:
+        pending.setattr(agent_api, "_send", hold_upload)
+        path = await submit_audio(copies, audio, "prompt")
+        approval = await poll(path, "awaiting_approval")
+        await post(path + "/approve", {"revision": approval["review"]["revision"], "audio_ids": ["a"]})
+        assert await asyncio.to_thread(started.wait, 5)
+        await post("/release", {"id": approval["id"]})
+        cancelled = await poll(path, "cancelled")
+        logs = owner.agents.read_logs(job=approval["id"])
+        assert cancelled["audio"]["uncertain"] and logs["state"] == "cancelled"
+        assert not any(line.startswith("[error]") for line in logs["lines"]), logs["lines"]
+
+    patch.setattr(agent_api, "exchange", exchange)
     # Deduplicate the selected interval, then review and save each source independently.
     path, review = await analyze(copies, ["a", "copy"], retries=3)
     prompt_saved = {"mode": "voice_profile", "saved": [await checked(path, review, key) for key in ("a", "copy")]}
