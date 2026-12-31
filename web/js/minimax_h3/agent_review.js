@@ -261,7 +261,7 @@ export function reviewDelivery(run, cancel, scrollTop = 0) {
     run.epoch === epoch && run.running && !run.disposed && !run.cancelling && run.review?.review.revision === review.revision;
   const live = () => valid() && dialog.open && run.preview === dialog && run.pendingRevision !== review.revision;
   const body = el('div', { className: 'review-body' });
-  const upload = uploading ? uploadReview(review, retry, approve) : null;
+  const upload = uploading ? uploadReview(run, review, retry, approve) : null;
   const where = uploading || results ? 'Audio service' : cli ? 'Docker CLI' : local ? 'Local model' : 'Remote API';
   const writing = upload || results ? null : writingReview(run, job, dialog, time);
   const limit = writing?.limit;

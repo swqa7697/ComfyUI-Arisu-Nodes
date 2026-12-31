@@ -35,6 +35,8 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     page.locator("dialog.arisu-clip").get_by_role("button", name="Apply", exact=True).click()
     note = page.get_by_label("Asset Notes", exact=True)
     note.fill("The heroine's voice.")
+    service_picker = page.get_by_label("Audio service", exact=True)
+    expect(service_picker).to_have_count(0)
     page.keyboard.press("Escape")
     expect(audio).to_be_in_viewport()
     edit_segment(page, "Assets & Skill")
@@ -47,7 +49,6 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     refine = page.get_by_role("button", name="Refine current segment")
     expect(refine).to_be_enabled()
     request_text.clear()
-    service_picker = page.get_by_label("Audio service", exact=True)
     service_picker.select_option("manage")
     settings = page.locator("dialog.arisu-agents.management")
     settings.get_by_role("button", name="Add profile").click()
@@ -81,11 +82,18 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     dialog = page.locator("dialog.delivery[open]")
     expect(dialog).to_contain_text("https://audio.example.org/v1/chat/completions")
     checkbox = dialog.get_by_label("Upload sound.wav")
-    expect(checkbox).not_to_be_checked()
-    checkbox.press("Space")
+    expect(checkbox).to_be_checked()
     expect(dialog.locator("footer")).to_contain_text("USD 0.01")
     contained(page, "dialog.delivery")
     screenshot(page, name, "audio-upload")
+    checkbox.press("Space")
+    expect(dialog.get_by_role("button", name="Continue without upload")).to_be_enabled()
+    page.keyboard.press("Escape")
+    reopen = director.get_by_role("button", name="Review audio", exact=True)
+    expect(reopen).to_be_focused()
+    reopen.press("Enter")
+    expect(checkbox).not_to_be_checked()
+    checkbox.check()
     dialog.get_by_role("button", name="Approve upload").click()
     done = dialog.get_by_role("button", name="Done", exact=True)
     expect(done).to_be_visible()
@@ -109,6 +117,7 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     screenshot(page, name, "audio-result")
     serialized = page.evaluate("id=>JSON.stringify(window.comfyAPI.app.app.graph.getNodeById(id).serialize())", film_id)
     assert "slightly husky" not in serialized and "moderate" not in serialized and "voice_profile" not in serialized
+    assert "audio.example.org" not in serialized and "voice-model" not in serialized
     dialog.get_by_role("button", name="Save analysis result", exact=True).click()
     expect(dialog.get_by_role("button", name="Analysis saved", exact=True)).to_be_disabled()
     saved_voices = "id => window.comfyAPI.app.app.graph.getNodeById(id).serialize().properties.arisuVoiceProfiles"
@@ -135,7 +144,8 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     audio.press("Enter")
     expect(film).to_have_count(0)
     expect(service_picker).to_be_focused()
-    expect(page.locator(".saved-voices")).to_contain_text("slightly husky")
+    saved_panel = page.locator("details.saved-voices")
+    expect(saved_panel).to_contain_text("slightly husky")
     contained(page, "dialog.audio-analysis")
     screenshot(page, name, "director-audio-results")
     service_picker.select_option("")
@@ -202,6 +212,13 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     expect(director.locator(".status")).to_contain_text("Output ready")
     library.click()
     expect(note).to_have_value("The heroine's voice.")
+    expect(service_picker).to_have_count(0)
+    expect(saved_panel).to_have_count(0)
+    page.keyboard.press("Escape")
+    # Undo clearing the service separately from saving the analysis.
+    page.evaluate("() => window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.undo()")
+    audio.click()
+    expect(service_picker).to_have_value(analysis["options"]["selection_id"])
     page.keyboard.press("Escape")
     page.evaluate("() => window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.undo()")
     assert not page.evaluate(saved_voices, film_id)
@@ -211,7 +228,7 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     page.evaluate("() => window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.redo()")
     assert page.evaluate(saved_voices, film_id) == [result]
 
-    # Release the old session and remove its audio service. Only the saved workflow can supply these traits.
+    # Release the old session. Only the saved workflow can supply the selection and traits.
     saved = page.evaluate("() => window.comfyAPI.app.app.graph.serialize()")
     records = next(node["properties"]["arisuVoiceProfiles"] for node in saved["nodes"] if str(node["id"]) == str(film_id))
     incomplete = {key: value for key, value in result.items() if key != "speaking_style"}
@@ -220,8 +237,6 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     with page.expect_response("**/arisu/workbench/release") as released:
         page.evaluate("window.comfyAPI.app.app.graph.clear()")
     assert released.value.request.post_data_json["owner"] == previous["owner"]
-    service = analysis["options"]
-    profiles.change({"action": "delete", "kind": "audio", "id": service["selection_id"], "revision": service["revision"], "confirm": True})
     page.evaluate(
         """async saved => {
             const app = window.comfyAPI.app.app;
@@ -230,12 +245,18 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
         saved,
     )
     edit_segment(page, "Revise Prompt")
-    request_text.fill("She whispers a new line.")
+    service = analysis["options"]
+    expect(service_picker).to_have_value(service["selection_id"])
+    # The shared status cache can outlast the first Director poll after reload.
+    with page.expect_response("**/arisu/workbench/status"):
+        profiles.change(
+            {"action": "delete", "kind": "audio", "id": service["selection_id"], "revision": service["revision"], "confirm": True}
+        )
+        request_text.fill("She whispers a new line.")
     expect(use_saved).to_be_checked()
     expect(service_picker).not_to_contain_text("Voice studio")
     expect(service_picker).to_have_value("")
     expect(refine).to_be_enabled()
-    saved_panel = page.locator("details.saved-voices")
     expect(saved_panel.locator("strong")).to_have_count(2)
     expect(saved_panel.locator("strong").first).to_be_visible()
     expect(saved_panel).to_contain_text("slightly husky")

@@ -829,14 +829,14 @@ function openEditor(ui, title, openerKey) {
       const view = { [PROMPT]: promptView, [DIRECTION]: directionView, [BINDINGS]: bindingsView, [REVISION]: revisionView }[tab];
       body.replaceChildren(...view(ui, doc, seg));
     }
-    if (revising) body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
-    if (revising || title === LIBRARY) {
-      const audio = audioAnalysis(state, voiceSources(doc, revising ? seg : null));
+    if (revising) {
+      body.append(columns(agents.director.panel(ui), agents.writer.panel(ui)));
+      const audio = audioAnalysis(state, voiceSources(doc, seg));
       const analyze = () => {
         dialog.close();
-        return analyzeAudio(node, revising ? seg : null);
+        return analyzeAudio(node, seg);
       };
-      body.append(...audio.controls(() => render(node), analyze, { segmentOnly: revising, showWriting: revising }));
+      body.append(...audio.controls(() => render(node), analyze, { segmentOnly: true }));
     }
     if (agents) {
       const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
@@ -1186,7 +1186,10 @@ app.registerExtension({
       const w = filmWidget(this);
       if (linked || !preservingSelections() || !app.configuringGraph) {
         w.value = clearLocations(w.value);
-        if (this.properties) delete this.properties.directorRenders;
+        if (this.properties) {
+          delete this.properties.directorRenders;
+          delete this.properties.arisuAudioServiceId;
+        }
         if (this.properties?.directorAgent === 'api') delete this.properties.directorSelectionId;
         if (this.properties?.writerAgent === 'api') delete this.properties.writerSelectionId;
         if (linked) notify('warn', 'Film location wire removed. Reselect assets.');

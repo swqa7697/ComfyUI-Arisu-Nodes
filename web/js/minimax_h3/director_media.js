@@ -279,12 +279,7 @@ export function libraryView(ui, doc) {
   );
   return [
     ...(doc.assets.some((asset) => asset.kind === 'audio')
-      ? [
-          el('p', {
-            className: 'meta',
-            textContent: 'Name each speaker in Asset Notes. Saving an analysis leaves these notes unchanged.',
-          }),
-        ]
+      ? [el('p', { className: 'meta', textContent: 'Name each speaker in Asset Notes.' })]
       : []),
     ...(rows.length
       ? [list]

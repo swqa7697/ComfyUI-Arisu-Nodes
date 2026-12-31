@@ -555,7 +555,8 @@ app.registerExtension({
       const values = info?.widgets_values;
       // A legacy positional save has prepare_job (text) in today's motion_enabled slot.
       // Its visual notes preceded the four saved text fields, and its switch was optional.
-      if (Array.isArray(values) && typeof values[9] === 'string') {
+      const legacy = Array.isArray(values) && typeof values[9] === 'string';
+      if (legacy) {
         const named = info.widgets_values_named;
         for (const [offset, name] of ['reference_notes', 'trigger_words', 'requirements', 'finalized_prompt'].entries()) {
           widget(this, name).value = named?.[name] ?? values[5 + offset];
@@ -566,12 +567,9 @@ app.registerExtension({
       if (!state) return;
       state.dialog?.close();
       const selection = widget(this, 'selection_id');
-      if (
-        selection &&
-        ((Array.isArray(values) && typeof values[9] === 'string') ||
-          (value(this, 'agent') === 'api' && (!preservingSelections() || !app.configuringGraph)))
-      )
-        selection.value = '';
+      const resetProfiles = !preservingSelections() || !app.configuringGraph;
+      if (resetProfiles && this.properties) delete this.properties.arisuAudioServiceId;
+      if (selection && (legacy || (value(this, 'agent') === 'api' && resetProfiles))) selection.value = '';
       bindSession(this);
       for (const name of FIELDS) {
         const control = widget(this, name);

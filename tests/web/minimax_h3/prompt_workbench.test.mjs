@@ -627,7 +627,12 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       node = makeNode({ id: 1, type: TYPE, graph: inner, ...data });
       node.properties = structuredClone(data.properties);
       definition.prototype.onNodeCreated.call(node);
-      definition.prototype.onConfigure.call(node);
+      app.configuringGraph = true;
+      try {
+        definition.prototype.onConfigure.call(node);
+      } finally {
+        app.configuringGraph = false;
+      }
     };
     extensionNamed('Arisu.MiniMaxH3.PromptWorkbench').init();
     await app.loadGraphData(original, false, false, workflow);
@@ -872,8 +877,8 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
 
     // Analyze without a writer. Saving the result and writing with it each require another action.
     const sample = { id: 'voice', root: 'input', path: 'lead.wav', kind: 'audio', clip: { start: 1, end: 4 } };
-    const resources = (item) => {
-      widget(studio, 'resources_json').value = JSON.stringify({ ...data, references: [...data.references, item] });
+    const resources = (...items) => {
+      widget(studio, 'resources_json').value = JSON.stringify({ ...data, references: [...data.references, ...items] });
     };
     resources(sample);
     const audioProfile = { kind: 'audio', id: 'listener', label: 'Voice', model: 'listen', revision: 'v2', ready: true };
@@ -937,7 +942,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
       box.checked = true;
       box.onchange();
     };
-    tick('Upload lead.wav');
+    assert(find(body, 'Upload lead.wav').checked);
     const style = {
       vocal_character: 'poised',
       articulation: null,
@@ -1002,7 +1007,7 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
         },
       ],
     });
-    assert(!JSON.stringify(saved()).includes('warm') && !JSON.stringify(saved()).includes('listener'));
+    assert(!JSON.stringify(saved()).includes('warm') && !JSON.stringify(saved()).includes(upload.destination));
     const beforeSave = changes;
     const record = {
       version: 1,
@@ -1096,17 +1101,61 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     const reused = posted('generate').options;
     assert(!('audio_analysis' in reused));
     assert(Object.values(reused.reference_notes).includes('New edit'));
+    // A repeated selection shares one retry even when it appears after the limit.
+    const clips = [
+      row,
+      ...[2, 3, 4, 5].map((group) => ({ ...row, group, id: `take-${group}`, name: `take-${group}.wav` })),
+      { ...row, id: 'lead-copy' },
+    ];
+    resources(...clips.map(({ id, name }) => ({ ...sample, id, path: name })));
+    await refresh();
     const reanalyze = openAudio();
     tick('Reanalyze saved or cached clips', reanalyze);
-    api.responses.push(jsonResponse(202, { id: 'reanalyze' }), jsonResponse(200, { state: 'cancelled' }));
+    const batch = { ...upload, revision: 'batch', remaining_retries: 3, audio: clips };
+    api.responses.push(jsonResponse(202, { id: 'reanalyze' }), jsonResponse(200, { state: 'awaiting_approval', review: batch }));
     find(reanalyze, 'Analyze audio').onclick();
     await settle();
     assert.deepEqual(posted('analyze-audio').options, { ...analysis.options, saved: [record], reanalyze: true });
+    const retryReview = {
+      ...batch,
+      revision: 'retry',
+      audio: clips.map((item) => ({ ...item, status: 'failed', retryable: true })),
+    };
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'retry_available', review: retryReview }));
+    await find(body, 'Approve upload').onclick();
+    assert.deepEqual(
+      posted('approve').audio_ids,
+      clips.map((item) => item.id),
+    );
+    t.mock.timers.tick(750);
+    await settle();
+    const retryAudio = find(body, 'Approve audio retry');
+    assert(!retryAudio.disabled);
+    tick('Upload take-4.wav');
+    assert(retryAudio.disabled);
+    const second = find(body, 'Upload take-2.wav');
+    second.checked = false;
+    second.onchange();
+    api.responses.push(jsonResponse(200, {}), jsonResponse(200, { state: 'cancelled' }));
+    await retryAudio.onclick();
+    assert.deepEqual(posted('retry'), { revision: 'retry', audio_ids: ['voice', 'take-3', 'lead-copy', 'take-4'] });
+    t.mock.timers.tick(750);
+    await settle();
+    resources(sample);
+    await refresh();
     const previousDialog = openAudio();
     assert(!find(previousDialog, 'Reanalyze saved or cached clips').checked);
 
-    // A fresh editor can reuse saved traits with neither its original session nor the audio service.
+    // A fresh editor restores the service from the workflow, independently of the original session.
     const withVoice = saved();
+    await app.loadGraphData(withVoice, false, false, background);
+    await settle();
+    assert(!previousDialog.open);
+    const restoredDialog = openAudio();
+    assert.equal(find(restoredDialog, 'Audio service').value, audioProfile.id);
+    assert(!find(restoredDialog, 'Reanalyze saved or cached clips').checked);
+
+    // A missing service still allows review of the saved traits.
     const legacy = {
       version: 1,
       id: record.id,
@@ -1119,10 +1168,10 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     withVoice.properties.arisuVoiceProfiles.push(legacy);
     currentStatus = { ...currentStatus, profiles: [] };
     await app.loadGraphData(withVoice, false, false, background);
-    await settle();
+    await refresh();
     assert(find(panel(node), 'Use saved analysis').checked);
     api.responses.push(jsonResponse(202, { id: 'edit-saved' }), jsonResponse(200, { state: 'cancelled' }));
-    assert(!previousDialog.open);
+    assert(!restoredDialog.open);
     const savedDialog = openAudio();
     assert.equal(find(savedDialog, 'Audio service').value, '');
     find(savedDialog, 'Review saved analysis').onclick();
@@ -1207,7 +1256,16 @@ test('Workbench keeps finalized text independent of setup, source notes and revi
     t.mock.timers.reset();
 
     // Same IDs in an imported workflow cannot inherit a previous session.
-    await app.loadGraphData(original, true, true, null);
+    await app.loadGraphData(
+      { ...original, properties: { ...original.properties, arisuAudioServiceId: audioProfile.id } },
+      true,
+      true,
+      null,
+    );
+    await settle();
+    const importedAudio = openAudio();
+    assert.equal(find(importedAudio, 'Audio service').value, '');
+    importedAudio.close();
     assert(!find(panel(node), 'Apply Output'));
     assert(!find(panel(node), 'Use saved analysis'));
     app.extensionManager.workflow.openWorkflows = [app.extensionManager.workflow.activeWorkflow];
