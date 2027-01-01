@@ -280,6 +280,23 @@ export async function revisionFootage(node, doc, index) {
   }
 }
 
+// Suppress all old footage downstream of a changed segment until a cut resets the chain.
+export async function revisionPredecessors(node, doc, targets, prior = []) {
+  const changed = new Set(prior.map((s) => s.id));
+  const pending = [];
+  let stale = false;
+  for (const [index, segment] of doc.segments.entries()) {
+    if (segment.transition === 'cut') stale = false;
+    if (targets.includes(segment.id)) {
+      if (!stale && segment.transition === 'continuation')
+        pending.push(revisionFootage(node, doc, index).then((receipt) => receipt && [segment.id, receipt]));
+      stale = true;
+    }
+    if (changed.has(segment.id)) stale = true;
+  }
+  return Object.fromEntries((await Promise.all(pending)).filter(Boolean));
+}
+
 function linked(input, source, slot) {
   return Array.isArray(input) && String(input[0]) === source && input[1] === slot;
 }

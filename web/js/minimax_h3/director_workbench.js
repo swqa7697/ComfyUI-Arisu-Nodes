@@ -27,11 +27,13 @@ import {
   renderStatus,
   renderTake,
   revisionFootage,
+  revisionPredecessors,
   saverCandidates,
   stopRender,
   takeLocation,
 } from './director_render.js';
-import { applyDraft, openDirectorReview } from './director_review.js';
+import { applyDraft, checkRevisionSource, openDirectorReview, recordDirectorDraft } from './director_review.js';
+import { revisionForm } from './director_revisions.js';
 import { executionTarget } from './settings_broadcast.js';
 import { audioAnalysis, checkVoiceSource } from './voice_profile.js';
 import { audioLauncher, installWorkbenchStyles, retainFocus } from './workbench_dialog.js';
@@ -44,19 +46,7 @@ const sessions = workbenchSessions(
   render,
   notify,
   { generating: 'Directing the film…', ready: 'Director draft ready to review.' },
-  (run, job) => {
-    const submitted = run.directorSubmission;
-    const draft = JSON.parse(job.draft);
-    submitted.boundAssets = new Set(
-      (draft.segments ?? [draft.segment]).flatMap((segment) => segment.bindings.map((binding) => binding.asset_id)),
-    );
-    if (typeof job.director_tail_frames !== 'boolean' || !submitted?.request) return;
-    submitted.context = job.director_tail_frames
-      ? `Used tail frames from segment ${submitted.previousSegment}.`
-      : submitted.previousSegment
-        ? 'Used the film plan. Previous tail frames were unavailable.'
-        : 'Used the film plan.';
-  },
+  recordDirectorDraft,
 );
 const filmWidget = (node) => node.widgets.find((w) => w.name === 'film_json');
 const read = (node) => readDocument(filmWidget(node).value);
@@ -408,6 +398,7 @@ function confirmClearSegments(ui, parent, trigger) {
       }
       tracker?.captureCanvasState?.();
       state.revisions.clear();
+      delete state.batch;
       state.message = '';
       sessions.resetSession(node);
       render(node);
@@ -647,34 +638,79 @@ function analyzeAudio(node, selectedSegment) {
   return sessions.analyze(node, 'director', voiceSources(current, segment), verifyVoice(current, segment));
 }
 
-async function generate(ui, task) {
+function batchVoices(doc, segments) {
+  return segments.flatMap((segment) => voiceSources(doc, segment));
+}
+
+async function generate(ui, task, batch) {
   const { state, node } = ui;
-  const doc = read(node);
+  const before = read(node);
+  const doc = batch?.proposed ?? before;
   const index = doc.segments.findIndex((seg) => seg.id === doc.selected);
   const refine = task === 'refine';
   const draft = refine ? state.revisions.get(doc.selected) : null;
+  const targets = batch?.director.targets;
+  const segments = targets ? doc.segments.filter((segment) => targets.includes(segment.id)) : null;
+  const voices = segments ? batchVoices(doc, segments) : voiceSources(doc, refine ? doc.segments[index] : null);
+  const previous = state.run;
+  const fallback = batch?.prior && {
+    draft: previous.draft,
+    directorSubmission: previous.directorSubmission,
+    usage: previous.usage,
+    hasOutput: true,
+  };
   let submittedRun;
+  let epoch;
   await sessions.generate(
     node,
     async (_, run) => {
       submittedRun = run;
+      epoch = run.epoch;
       const previousSegment = index > 0 && doc.segments[index].transition === 'continuation' ? index : null;
-      const submitted = refine ? { request: draft.request, previousSegment, uid: doc.segments[index].uid } : { brief: doc.film.brief };
+      const submitted = { before, rounds: 0 };
+      if (batch) {
+        Object.assign(submitted, {
+          request: batch.director.request,
+          mode: batch.director.mode,
+          targets,
+          prior: batch.prior,
+          instructions: batch.director.suggestions,
+          newBrief: batch.append ? [before.film.brief, batch.director.request].filter(Boolean).join('\n\n') : batch.newBrief,
+          rounds: batch.rounds ?? 0,
+        });
+      } else if (refine) Object.assign(submitted, { request: draft.request, previousSegment, uid: doc.segments[index].uid });
+      else submitted.brief = doc.film.brief;
       submitted.assets = new Map(doc.assets.map((asset) => [asset.id, asset]));
       run.directorSubmission = submitted;
-      if (run.hasAudio) run.verifyVoiceSource = verifyVoice(doc, refine ? doc.segments[index] : null);
+      if (run.hasAudio) {
+        run.verifyVoiceSource = segments
+          ? (current, item) => {
+              const bound = segments.filter((segment) =>
+                segment.bindings.some((binding) => binding.role === 'audio' && binding.asset_id === item.id),
+              );
+              if (!bound.length) throw new Error('The selected audio changed. Reopen the review.');
+              for (const segment of bound) verifyVoice(doc, segment)(current, item);
+            }
+          : verifyVoice(doc, refine ? doc.segments[index] : null);
+      }
       state.message = '';
       const target = executionTarget(node);
       if (!target) throw new Error('The Director is absent from this workflow.');
       const { options, error } = directorAgents(node, state);
       if (error) throw new Error(error);
+      if (batch) {
+        const prior = batch.prior;
+        const predecessors = await revisionPredecessors(node, doc, targets, prior?.changes ?? (prior ? [prior.segment] : []));
+        if (Object.keys(predecessors).length) batch.director.predecessors = predecessors;
+        submitted.context = `${targets.length} of ${doc.segments.length} segments · ${batch.director.mode === 'direction' ? 'Prompts and direction' : 'Prompts only'}`;
+      }
       const reselect = !!draft?.reselect && !doc.segments[index]?.skill_locked;
       const predecessor = refine && (await revisionFootage(node, doc, index));
       if (refine) submitted.context = predecessor ? `Requested tail frames from segment ${index}.` : 'Using the film plan.';
       return {
         node_id: target.id,
         prompt: { [target.id]: { class_type: TYPE, inputs: { film_json: JSON.stringify(doc) } } },
-        director: {
+        director: batch?.director ?? {
           task,
           request: submitted.request ?? '',
           reselect_skill: reselect,
@@ -683,14 +719,58 @@ async function generate(ui, task) {
         options,
       };
     },
-    voiceSources(doc, refine ? doc.segments[index] : null),
+    voices,
   );
+  if (!submittedRun || submittedRun.disposed || submittedRun.epoch !== epoch) return;
+  if (fallback && !submittedRun.hasOutput) {
+    Object.assign(submittedRun, fallback);
+    submittedRun.status += ' · Previous draft available';
+    sessions.updateRun(submittedRun);
+  }
+  if (batch && !fallback && submittedRun.hasOutput && state.batch?.request === batch.director.request) {
+    state.batch.request = '';
+    state.batch.append = false;
+    if (nodes.get(node) === state) render(node);
+  }
   // Keep failed requests for a retry, and preserve edits made while the submitted revision was running.
   if (draft && submittedRun?.hasOutput && state.revisions.get(doc.selected) === draft) {
     state.revisions.delete(doc.selected);
     if (nodes.get(node) === state) render(node);
   }
 }
+function followUp(run, suggestions, correct) {
+  const submission = run.directorSubmission;
+  if (!run.node || run.disposed || currentJob(run).running || !suggestions.length || (correct && submission.rounds >= 2)) return;
+  const ui = controls(run.node);
+  try {
+    const prior = submission.draft;
+    const proposed = ui.read();
+    checkRevisionSource(proposed, prior, submission);
+    applyDraft(proposed, prior, submission);
+    const frozen = new Set((prior.changes ?? [prior.segment]).map((segment) => segment.id));
+    const requested = new Set(suggestions.map((item) => item.segment_id));
+    const targets = proposed.segments.filter((segment) => requested.has(segment.id) && frozen.has(segment.id) === correct).map((s) => s.id);
+    if (targets.length !== requested.size) throw new Error('A suggestion no longer applies to this draft.');
+    return generate(ui, 'revise', {
+      director: {
+        task: 'revise',
+        request: submission.request,
+        targets,
+        mode: submission.mode ?? 'direction',
+        check: true,
+        suggestions,
+        prior_rules: prior.plan?.global_rules,
+      },
+      prior,
+      proposed,
+      newBrief: submission.newBrief,
+      rounds: submission.rounds + Number(correct),
+    });
+  } catch (error) {
+    notify('error', error.message);
+  }
+}
+
 function review(ui) {
   const run = ui.state.run;
   if (!run) return;
@@ -700,9 +780,16 @@ function review(ui) {
     () => {
       if (!run.node) return;
       try {
-        const draft = JSON.parse(run.draft);
+        const draft = run.directorSubmission.draft;
+        const tracker = run.owner?.changeTracker;
+        tracker?.captureCanvasState?.();
         change(run.node, (doc) => applyDraft(doc, draft, run.directorSubmission));
-        if (draft.segments) nodes.get(run.node)?.revisions.clear();
+        tracker?.captureCanvasState?.();
+        if (draft.segments) {
+          const current = nodes.get(run.node);
+          current.revisions.clear();
+          delete current.batch;
+        }
         if (!run.analysis?.running) run.analysis = null;
         run.status = ['Draft applied', run.usage].filter(Boolean).join(' · ');
         sessions.updateRun(run);
@@ -710,6 +797,7 @@ function review(ui) {
         ui.error(e.message);
       }
     },
+    (items, correct) => followUp(run, items, correct),
   );
 }
 
@@ -722,6 +810,7 @@ function action(ui, name, fn, disabled = false) {
 const FILM = 'Film Setup',
   LIBRARY = 'Asset Library',
   SEGMENT = 'Edit Segment',
+  BATCH = 'Revise Prompts',
   PROMPT = 'Prompt',
   DIRECTION = 'Direction',
   BINDINGS = 'Assets & Skill',
@@ -739,10 +828,12 @@ function openEditor(ui, title, openerKey) {
   if (state.dialog?.open) return;
   const segmentEditor = title === SEGMENT;
   const planning = title === FILM;
+  const batch = title === BATCH;
   let tab = PROMPT;
   const dialog = el('dialog', { className: 'arisu-director-dialog', ariaLabel: title });
   dialog.classList.toggle('film-setup', planning);
   dialog.classList.toggle('segment-dialog', segmentEditor);
+  dialog.classList.toggle('revisions', batch);
   dialog.classList.toggle('compact', title === LIBRARY);
   const close = ui.button('×', () => dialog.close());
   close.title = close.ariaLabel = 'Close';
@@ -795,7 +886,7 @@ function openEditor(ui, title, openerKey) {
   state.dialog = dialog;
   state.refreshEditor = ({ doc }) => {
     const seg = selected(doc);
-    if (segmentEditor && (!seg || seg.id !== segmentId)) {
+    if ((batch && !seg) || (segmentEditor && (!seg || seg.id !== segmentId))) {
       dialog.close();
       return;
     }
@@ -819,7 +910,7 @@ function openEditor(ui, title, openerKey) {
     const top = body.scrollTop;
     const planOpen = planning && body.querySelector('details')?.open;
     const revising = segmentEditor && tab === REVISION;
-    const agents = planning || revising ? directorAgents(node, state) : null;
+    const agents = planning || revising || batch ? directorAgents(node, state) : null;
     if (planning) {
       body.replaceChildren(...filmView(ui, doc, agents));
       headActions.replaceChildren(...audioAnalysis(state, doc.assets).writingControls(), close);
@@ -838,8 +929,21 @@ function openEditor(ui, title, openerKey) {
       };
       body.append(...audio.controls(() => render(node), analyze, { segmentOnly: true }));
     }
-    if (agents) {
-      const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
+    const missingDirector = !directorSkills(state).some((skill) => skill.id === doc.film.director_skill);
+    const blocked = missingDirector || !!agents?.error || currentJob(state.run)?.running;
+    if (batch) {
+      const submit = (director, append) => {
+        dialog.close();
+        return generate(ui, 'revise', { director, append });
+      };
+      const voices = (segments) => audioAnalysis(state, batchVoices(doc, segments)).writingControls();
+      const form = revisionForm(ui, doc, submit, blocked, voices);
+      body.replaceChildren(...form.fields, columns(agents.director.panel(ui), agents.writer.panel(ui)));
+      context.textContent = missingDirector
+        ? 'Choose an available Director Skill in Film Setup.'
+        : 'Agent changes apply to the whole film.';
+      foot.replaceChildren(form.status, form.start);
+    } else if (agents) {
       if (clearSegments) {
         const records = node.properties?.directorRenders;
         const hasWork =
@@ -873,7 +977,7 @@ function openEditor(ui, title, openerKey) {
               dialog.close();
               return generate(ui, planning ? 'plan' : 'refine');
             },
-            missingDirector || !!agents.error || currentJob(state.run)?.running,
+            blocked,
           ),
         ]),
       );
@@ -883,7 +987,7 @@ function openEditor(ui, title, openerKey) {
         ui.button('Done', () => dialog.close()),
       );
     else foot.replaceChildren();
-    foot.hidden = !planning && !segmentEditor;
+    foot.hidden = !planning && !segmentEditor && !batch;
     if (planOpen && doc.outline) body.querySelector('details').open = true;
     body.scrollTop = top;
     restore();
@@ -946,7 +1050,7 @@ function sequenceView(ui, doc, times) {
   const add = ui.button('+ Add', () => addSegment(ui), doc.segments.length >= 128);
   add.ariaLabel = 'Add segment';
   return el('section', { className: 'timeline', ariaLabel: 'Sequence', onwheel: keepScrollWheel }, [
-    el('div', { className: 'timeline-head bar' }, [text('h3', 'Sequence'), add]),
+    el('div', { className: 'timeline-head bar' }, [text('h3', 'Sequence'), row(doc.segments.length ? [launcher(ui, BATCH), add] : [add])]),
     ...(doc.segments.length
       ? [list]
       : [
@@ -1111,6 +1215,7 @@ async function refresh(node) {
 function invalidate(node) {
   nodes.get(node)?.dialog?.close();
   nodes.get(node)?.revisions.clear();
+  if (nodes.has(node)) delete nodes.get(node).batch;
   nodes.get(node)?.media?.abort();
   stopRender(node, true);
 }

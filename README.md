@@ -94,6 +94,8 @@ Choose an agent for **Director** and **Writer** in [Film Setup](web/docs/ArisuMi
 
 Add reference material to the asset library and click **Plan the film**. The director plans the sequence, then an independent writer drafts each segment in order. For API and local models, approve the outline request, then review the proposed calls for individual segments. Review and apply the completed plan. Select a **Sequence** card to edit or render that segment, or render the remaining segments in order. Save the workflow to keep the plan and its render records.
 
+Use [**Revise Prompts**](web/docs/ArisuMiniMaxH3DirectorWorkbench/en.md#revise-several-prompts) to change selected segments or the entire film with one request. Keep the existing direction or revise it alongside the prompts. Review continuity checks and follow suggestions for other segments before applying the combined draft in one edit.
+
 ### Save and assemble takes
 
 Connect your video to **Save Video Segment**, enter a project name, and set `clip_name`. Each render saves a separate take so you can compare performances or edits.

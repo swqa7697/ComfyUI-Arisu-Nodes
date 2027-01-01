@@ -138,6 +138,18 @@ dialog.arisu-director-dialog[open]{display:flex;flex-direction:column}
 .arisu-director-dialog .editor-tabs button{background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:12px 10px;font-weight:550}
 .arisu-director-dialog .editor-tabs button[aria-selected=true]{border-bottom-color:var(--accent);color:var(--accent)}
 .arisu-director-dialog .prompt textarea{height:250px;min-height:150px}
+.arisu-director-dialog.revisions [hidden]{display:none}
+.arisu-director-dialog.revisions .check{min-height:24px}
+.arisu-director-dialog.revisions .dialog-foot .meta{flex:1 1 160px}
+.arisu-director-dialog .revision-choice{display:grid;gap:8px}
+.arisu-director-dialog .revision-list{max-height:min(24dvh,240px);overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;border:1px solid var(--edge);border-radius:6px}
+.arisu-director-dialog .revision-list label{cursor:pointer;display:flex;align-items:center;gap:8px;padding:6px 8px;min-height:38px}
+.arisu-director-dialog .revision-list label+label{border-top:1px solid var(--edge)}
+.arisu-director-dialog .revision-list label:has(:checked){background:var(--tint)}
+.arisu-director-dialog .revision-list label:focus-within{outline:2px solid var(--accent);outline-offset:-2px}
+.arisu-director-dialog .revision-list .asset-thumb{width:46px;height:30px}
+.arisu-director-dialog .revision-list label strong{flex:1;font-weight:500;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.arisu-director-dialog .revision-list label small{font-variant-numeric:tabular-nums}
 .arisu-director-dialog .revision-request textarea{height:106px;min-height:100px}
 .arisu-director-dialog.segment-dialog .dialog-body:has(.revision-request){gap:10px;padding-block:14px}
 .arisu-director-dialog .role-options{grid-template-columns:repeat(auto-fit,minmax(min(166px,100%),1fr))}

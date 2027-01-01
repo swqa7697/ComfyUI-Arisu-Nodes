@@ -382,9 +382,9 @@ export function workbenchSessions(nodes, render, notify, messages, onComplete) {
         showReview(run, job);
         if (job.state === 'complete') {
           if (analyzing) break;
+          onComplete?.(run, job);
           run.draft = job.draft;
           run.hasOutput = true;
-          onComplete?.(run, job);
           notify('success', messages.ready);
           break;
         }

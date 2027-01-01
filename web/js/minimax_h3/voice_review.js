@@ -128,7 +128,8 @@ function saveAnalysis(item, run, revision, valid, busy) {
       const check = await workbenchRequest(`/jobs/${run.job}/check-audio`, { revision, id: item.id }, run.authorization);
       if (!valid()) return;
       if (!check.accepted) throw new Error('Cannot verify the source. Start a new review.');
-      saveReviewedVoice(run, item, check.result);
+      // Different clip selections on the same Director asset have distinct job IDs.
+      saveReviewedVoice(run, { ...item, id: item.original_id ?? item.id }, check.result);
       save.textContent = 'Analysis saved';
       save.disabled = true;
     } catch (failure) {
