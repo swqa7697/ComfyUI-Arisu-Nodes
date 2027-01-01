@@ -38,6 +38,10 @@ the newest predecessor still or the planned closing without replaying finished b
 A cut starts independently, even on a revision with predecessor footage.
 All necessary documents are supplied inline. The host controls the response format.
 When retry_feedback is present, correct the indicated issue."""
+REVIEW_SCOPE = (
+    "Return corrections only for IDs in director.targets and suggestions only for IDs in director.suggestion_targets. "
+    "Use [] when the corresponding ID list is empty or no edits apply. Report problems in other review groups only in checks[].detail."
+)
 _STAGES = {
     "prompt": "Analyze the submitted media and plan the shots yourself. Write one clip from requirements and trigger_words. Use hybrid_tags for numbered media slots.",
     "plan": "Design the sequence and requirement coverage. Choose eligible writers. Return the outline only, without finished prompts.",
@@ -46,23 +50,25 @@ _STAGES = {
         "Give actionable suggestions separately for other affected segments by ID, including distant segments."
     ),
     "revise": (
-        "Use the complete film to plan one revision for director.targets in film order. Apply director.request and approved "
-        "director.suggestions. Retain applicable prior_rules. Give shared rules and one instruction per target. Supply nonempty coverage linking each "
-        "revision requirement to all applicable target IDs. Cover every target including preservation requirements. Preserve sequence, timing, transitions, bindings and writers. "
-        "In prompts mode keep all direction fixed. Include film_changes only for direction mode with every segment targeted. "
-        "Report conflicts with fixed choices, using [] if none. Propose edits outside targets only as suggestions. Omit prompts."
+        "Use the complete film to plan one revision for director.targets in film order. Apply director.request. "
+        "When director.suggestions is nonempty, limit this follow-up to those approved edits. Retain applicable prior_rules. "
+        "Give shared rules and one instruction per target. Link each requirement to all applicable target IDs in nonempty coverage. "
+        "Cover every target including preservation requirements. Preserve sequence, timing, transitions, bindings and writers. "
+        "In prompts mode keep all direction fixed. Return film_changes with updated outline, continuity and story coverage "
+        "only for direction mode with every segment targeted. Report conflicts with fixed choices, using [] if none. "
+        "Suggest edits only outside director.targets. Use [] for suggestions on full-film revisions. Omit prompts."
     ),
     "review": (
-        "Check the revised film against director.request, approved director.suggestions and director.revision_plan. For grouped review, check only targets "
-        "in this group against their original_prompts. Other segments are fixed context. Include one check per revision_plan.coverage "
-        "requirement, copying its exact text and including all its segment_ids. Also check both joins of each revised segment, "
-        "including fixed neighbors. Report concrete evidence and continuity errors. Return actionable corrections for targets "
-        "and suggestions for other segments, using [] when none are needed. Do not rewrite the film."
+        "Compare director.original_prompts with the revised targets in director.segments. Check director.request, "
+        "approved director.suggestions and director.revision_plan. Check both joins of each target, including neighbors outside the group. "
+        "Include one check per revision_plan.coverage requirement, copying its exact text and including all its segment_ids. "
+        f"Report concrete evidence and continuity errors. {REVIEW_SCOPE} Do not rewrite the film."
     ),
     "write": (
         "Write only the selected segment's full H3 prompt, using its fixed bindings, assigned coverage, previous ending and "
-        "next opening. For revisions apply director.request to director.original_prompt. Follow director.revision_plan "
-        "when supplied, including shared rules and approved director.suggestions for this segment. Preserve unaffected details. "
+        "next opening. For revisions start from director.original_prompt. Without a revision plan, apply director.request. "
+        "With director.revision_plan, follow its shared rules. Use director.request as context and limit edits to "
+        "this segment's instruction and approved director.suggestions. Preserve unaffected details. "
         "Never change the approved design."
     ),
 }

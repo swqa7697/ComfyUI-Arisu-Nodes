@@ -19,7 +19,7 @@ from . import agent_api, director_generation, voice_media, voice_service
 from .agent_activity import AgentBusy, ApiActivity
 from .agent_backends import GenerationRequest, GenerationResult
 from .agent_budget import amount
-from .agent_context import Delivery, compile_request
+from .agent_context import REVIEW_SCOPE, Delivery, compile_request
 from .agent_docker import cli_selection
 from .core import AGENT_IDS, CLIP_FRAME_STEP, FPS, frames_for_duration, min_masked_frames, writer_prompt
 from .director import MAX_SEGMENTS, TAG
@@ -61,7 +61,7 @@ def _correction(stage: str, error: ValueError) -> str:
     if stage == "revise":
         return "Follow the revision schema and mode. Include each target ID exactly once, in film order. Suggest edits only outside the targets."
     if stage == "review":
-        return "Check every revision requirement. Put fixes to targets in corrections and changes to other segments in suggestions. Use the schema."
+        return f"Check every revision requirement. {REVIEW_SCOPE} Use the schema."
     if stage in ("plan", "refine"):
         return "Check the complete design against the schema, IDs, timings, transitions, coverage, bindings and writer locks. Omit all prompts."
     return "Return exactly one text fence with the complete fields of the selected writer in order. Omit commentary and tool or reasoning records."

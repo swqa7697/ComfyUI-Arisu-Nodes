@@ -1843,6 +1843,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         result = await poll(path, "complete")
         assert result["calls_started"] == 5 and len(uploads) == 8
         assert [(name, stage) for name, stage, _ in calls[3:]] == [(director, "review")] * 2
+        assert all(context["director"]["suggestion_targets"] == ["shot0", "shot2"] for _, _, context in calls[3:])
         reviewed = calls[-1][2]
         assert reviewed["references"] == calls[0][2]["references"]
         assert [row["prompt"] for row in reviewed["director"]["segments"]] == [h3_prompt("快跑！"), h3_prompt("Whisper: 快跑！")] * 2

@@ -965,6 +965,19 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
             assert info["revision_plan"]["global_rules"] == "Blue coat" and info["request"] == "Blue coat"
             return accept("```text\n" + h3_prompt("Blue <Picture 1>.") + "\n```", data["assets"])
         assert phase == "review"
+        assert info["suggestion_targets"] == ["wave"]
+        if split and not info["grouped"]:
+            raise InputBudgetExceeded("Comparison too large")
+        if info["grouped"]:
+            [current] = info["targets"]
+            other = next(key for key in targets if key != current)
+            check = {**info["revision_plan"]["coverage"][0], "status": "warning", "detail": f"Check the join with {other}."}
+            response = {"version": 1, "checks": [check], "corrections": [], "suggestions": []}
+            for field in ("corrections", "suggestions"):
+                with pytest.raises(ValueError):
+                    accept(json.dumps({**response, field: [{**suggestions[0], "segment_id": other}]}), [])
+            response["suggestions"] = [{**suggestions[0], "segment_id": info["suggestion_targets"][0]}]
+            return accept(json.dumps(response), [])
         assert [s["prompt"] for s in info["segments"]] == [
             h3_prompt("Blue <Picture:coat>. <Audio:bell>"),
             "Turn.",
@@ -977,9 +990,12 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
                 accept(json.dumps({**response, **invalid}), [])
         return accept(json.dumps(response), [])
 
-    revised = json.loads(director_generation.generate(job, context, batch))
-    assert [s["id"] for s in revised["changes"]] == targets and revised["review"]["checks"]
-    assert task.document["segments"] == film["segments"] and revised["changes"][1]["bindings"] == end["bindings"]
+    for split in (False, True):
+        revised = json.loads(director_generation.generate(job, context, batch))
+        assert [s["id"] for s in revised["changes"]] == targets and revised["review"]["checks"]
+        assert task.document["segments"] == film["segments"] and revised["changes"][1]["bindings"] == end["bindings"]
+        if split:
+            assert [s["segment_id"] for s in revised["suggestions"]] == ["wave"]
 
     # Revise the entire sequence. Split an oversized review without dropping either side of the join.
     graph["d"]["inputs"]["film_json"] = json.dumps(original)
@@ -1014,6 +1030,7 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
             if info["selected"] == "wave":
                 assert info["previous"]["prompt"] == h3_prompt("Blue.") and not data["motion"]["present"]
             return accept("```text\n" + h3_prompt("Blue.", references=info["selected"] == "arrival") + "\n```", data["assets"])
+        assert info["suggestion_targets"] == []
         if not info["grouped"]:
             raise InputBudgetExceeded("Comparison too large")
         assert all(s["prompt"] for s in info["segments"])
