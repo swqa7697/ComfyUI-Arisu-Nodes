@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ..common.core import relative_path
 from .agent_backends import GenerationRequest
-from .agent_budget import retained, token_estimate
+from .agent_budget import InputBudgetExceeded, retained, token_estimate
 from .core import order_picture_items
 from .workbench_images import IMAGE_LIMIT, PROCESSING
 
@@ -41,8 +41,30 @@ When retry_feedback is present, correct the indicated issue."""
 _STAGES = {
     "prompt": "Analyze the submitted media and plan the shots yourself. Write one clip from requirements and trigger_words. Use hybrid_tags for numbered media slots.",
     "plan": "Design the sequence and requirement coverage. Choose eligible writers. Return the outline only, without finished prompts.",
-    "refine": "Redesign only the selected segment. Preserve its ID and neighbors. Give suggestions separately. Assign a writer and omit the prompt.",
-    "write": "Write only the selected segment's full H3 prompt, using its fixed bindings, assigned coverage, previous ending and next opening. For revisions apply director.request to director.original_prompt. Never change the approved design.",
+    "refine": (
+        "Redesign only the selected segment. Preserve its ID. Assign a writer and omit the prompt. "
+        "Give actionable suggestions separately for other affected segments by ID, including distant segments."
+    ),
+    "revise": (
+        "Use the complete film to plan one revision for director.targets in film order. Apply director.request and approved "
+        "director.suggestions. Retain applicable prior_rules. Give shared rules and one instruction per target. Supply nonempty coverage linking each "
+        "revision requirement to all applicable target IDs. Cover every target including preservation requirements. Preserve sequence, timing, transitions, bindings and writers. "
+        "In prompts mode keep all direction fixed. Include film_changes only for direction mode with every segment targeted. "
+        "Report conflicts with fixed choices, using [] if none. Propose edits outside targets only as suggestions. Omit prompts."
+    ),
+    "review": (
+        "Check the revised film against director.request, approved director.suggestions and director.revision_plan. For grouped review, check only targets "
+        "in this group against their original_prompts. Other segments are fixed context. Include one check per revision_plan.coverage "
+        "requirement, copying its exact text and including all its segment_ids. Also check both joins of each revised segment, "
+        "including fixed neighbors. Report concrete evidence and continuity errors. Return actionable corrections for targets "
+        "and suggestions for other segments, using [] when none are needed. Do not rewrite the film."
+    ),
+    "write": (
+        "Write only the selected segment's full H3 prompt, using its fixed bindings, assigned coverage, previous ending and "
+        "next opening. For revisions apply director.request to director.original_prompt. Follow director.revision_plan "
+        "when supplied, including shared rules and approved director.suggestions for this segment. Preserve unaffected details. "
+        "Never change the approved design."
+    ),
 }
 _WRITER_FORMAT = """For a permitted request, return the entire prompt in exactly one nonempty code block.
 The first line must contain exactly three backticks immediately followed by the literal word text.
@@ -207,7 +229,7 @@ def compile_request(job: Any, stage: str, context: Dict[str, Any], schema: Optio
     if getattr(job, "audio", None):
         context, preview, scope = job.audio.project(job, stage, context)
         if len(json.dumps(context, ensure_ascii=False).encode()) > 1024 * 1024:
-            raise ValueError("Voice descriptions exceed the 1 MiB context budget. Reduce the selected traits.")
+            raise InputBudgetExceeded("Voice descriptions exceed the 1 MiB context budget. Reduce the selected traits.")
     limits = profile.get("capabilities", {})
     assets = context["assets"] if cli else retained(context["assets"], limits["max_images"])
     mime = "image/webp" if cli or not assets or "image/webp" in limits["image_types"] else "image/png"
@@ -249,8 +271,8 @@ def compile_request(job: Any, stage: str, context: Dict[str, Any], schema: Optio
             manifest["director"] = {**context["director"], "schema": schema}
         text = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
         if len(text.encode()) > 1024 * 1024:
-            raise ValueError("The prepared context exceeds the 1 MiB budget. Shorten the film or notes.")
-        if scope and profile.get("context_window"):
+            raise InputBudgetExceeded("The prepared context exceeds the 1 MiB budget. Shorten the film or notes.")
+        if profile.get("context_window") and (scope or "targets" in context.get("director", {})):
             size = len(text.encode()) + sum(len(body.encode()) for body in selected.values())
             token_estimate(size, len(paths), profile["context_window"], 0)
         return Delivery(
@@ -268,7 +290,12 @@ def compile_request(job: Any, stage: str, context: Dict[str, Any], schema: Optio
         )
     creative = _project(context, assets, mime)
     system = _POLICY + "\n" + _STAGES[stage]
-    if stage != "prompt":
+    if stage in ("revise", "review"):
+        system += (
+            " For each target, director.selections maps its original library IDs to the prepared IDs for its media. "
+            "Use the original IDs in instructions. Respect segment-local crops, clips and soundtrack choices."
+        )
+    elif stage != "prompt":
         system += (
             " Copy director.library[].id exactly for bindings[].asset_id and media tags. "
             "For non-motion attachments, assets[].resource_id is the library ID. assets[].id identifies only the attached image. "
@@ -287,7 +314,7 @@ def compile_request(job: Any, stage: str, context: Dict[str, Any], schema: Optio
         size += len(json.dumps(schema))
     tokens = token_estimate(size, len(paths), limits["context_tokens"], profile["generation"]["output_tokens"])
     if size + sum(p.stat().st_size for p in paths) > limits["max_request_bytes"] and mime == "image/webp":
-        raise ValueError("The request exceeds the profile byte limit.")
+        raise InputBudgetExceeded("The request exceeds the profile byte limit.")
     return Delivery(
         GenerationRequest(stage, system, text, tuple(paths), schema),
         documents,

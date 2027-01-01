@@ -14,6 +14,7 @@ REFUSAL = "ARISU_POLICY_REFUSAL"
 INPUTS = Path("/inputs")
 SKILL = Path("/skill")
 TOOLS = ("get_context", "read_skill")
+DIRECTOR_TASKS = ("plan", "refine", "revise", "review")
 MAX_TEXT = 1024 * 1024
 MAX_PROMPT_CHARS = 65536
 # Keep match offsets in the original string. Unicode line separators can be
@@ -111,7 +112,7 @@ def _validate_assignment(data: Dict[str, Any], overlap: int):
         or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] for row in writers)
     ):
         raise ValueError("invalid writer catalog")
-    if director.get("task") in ("plan", "refine"):
+    if director.get("task") in DIRECTOR_TASKS:
         if (
             any("path" in row for row in writers)
             or not isinstance(director.get("schema"), dict)
@@ -142,6 +143,25 @@ def _validate_assignment(data: Dict[str, Any], overlap: int):
         raise ValueError("assignment does not match the segment design")
 
 
+def _revision_maps(director: Dict[str, Any]) -> Set[int]:
+    """Check the prepared media ID maps before treating their keys as literal IDs."""
+    targets = director.get("targets")
+    selections = director.get("selections")
+    if (
+        not isinstance(targets, list)
+        or not targets
+        or not all(isinstance(key, str) and key for key in targets)
+        or not isinstance(selections, dict)
+        or len(targets) != len(selections)
+        or set(targets) != set(selections)
+    ):
+        raise ValueError("invalid revision targets")
+    for mapping in selections.values():
+        if not isinstance(mapping, dict) or not all(isinstance(value, str) and value for value in mapping.values()):
+            raise ValueError("invalid revision sources")
+    return {id(selections), *(id(mapping) for mapping in selections.values())}
+
+
 def _manifest(path: Path) -> Dict[str, Any]:
     """Reject duplicate keys and analyses outside top-level references, including the image index."""
     analyses = []
@@ -166,12 +186,16 @@ def _manifest(path: Path) -> Dict[str, Any]:
         or not isinstance(data.get("references", []), list)
     ):
         raise ValueError("unsupported context manifest")
+    director = data.get("director")
+    revision = isinstance(director, dict) and director.get("task") in ("revise", "review")
+    literal_maps = _revision_maps(director) if revision else set()
     if analyses:
         references = {id(row) for row in data.get("references", [])}
-        # Coverage keys are literal requirements and can coincide with field names.
-        director = data.get("director")
+        # Requirements and IDs can coincide with field names.
         coverage = director.get("coverage") if isinstance(director, dict) else None
         for row in analyses:
+            if id(row) in literal_maps:
+                continue
             if row is coverage and isinstance(row["audio_analysis"], list) and all(isinstance(key, str) for key in row["audio_analysis"]):
                 continue
             if id(row) not in references or row.get("kind") != "audio":
@@ -220,9 +244,9 @@ def _voice(entry: Dict[str, Any]):
 
 
 def _check_voice_scope(director: Dict[str, Any], voices: Set[str]):
-    """Require active library entries and the selected segment's actual audio bindings."""
+    """Require active library entries and the target segments' actual audio bindings."""
 
-    def require_sources(rows: Any, key: str, role: str):
+    def require_sources(rows: Any, key: str, role: str, required: Set[str]):
         if not isinstance(rows, list) or not rows:
             raise ValueError("missing voice sources")
         found = set()
@@ -230,24 +254,42 @@ def _check_voice_scope(director: Dict[str, Any], voices: Set[str]):
             if not isinstance(row, dict) or not isinstance(row.get(key), str) or not row[key]:
                 raise ValueError("invalid voice source")
             source = row[key]
-            if source in voices:
+            if source in required:
                 if source in found or row.get(role) != "audio" or row.get("muted", False) is not False:
                     raise ValueError("invalid voice binding")
                 found.add(source)
-        if found != voices:
+        if found != required:
             raise ValueError("unbound voice reference")
 
-    require_sources(director.get("library"), "id", "kind")
+    require_sources(director.get("library"), "id", "kind", voices)
     if director["task"] == "plan":
         return
     selected = director.get("selected")
     segments = director.get("segments")
-    if not isinstance(selected, str) or not selected or not isinstance(segments, list):
+    if not isinstance(segments, list) or not segments:
         raise ValueError("missing voice assignment")
-    matches = [row for row in segments if isinstance(row, dict) and row.get("id") == selected]
-    if len(matches) != 1:
-        raise ValueError("ambiguous voice assignment")
-    require_sources(matches[0].get("bindings"), "asset_id", "role")
+
+    def require_bindings(identifier: str, required: Set[str]):
+        matches = [row for row in segments if isinstance(row, dict) and row.get("id") == identifier]
+        if len(matches) != 1:
+            raise ValueError("ambiguous voice assignment")
+        require_sources(matches[0].get("bindings"), "asset_id", "role", required)
+
+    if director["task"] in ("revise", "review"):
+        # The same recording can have a different clip on each target. Resolve each
+        # prepared voice back to the original audio binding within that target.
+        found = set()
+        for target, mapping in director["selections"].items():
+            audio = {key for key, value in mapping.items() if value in voices}
+            if audio:
+                require_bindings(target, audio)
+                found.update(mapping[key] for key in audio)
+        if found != voices:
+            raise ValueError("unbound voice reference")
+        return
+    if not isinstance(selected, str) or not selected:
+        raise ValueError("missing voice assignment")
+    require_bindings(selected, voices)
 
 
 def context(root: Path = INPUTS) -> Dict[str, Any]:

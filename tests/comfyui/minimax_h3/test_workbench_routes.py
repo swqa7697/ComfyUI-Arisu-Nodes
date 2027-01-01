@@ -1345,6 +1345,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
 
     uploads, calls = [], []
     rejected = []
+    whisper = {"requirement": "Whisper the warning", "segment_ids": ["shot1", "shot3"]}
 
     def respond(provider: str, context: Dict[str, Any]) -> str:
         direction = context.get("director", {})
@@ -1357,8 +1358,25 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
             result = {"version": 1, "segments": segments, "outline": "A warning", "continuity": "Night", "coverage": {"Warn": ["shot0"]}}
         elif stage == "refine":
             result = {"version": 1, "segment": segments[1], "suggestions": []}
+        elif stage == "revise":
+            result = {
+                "version": 1,
+                "global_rules": "Quiet delivery",
+                "preserve": "Exact words",
+                "continuity": "Night",
+                "coverage": [whisper],
+                "boundaries": "Keep the cuts",
+                "conflicts": [],
+                "segments": [{"id": key, "instruction": "Whisper"} for key in whisper["segment_ids"]],
+                "suggestions": [],
+            }
+        elif stage == "review":
+            check = {**whisper, "status": "pass", "detail": "The warning is whispered."}
+            if not context.get("retry_feedback"):
+                check["segment_ids"] = ["shot1"]  # A partial check cannot authorize the draft.
+            result = {"version": 1, "checks": [check], "corrections": [], "suggestions": []}
         else:
-            return "```text\n" + h3_prompt("快跑！") + "\n```"
+            return "```text\n" + h3_prompt("Whisper: 快跑！" if "revision_plan" in direction else "快跑！") + "\n```"
         raw = json.dumps(result)
         return "```json\n" + raw + "\n```" if provider in ("codex", "grok") else raw
 
@@ -1486,6 +1504,8 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
                 options["writer"] = second.get(writer, {**roles[writer], "model": writer + "-second"})
             value["prompt"] = {"w": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(film)}}}
             value["director"] = {"task": task, "request": "Shout" if task == "refine" else ""}
+            if task == "revise":
+                value["director"].update(request=whisper["requirement"], targets=["shot3", "shot1"], mode="prompts", check=True)
         if director == "codex":
             for invalid in (audio, {**audio, **analysis}, {**analysis, "reanalyze": True}):
                 await post("/generate", {**value, "options": {**options, "audio_analysis": invalid}}, 400)
@@ -1797,6 +1817,37 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     await poll(path, "complete")
     assert [context["references"][0]["audio_analysis"] for _, _, context in calls] == [restored["analysis"]] * 2
     calls.clear()
+    # One recording, two clip selections. Return to the original Director only after a new approval.
+    for director, writer in (("codex", "api"), ("api", "grok"), ("native", "api")):
+        path = await start(director, writer, "revise", analysis=persisted, workflow="reopened")
+        initial = (await poll(path, "awaiting_approval"))["review"]
+        assert initial["model"] == director and not calls
+        assert [await checked(path, initial, row["id"]) for row in initial["audio"]] == [cropped, saved]
+        await authorize(path, initial)
+        batch = (await poll(path, "awaiting_revised_approval"))["review"]
+        assert batch["model"] == writer and batch["calls"]["maximum"] == 3 and len(calls) == 1
+        assert [row["id"] for row in batch["segments"]] == whisper["segment_ids"]
+        await authorize(path, batch)
+        state = await poll(path, "awaiting_revised_approval")
+        review = state["review"]
+        assert not state["draft"] and review["model"] == director and review["calls"]["maximum"] == 4
+        assert [(name, stage) for name, stage, _ in calls] == [(director, "revise"), (writer, "write"), (writer, "write")]
+        trimmed, full = (context for _, _, context in calls[1:])
+        assert trimmed["references"][0]["audio_analysis"] == restored["analysis"]
+        assert full["references"][0]["audio_analysis"]["source_id"] == "a"
+        assert full["references"][0]["audio_analysis"]["voice_profile"]["timbre"] == saved["voice_profile"]["timbre"]
+        await authorize(path, review)
+        retry = await poll(path, "retry_available")
+        assert not retry["draft"] and retry["review"]["stage"] == "review" and retry["review"]["model"] == director
+        await authorize(path, retry["review"], "retry")
+        result = await poll(path, "complete")
+        assert result["calls_started"] == 5 and len(uploads) == 8
+        assert [(name, stage) for name, stage, _ in calls[3:]] == [(director, "review")] * 2
+        reviewed = calls[-1][2]
+        assert reviewed["references"] == calls[0][2]["references"]
+        assert [row["prompt"] for row in reviewed["director"]["segments"]] == [h3_prompt("快跑！"), h3_prompt("Whisper: 快跑！")] * 2
+        assert json.loads(result["draft"])["review"]["checks"][0]["segment_ids"] == whisper["segment_ids"]
+        calls.clear()
     stale = {"mode": "voice_profile", "saved": [{**saved, "end": 60}, {**saved, "id": "copy"}]}
     # Filtering out every incompatible record must retain the review even for a CLI writer.
     for provider, selection in (("native", stale), ("codex", {"mode": "voice_profile", "saved": []})):

@@ -163,7 +163,7 @@ def validate_draft_media(document: Dict[str, Any], result: Dict[str, Any], task:
     ratio = document["film"]["aspect_ratio"]
     mode = document["film"]["frame_picture_tags"]
     probes: Dict[str, Dict[str, Any]] = {}
-    for segment in result["segments"] if task == "plan" else [result["segment"]]:
+    for segment in [result["segment"]] if task == "refine" else result["changes" if task == "revise" else "segments"]:
         bundle = segment_bindings(document, segment)
         active = _resolve(bundle, roots, ratio, f"Segment {segment['id']}", preparation=True, probes=probes)
         prompt_tags(segment["prompt"], segment["id"], active, mode)

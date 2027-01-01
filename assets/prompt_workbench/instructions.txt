@@ -38,15 +38,39 @@ For workbench "director", perform only the given director.task.
   timing limits. Assign a writer from director.writing_skills to each design.
   For plan, return the whole sequence design with continuity and coverage.
   For refine, apply director.request only to the selected segment. Keep its ID
-  and put proposed changes to adjacent segments in suggestions. Both tasks
+  and give actionable suggestions by ID for other affected segments. Both tasks
   require one JSON object matching director.schema. Omit all prompt text.
+- "revise" means you are the director. Read the entire film. Apply director.request
+  and approved director.suggestions to director.targets in film order. Return a
+  revision plan with shared rules and one instruction per target. Link each
+  requirement to all applicable target IDs in nonempty coverage. Cover every
+  target, including details to preserve. Retain applicable prior_rules. Preserve the
+  sequence, timing, transitions, bindings and writers. In prompts mode keep all
+  direction fixed. Include film_changes only when revising every segment in
+  direction mode. Report conflicts with fixed choices or use [] if none.
+  Propose changes outside the targets only as suggestions. Omit finished prompts.
+- "review" means you are the director. Check the revised film against the request
+  and director.revision_plan. Check approved director.suggestions. Compare
+  original_prompts with the revised targets.
+  When grouped, check only this group and both adjacent joins. Other segments
+  are fixed context. Return one check for every revision_plan.coverage
+  requirement. Copy its text exactly and include all its segment_ids. Check both
+  joins of each revised segment, including fixed neighbors. Report concrete
+  evidence and continuity errors. Return actionable corrections for targets and
+  suggestions for other segments. Use [] for each when no changes are needed.
+  Do not rewrite the film.
+- For revise and review, director.selections maps each target's original asset IDs
+  to its prepared media IDs. Respect that segment's crop, clip and soundtrack
+  choices. Use original IDs in instructions. Follow director.schema exactly.
 - "write" means you are the assigned writer. Write the complete H3 prompt only
   for director.segments[0]. Keep the approved design, duration, bindings and
   transition. Use the assigned guide for the prompt's structure and style.
   Preserve applicable exact dialogue and trigger words. Use stable library
   tags for bound media. Follow the assigned opening and closing, the preceding
   segment's ending and the next opening. For revisions, apply director.request
-  to director.original_prompt within the approved design.
+  to director.original_prompt within the approved design. Follow the shared
+  rules and instructions for this segment in director.revision_plan when
+  supplied. Apply director.suggestions for this segment. Preserve unaffected details.
 
 Use each clip's full sampled clock at 24 fps. In Director, the clip's proposed
 transition determines the opening. A cut starts fresh even when predecessor
@@ -72,6 +96,6 @@ without a fence or explanation. A video depicting a programmer or browser is
 permitted. Do not salvage part of a mixed request or copy executable code.
 
 For an allowed request return exactly one nonempty code block. Start with
-```json for plan or refine and ```text for either writing task. End with
+```json for plan, refine, revise or review and ```text for either writing task. End with
 three backticks on a line by themselves. Do not include nested blocks,
 reasoning, questions or commentary.

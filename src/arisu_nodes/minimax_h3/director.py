@@ -301,7 +301,7 @@ def prompt_tags(prompt: str, segment_id: str, bundle: ResourceBundle, mode: str,
     return TAG.sub(substitute, prompt)
 
 
-def _segment_setup(doc: Dict[str, Any], key: str) -> Tuple[Dict[str, Any], VideoSettings, ResourceBundle]:
+def segment_setup(doc: Dict[str, Any], key: str) -> Tuple[Dict[str, Any], VideoSettings, ResourceBundle]:
     """Validate timing and bindings independently of the final prose."""
     segments = doc["segments"]
     index = next((i for i, s in enumerate(segments) if s["id"] == key), None)
@@ -333,7 +333,7 @@ def _segment_setup(doc: Dict[str, Any], key: str) -> Tuple[Dict[str, Any], Video
 def segment_snapshot(doc: Dict[str, Any], segment_id: Optional[str] = None) -> Tuple[Dict[str, Any], VideoSettings, ResourceBundle]:
     """Select and validate a render snapshot before any media I/O."""
     key = segment_id if segment_id is not None else doc["selected"]
-    seg, settings, bundle = _segment_setup(doc, key)
+    seg, settings, bundle = segment_setup(doc, key)
     prompt = _text(seg.get("prompt"), f"Segment {key} finalized prompt", 65536, True)
     stable = prompt_tags(prompt, key, bundle, settings.frame_picture_tags, stable=True)
     return {**seg, "prompt": stable}, settings, bundle
@@ -373,6 +373,38 @@ def draft_asset_resolver(assets: Sequence[Dict[str, Any]], attachments: Mapping[
         return resource
 
     return resolve
+
+
+def validate_suggestions(rows: Any, allowed: Set[str], *, legacy: bool = False):
+    """Bound actionable instructions to existing segments in the authorized scope."""
+    for row in _list(rows, "revision suggestions", MAX_SEGMENTS):
+        if legacy and isinstance(row, str):
+            # Previously shipped custom directors can still supply read-only advice.
+            _text(row, "neighbor suggestion", 4096, True)
+            continue
+        if not isinstance(row, dict) or set(row) != {"segment_id", "category", "priority", "reason", "instruction", "preserve"}:
+            raise ValueError("Invalid revision suggestion.")
+        if _id(row["segment_id"], "suggestion target") not in allowed or row["priority"] not in ("required", "recommended", "optional"):
+            raise ValueError("Invalid suggestion target or priority.")
+        _text(row["category"], "suggestion category", 128, True)
+        for key in ("instruction", "reason"):
+            _text(row[key], key, 4096, True)
+        for item in _list(row["preserve"], "preserved details", 32):
+            _text(item, "preserved detail", 1024, True)
+
+
+def validate_coverage(coverage: Any, ids: Set[str]):
+    """Limit each distinct requirement to a nonempty list of known segment IDs."""
+    if not isinstance(coverage, dict) or len(coverage) > 128:
+        raise ValueError("provide coverage for at most 128 requirements from the film brief")
+    for req, positions in coverage.items():
+        _text(req, "coverage requirement", 1024, True)
+        if not _list(positions, "coverage positions", MAX_SEGMENTS):
+            raise ValueError("No segment covers requirement")
+        if any(not isinstance(v, str) or v not in ids for v in positions):
+            raise ValueError("unknown segment in coverage")
+        if len(set(positions)) != len(positions):
+            raise ValueError("duplicate segment in coverage")
 
 
 def validate_draft(
@@ -416,17 +448,7 @@ def _validate_proposal(
         ids = _index(changed, "segment")
         if not ids:
             raise ValueError("the plan must contain at least one segment")
-        coverage = result["coverage"]
-        if not isinstance(coverage, dict) or len(coverage) > 128:
-            raise ValueError("provide coverage for at most 128 requirements from the film brief")
-        for req, positions in coverage.items():
-            _text(req, "coverage requirement", 1024, True)
-            if not _list(positions, "coverage positions", MAX_SEGMENTS):
-                raise ValueError(f"No segment covers requirement {req}")
-            if any(not isinstance(v, str) or v not in ids for v in positions):
-                raise ValueError(f"unknown segment in coverage for {req}")
-            if len(set(positions)) != len(positions):
-                raise ValueError(f"duplicate segment in coverage for {req}")
+        validate_coverage(result["coverage"], set(ids))
         for segment_id, prior in old.items():
             if prior.get("skill_locked") and segment_id not in ids:
                 raise ValueError(f"Segment {segment_id}: plan removes a locked writing skill")
@@ -435,8 +457,7 @@ def _validate_proposal(
         seg = result["segment"]
         if not isinstance(seg, dict) or seg.get("id") != doc["selected"] or seg.get("id") not in old:
             raise ValueError("refinement must replace the selected segment only")
-        for suggestion in _list(result["suggestions"], "neighbor suggestions", 16):
-            _text(suggestion, "neighbor suggestion", 4096, True)
+        validate_suggestions(result["suggestions"], set(old) - {seg["id"]}, legacy=True)
         changed = [seg]
         proposed = [seg if s["id"] == seg["id"] else s for s in doc["segments"]]
     candidate = {**doc, "segments": proposed}
@@ -456,7 +477,7 @@ def _validate_proposal(
         except ValueError as error:
             raise ValueError(f"Segment {key}: {error}") from error
         if outline:
-            _, settings, _ = _segment_setup(snapshot, key)
+            _, settings, _ = segment_setup(snapshot, key)
         else:
             normalized, settings, _ = segment_snapshot(snapshot, key)
             seg["prompt"] = _text(normalized["prompt"], f"Segment {key} normalized prompt", 65536, True)
@@ -474,12 +495,16 @@ def _validate_proposal(
     if plan:
         candidate.update({key: result[key] for key in ("outline", "continuity", "coverage")})
         candidate["selected"] = doc["selected"] if doc["selected"] in ids else changed[0]["id"]
+    return result, prompt_budget(result, candidate, len(changed) if outline else 0)
+
+
+def prompt_budget(result: Dict[str, Any], candidate: Dict[str, Any], count: int) -> int:
+    """Check the draft and applied document together, reserving room for each unwritten prompt."""
     remaining = RESULT_LIMIT
     # Allow for the missing JSON field and at least one UTF-8 byte of prose per writer.
-    count = len(changed) if outline else 0
     for value, limit, label in ((result, RESULT_LIMIT, "normalized Director result"), (candidate, DOCUMENT_LIMIT, "applied film")):
         size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         remaining = min(remaining, limit - size - count * len(',"prompt":""'))
         if remaining < count:
             raise ValueError(f"{label} exceeds the {limit // 1024} KiB size limit")
-    return result, remaining
+    return remaining
