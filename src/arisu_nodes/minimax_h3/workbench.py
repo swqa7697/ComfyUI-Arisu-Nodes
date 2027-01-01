@@ -16,7 +16,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image
 
@@ -356,9 +356,10 @@ class Workbench:
                 audio=audio,
                 writer=(roles[1], selections[1]) if len(roles) > 1 and roles[1] != options else None,
             )
+            images = {agent: status["agents"][agent]["image_id"] for agent in cli_agents}
             if not self.agents.guard.acquire(blocking=False):
                 raise AgentBusy("Workbench is busy")
-        return self._register(job, cli_agents)
+        return self._register(job, images)
 
     def create_audio(self, node_id: str, workflow: str, workbench: str, options: Any, sources: Any, roots: Dict[str, str]) -> Generation:
         """Reserve an audio-only job without resolving a writing role or issuing a preparation capability."""
@@ -386,15 +387,16 @@ class Workbench:
         )
         if not self.agents.guard.acquire(blocking=False):
             raise AgentBusy("Workbench is busy")
-        return self._register(job, set())
+        return self._register(job, {})
 
-    def _register(self, job: Generation, cli_agents: Set[str]) -> Generation:
+    def _register(self, job: Generation, images: Dict[str, str]) -> Generation:
         """Publish one guarded job and release the guard on any admission failure."""
         created = False
         try:
             # A cached Ready response can outlive the image or its local build inputs.
-            for agent in cli_agents:
-                self.agents.require_current_image(agent)
+            for agent, identifier in images.items():
+                if self.agents.require_current_image(agent) != identifier:
+                    raise AgentBusy("The selected CLI image changed. Refresh Settings and prepare again.")
             self.temp.mkdir(parents=True, exist_ok=True)
             if self.temp.is_symlink():
                 raise ValueError("invalid cache destination")

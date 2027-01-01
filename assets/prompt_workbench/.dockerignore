@@ -1,7 +1,16 @@
 *
 !Dockerfile
 !*.py
-!instructions.txt
+!instructions/
+instructions/*
+!instructions/common.txt
+!instructions/prompt.txt
+!instructions/plan.txt
+!instructions/refine.txt
+!instructions/revise.txt
+!instructions/review.txt
+!instructions/write.txt
+!instructions/cli.txt
 !agents/
 !agents/__init__.py
 !agents/*/

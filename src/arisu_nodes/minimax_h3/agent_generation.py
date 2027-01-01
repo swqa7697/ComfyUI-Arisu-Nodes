@@ -19,7 +19,7 @@ from . import agent_api, director_generation, voice_media, voice_service
 from .agent_activity import AgentBusy, ApiActivity
 from .agent_backends import GenerationRequest, GenerationResult
 from .agent_budget import amount
-from .agent_context import REVIEW_SCOPE, Delivery, compile_request
+from .agent_context import Delivery, compile_request
 from .agent_docker import cli_selection
 from .core import AGENT_IDS, CLIP_FRAME_STEP, FPS, frames_for_duration, min_masked_frames, writer_prompt
 from .director import MAX_SEGMENTS, TAG
@@ -61,7 +61,7 @@ def _correction(stage: str, error: ValueError) -> str:
     if stage == "revise":
         return "Follow the revision schema and mode. Include each target ID exactly once, in film order. Suggest edits only outside the targets."
     if stage == "review":
-        return f"Check every revision requirement. {REVIEW_SCOPE} Use the schema."
+        return "Check coverage, director.targets, director.suggestion_targets and the review schema."
     if stage in ("plan", "refine"):
         return "Check the complete design against the schema, IDs, timings, transitions, coverage, bindings and writer locks. Omit all prompts."
     return "Return exactly one text fence with the complete fields of the selected writer in order. Omit commentary and tool or reasoning records."
@@ -204,7 +204,8 @@ class GenerationJob:
             agent = options["agent"]
             try:
                 if agent in AGENT_IDS:
-                    self.owner.agents.require_current_image(agent)
+                    if self.owner.agents.require_current_image(agent) != selection["image_id"]:
+                        raise AgentBusy("The selected CLI image changed.")
                     current = cli_selection(self.owner.agents.status(), options)
                 else:
                     current = self.owner.profiles.resolve(options)
@@ -524,7 +525,7 @@ class GenerationJob:
         total = 0
         for context in contexts:
             self._check()
-            delivery = compile_request(self.job, "write", context, None, cli=self.cli)
+            delivery = compile_request(self.job, "write", context, None)
             self._body(delivery)
             self.writers.append(delivery.scope())
             self.writer_tokens.append(delivery.tokens)
@@ -546,7 +547,15 @@ class GenerationJob:
                 }
             )
         combined = Delivery(
-            delivery.request, documents, list(images.values()), len(original), math.ceil(total / self.count), notes, False, sorted(warnings)
+            request=delivery.request,
+            documents=documents,
+            images=list(images.values()),
+            prepared=len(original),
+            tokens=math.ceil(total / self.count),
+            notes=notes,
+            previous=False,
+            warnings=sorted(warnings),
+            system_digest=delivery.system_digest,
         )
         self._wait(
             combined,
@@ -591,7 +600,7 @@ class GenerationJob:
             self.index, self.count = segment_index, segment_count
 
         def compile_current() -> Delivery:
-            return compile_request(job, stage, context, schema, cli=self.cli)
+            return compile_request(job, stage, context, schema)
 
         reason = ""
         try:
@@ -685,7 +694,7 @@ class GenerationJob:
                 if result is not None:
                     # Only fixed host instructions may enter a retry. Never echo provider text or errors.
                     hint = _correction(stage, error)
-                    revised = compile_request(job, stage, {**context, "retry_feedback": hint}, schema, cli=self.cli)
+                    revised = compile_request(job, stage, {**context, "retry_feedback": hint}, schema)
                     if revised.scope() != delivery.scope():
                         raise ValueError("The assignment changed before retry.")
                     delivery = revised

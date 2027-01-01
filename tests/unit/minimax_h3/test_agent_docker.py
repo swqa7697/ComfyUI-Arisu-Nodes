@@ -31,6 +31,7 @@ from src.arisu_nodes.minimax_h3.core import (
     preparation_graph,
     workbench_options,
 )
+from tests.support.workbench import cli_image
 
 
 def test_generation_contract_prunes_side_effects_and_parses_only_final_markdown():
@@ -239,6 +240,7 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
         with pytest.raises(ValueError, match="declined"):
             agents.generate("grok", tmp_path, tmp_path, {}, agents.stopping, time.monotonic() + 1)
 
+    image = cli_image(tmp_path, monkeypatch)
     context = tmp_path / "image-context"
     shutil.copytree(agent_docker.ASSETS, context)
     monkeypatch.setattr(agent_docker, "ASSETS", context)
@@ -249,7 +251,7 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
             labels[args[2]] = labels[args[1]]
             tagged.append(args[-1])
         elif args[:2] == ["image", "inspect"]:
-            return json.dumps([{"Config": {"Labels": labels[args[-1]]}}])
+            return json.dumps([{"Id": image["image_id"], "Config": {"Labels": labels[args[-1]]}}])
         elif args[:2] == ["image", "rm"]:
             del labels[args[-1]]
         return ""
@@ -261,7 +263,7 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
                 if arg == "--label":
                     key, value = args[index + 1].split("=", 1)
                     image_labels[key] = value
-            labels[args[args.index("-t") + 1]] = image_labels
+            labels[image["image_id"]] = labels[args[args.index("-t") + 1]] = image_labels
         elif args[-1] == "generate":
             rest[-1]('ARISU_RESULT {"final":"new draft"}')
 
@@ -279,12 +281,19 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
     assert any("Candidate image validation failed" in line for line in agents.read_logs()["lines"])
     ready = {"authenticated": True, "policy_ready": True, "policy_revision": POLICY_REVISION, "models": [{"id": "available"}]}
     monkeypatch.setattr(agents, "invoke", lambda *args, **kwargs: ready)
+    for invalid in ({}, {**image["instructions"], "plan": {"bytes": True, "sha256": "invalid"}}):
+        ready["instructions"] = invalid
+        with pytest.raises(ValueError):
+            agents.manage("codex", "update")
+        assert not tagged
+    ready["instructions"] = image["instructions"]
     agents.manage("codex", "update")
     assert tagged == [agents.image("codex")] and agents.operation["state"] == "complete"
     agents.manage("grok", "build")
 
     # Skills are mounted per job. Only the provider whose installed code changed needs a rebuild.
     (context / "skills" / "writing" / "no-ref" / "SKILL.md").write_text("Updated writing instructions")
+    (context / "instructions" / "direct.txt").write_text("Updated direct instructions")
     assert all(provider["ready"] for provider in agents.status(refresh=True)["agents"].values())
     (context / "agents" / "codex" / "adapter.py").write_text("# updated provider adapter")
     providers = agents.status(refresh=True)["agents"]
@@ -307,9 +316,16 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
         assert tagged == activated
     agents.manage("codex", "update")
     assert agents.status()["agents"]["codex"]["ready"]
-    assert agents.generate("codex", tmp_path, tmp_path, {}, agents.stopping, time.monotonic() + 1) == "new draft"
-    (context / "instructions.txt").write_text("Updated shared instructions")
-    assert all(provider["update_required"] for provider in agents.status(refresh=True)["agents"].values())
+    choice = agent_docker.cli_selection(agents.status(), {"agent": "codex"})
+    assert agents.generate("codex", tmp_path, tmp_path, choice, agents.stopping, time.monotonic() + 1) == "new draft"
+    with pytest.raises(agent_docker.AgentBusy):
+        agents.generate("codex", tmp_path, tmp_path, {**choice, "image_id": "replaced"}, agents.stopping, time.monotonic() + 1)
+    for name in ("review", "common", "cli"):
+        part = context / "instructions" / (name + ".txt")
+        original = part.read_bytes()
+        part.write_bytes(original + b" updated")
+        assert all(provider["update_required"] for provider in agents.status(refresh=True)["agents"].values()), name
+        part.write_bytes(original)
 
     # Grok reports the immutable hook once per configuration source. Validate every
     # entry before activation, including unexpected hooks after a valid first entry.
@@ -343,7 +359,7 @@ def test_agent_update_preserves_working_image_and_settings_reject_unavailable_mo
 
     with monkeypatch.context() as discovery:
         discovery.setattr(grok_provider, "run", discover)
-        discovery.setattr(agents, "invoke", lambda *args, **kwargs: grok_provider.inspect())
+        discovery.setattr(agents, "invoke", lambda *args, **kwargs: {**grok_provider.inspect(), "instructions": image["instructions"]})
         for hooks in (
             [hook],
             [hook, {**hook, "source": {"type": "configToml", "path": "/home/agent/.grok/config.toml"}}],
@@ -1115,14 +1131,16 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         return tmp_path / Path(value).name
 
     (tmp_path / "models_cache.json").write_text(json.dumps({"models": [{"slug": "test"}]}))
-    (tmp_path / "instructions.txt").write_text("MCP and attachments only")
+    cli_image(tmp_path, monkeypatch)
+    prompts = importlib.import_module("prompts")
+    instructions = prompts.compiled_path("prompt")
     with monkeypatch.context() as patches:
         patches.setattr(codex_provider, "Path", local_path)
         patches.setattr(grok_provider, "Path", local_path)
         patches.setattr(grok_provider, "INPUTS", root)
-        command = codex_provider.command("test", "", "identity index", data["assets"])
+        command = codex_provider.command("test", "", "identity index", data["assets"], instructions)
         assert command[command.index("--image") + 1] == "/inputs/image.webp"
-        grok_command = grok_provider.command("test", "", "identity index", data["assets"])
+        grok_command = grok_provider.command("test", "", "identity index", data["assets"], instructions)
         blocks = json.loads(Path(grok_command[grok_command.index("--prompt-file") + 1]).read_text())
         assert json.loads(blocks[1]["text"])["note"] == "coat"
         assert blocks[2]["mimeType"] == "image/webp" and base64.b64decode(blocks[2]["data"]) == original
@@ -1133,32 +1151,64 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
         (tmp_path / "workbench-prompt.json").unlink()
         for invalid_window in (True, "500000", 500000.5, 0, 2**53):
             with pytest.raises(ValueError, match="context window"):
-                grok_provider.command("test", "", "identity index", [], invalid_window)
+                grok_provider.command("test", "", "identity index", [], instructions, invalid_window)
         quoted_model = 'test.v2"\n[other]\x7f'
-        grok_command = grok_provider.command(quoted_model, "high", "identity index", [], 500000)
+        grok_command = grok_provider.command(quoted_model, "high", "identity index", [], instructions, 500000)
         assert grok_command[grok_command.index("--model") + 1] == quoted_model
         assert grok_defaults.read_text() == '[model."test.v2\\"\\n[other]\\u007f"]\ncontext_window = 500000\n'
         with pytest.raises(FileExistsError):
-            grok_provider.command("other", "", "identity index", [], 256000)
+            grok_provider.command("other", "", "identity index", [], instructions, 256000)
         # The authenticated catalog remains usable at its bound; larger or linked files fail closed.
         catalog = tmp_path / "models_cache.json"
         valid = json.dumps({"models": [{"slug": "test"}]}).encode()
         catalog.write_bytes(valid + b" " * (16 * 1024 * 1024 - len(valid)))
-        assert "--image" in codex_provider.command("test", "", "identity index", data["assets"])
+        assert "--image" in codex_provider.command("test", "", "identity index", data["assets"], instructions)
         with catalog.open("ab") as output:
             output.write(b" ")
         with pytest.raises(ValueError, match="exceeds limit"):
-            codex_provider.command("test", "", "identity index", data["assets"])
+            codex_provider.command("test", "", "identity index", data["assets"], instructions)
         catalog.unlink()
         catalog.symlink_to(outside)
         with pytest.raises(OSError):
-            codex_provider.command("test", "", "identity index", data["assets"])
+            codex_provider.command("test", "", "identity index", data["assets"], instructions)
         catalog.unlink()
         catalog.write_bytes(valid)
         (tmp_path / "workbench-prompt.json").unlink()
-        (tmp_path / "instructions.txt").write_bytes(b" " * (1024 * 1024 + 1))
+        # Run a validated assignment through each real adapter. Stop at the child process boundary.
+        runner = importlib.import_module("runner")
+        patches.setattr(runner, "context", lambda: contract.context(root))
+        for adapter in (codex_provider, grok_provider):
+            patches.setattr(adapter, "inspect", lambda: {"policy_ready": True, "policy_revision": POLICY_REVISION})
+
+        def capture(command: List[str], **kwargs: Any):
+            if command[0] == "codex":
+                value = next(arg for arg in command if arg.startswith("model_instructions_file="))
+                selected = Path(json.loads(value.split("=", 1)[1]))
+                assert selected == prompts.COMPILED / (task + ".txt")
+                received = selected.read_bytes()
+            else:
+                received = command[command.index("--system-prompt-override") + 1].encode()
+                Path(command[command.index("--prompt-file") + 1]).unlink()
+            assert received == (prompts.COMPILED / (task + ".txt")).read_bytes()
+            raise InterruptedError
+
+        patches.setattr(runner.subprocess, "Popen", capture)
+        for task in ("prompt", "plan", "refine", "revise", "review", "write"):
+            context = manifest
+            if task == "write":
+                context = assignment
+            elif task != "prompt":
+                selection = {"targets": ["arrival"], "selections": {"arrival": {}}} if task in ("revise", "review") else {}
+                context = {**revision, "director": {**planner, "task": task, **selection}}
+            (root / "context.json").write_text(json.dumps(context))
+            for agent in ("codex", "grok"):
+                with pytest.raises(InterruptedError):
+                    runner.generate(agent, {"model": "test"})
+        (root / "context.json").write_text(json.dumps(manifest))
+        oversized = tmp_path / "oversized.txt"
+        oversized.write_bytes(b" " * (1024 * 1024 + 1))
         with pytest.raises(ValueError, match="exceeds limit"):
-            grok_provider.command("test", "", "identity index", data["assets"])
+            grok_provider.command("test", "", "identity index", data["assets"], oversized)
 
     # The budget covers actual UTF-8, escaped JSON, metadata, and Base64 chunk boundaries.
     with monkeypatch.context() as patches:

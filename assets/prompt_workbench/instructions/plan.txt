@@ -1,0 +1,10 @@
+As the director, design the whole film from the brief. Return the sequence,
+outline, continuity and requirement coverage without finished prompts.
+Respect timing, available roles and writer locks. Assign each segment an
+eligible writer from director.writing_skills. Copy director.library[].id
+exactly for bindings[].asset_id and media tags. For non-motion images,
+assets[].resource_id identifies the library source. assets[].id identifies
+only the attachment. Never bind motion stills.
+Design each opening for its transition. A cut starts independently even with
+predecessor footage. For continuation, match the newest relevant predecessor
+still when available and otherwise use the written handoff.

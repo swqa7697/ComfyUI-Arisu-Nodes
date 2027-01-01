@@ -217,14 +217,15 @@ Build an image, complete the device-code login shown in Activity, and choose a s
 
 Under **Grok Build → Context window (tokens)**, **Model default** follows the selected
 model and shows its default token count when available. Choose a larger listed window
-to give Grok more room for the brief, reference images, and conversation. Prompt and
-Director Workbench use the saved choice from the next generation. Selecting another
-model resets the window to its default.
+to give Grok more room for the brief, reference images, and conversation. Both
+Workbenches check the estimated input against your selected window before each task.
+The estimate includes the task's system instructions and required guide documents.
+Selecting another model resets the window to its default.
 
 Docker must already be installed and accessible to the ComfyUI server process.
 Images use `python:3.13-slim-trixie` and official standalone CLI distributions.
-If Workbench reports an outdated image, open **Agents**, select the named provider, and click **Update CLI** to resume generation.
-Update each installed provider once for the separate director and writer tasks. Edits to mounted guides take effect on the next generation.
+After upgrading, open **Agents** and select **Update CLI** for each installed provider.
+Each image includes separate system instructions for each task. Edits to writing guides take effect on the next generation without an image update.
 Updates preserve login. A failed update keeps the previously installed image. Confirmed complete removal deletes only that provider’s owned images, containers, and login volume.
 
 Agent accounts are shared by trusted users of this ComfyUI installation.
@@ -232,7 +233,7 @@ The existing ComfyUI access boundary is trusted; this feature adds no login.
 CLI credentials remain in dedicated Docker volumes, never workflows.
 Generation requires network access to the provider and may consume account usage.
 
-Use **Update CLI** for each previously installed provider after upgrading. When **Use saved analysis** is off or unavailable, each Docker task starts automatically with one guide and its own attachments. A task can involve multiple model calls. If a task fails and **Review retry** appears, review the task limit and approve a retry to resume at that step.
+When **Use saved analysis** is off or unavailable, each Docker task starts automatically with one guide and its own attachments. A task can involve multiple model calls. If a task fails and **Review retry** appears, review the task limit and approve a retry to resume at that step.
 The agent uses `get_context` for its assignment, required guide documents, clip settings and selected media.
 `read_skill` serves selected `.md`/`.txt` skill documents. Raster assets include absolute mounted
 paths and unique IDs matching their initial-prompt attachments; image/file readers are disabled.

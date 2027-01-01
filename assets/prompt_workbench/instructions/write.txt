@@ -1,0 +1,16 @@
+As the assigned writer, write one complete H3 prompt for director.segments[0]
+only. Keep the approved design, duration, bindings and transition. Follow the
+assigned coverage, opening and closing, previous ending and next opening.
+Use stable tags with exact director.library[].id values for this segment's
+bound media only. For non-motion images, assets[].resource_id identifies
+the library source. assets[].id identifies only the attachment.
+The transition determines the opening. A cut starts independently even with
+predecessor footage. For continuation, match the newest relevant predecessor
+still when available and otherwise use the written handoff.
+
+For a first draft, write from the approved design. If director.original_prompt
+is present, start from that text and preserve unaffected details. Without a
+revision plan, apply the single-segment director.request. With
+director.revision_plan, follow its shared rules and apply only this segment's
+instruction and approved director.suggestions. Use director.request for the
+overall goal. Avoid repeating completed changes.

@@ -24,11 +24,38 @@ from src.arisu_nodes.minimax_h3.core import finalized_markdown
 
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAAA80lEQVR4nO3cQQ3DQAwAwaYqj2BJ2QRR2YRLmARBuh9L7WMGgHVa+Wfplm0/H9x7/voB/06gIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoChdfUoOOzTo2a8p44+dmgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQGHx0eR3NigIFAQKAgWBgkBBoCBQECgIFAQKAgWBgkBBoCBQECgIFAQKAgWBgkDhAg0rBtfVCHsHAAAAAElFTkSuQmCC"
 PROBE = r"""
-import json, os, pathlib, shutil, subprocess, sys
+import hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, '/opt/workbench')
-from contract import context, contained_file
+from contract import contained_file
 from mcp_server import call
+from prompts import compiled_path
+from runner import adapter_for
 from runtime import Runtime
+
+class Capture(BaseHTTPRequestHandler):
+    # Capture the actual generation request and stop before inference.
+    def do_POST(self):
+        self.server.request_body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.send_error(400)
+
+def check_codex(command, stage, expected):
+    with HTTPServer(('127.0.0.1', 0), Capture) as server:
+        # Use the adapter's exec options, including its model catalog and instruction path.
+        endpoint = 'http://127.0.0.1:' + str(server.server_port)
+        end = command.index('--')
+        command[end:end] = ['-c', 'model_provider="probe"', '-c',
+                            'model_providers.probe={name="Probe", wire_api="responses", base_url="' + endpoint + '"}']
+        threading.Thread(target=server.handle_request, daemon=True).start()
+        result = subprocess.run(command, input='fixture', text=True, capture_output=True, timeout=10)
+        assert hasattr(server, 'request_body'), (stage, result.stderr, result.stdout[-1000:])
+        body = server.request_body
+        # Codex can move instructions to a developer message and strip the final newline.
+        delivered = [body.get('instructions', '')]
+        delivered.extend(part['text'] for row in body['input'] if row.get('role') == 'developer'
+                         for part in row.get('content', []) if part.get('type') == 'input_text')
+        assert expected in delivered or expected.removesuffix('\n') in delivered, stage
+
 agent = sys.argv[1]
 other = 'grok' if agent == 'codex' else 'codex'
 provider = pathlib.Path('/opt/workbench/agents') / agent
@@ -45,17 +72,43 @@ assert shutil.which(agent) and shutil.which(other) is None
 assert os.environ[agent.upper() + '_HOME'] == '/home/agent/.' + agent
 assert not any(key.startswith(other.upper() + '_') for key in os.environ)
 assert other not in os.environ['PATH']
-with Runtime(agent):
+compiled = pathlib.Path('/opt/workbench/compiled')
+stages = ('prompt', 'plan', 'refine', 'revise', 'review', 'write')
+reported = json.load(sys.stdin)
+assert set(reported) == set(stages)
+assert set(compiled.iterdir()) == {compiled / (stage + '.txt') for stage in stages}
+assert not (compiled.parent / 'skills').exists() and not list(compiled.parent.rglob('direct.txt'))
+# Keep the offline probe independent of login state, even during a live test.
+with tempfile.TemporaryDirectory() as empty, Runtime(agent, auth=pathlib.Path(empty)):
     assert os.getuid() == 1000
     assert not pathlib.Path('/var/run/docker.sock').exists()
-    for path in ('/inputs/pixel.webp', '/skill/SKILL.md', '/work/forbidden', '/etc/forbidden', '/opt/workbench/instructions.txt',
-                 str(provider / 'config.toml'), str(policy)):
+    for path in ('/inputs/pixel.webp', '/skill/SKILL.md', '/work/forbidden', '/etc/forbidden',
+                 str(provider / 'config.toml'), str(policy), *map(str, compiled.iterdir())):
         try:
             with open(path, 'ab') as output: output.write(b'forbidden')
         except OSError:
             pass
         else:
             raise AssertionError('writable protected mount: ' + path)
+    adapter = adapter_for(agent)
+    model = 'fixture'
+    if agent == 'codex':
+        catalog = subprocess.check_output(['codex', 'debug', 'models', '--bundled'], timeout=10)
+        (pathlib.Path(os.environ['CODEX_HOME']) / 'models_cache.json').write_bytes(catalog)
+        model = json.loads(catalog)['models'][0]['slug']
+    for stage in stages:
+        path = compiled_path(stage)
+        assert path == compiled / (stage + '.txt') and not path.is_symlink()
+        raw = path.read_bytes()
+        assert raw.strip() and reported[stage] == {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}, stage
+        command = adapter.command(model, '', 'fixture', [], path)
+        if agent == 'codex':
+            check_codex(command, stage, raw.decode())
+        else:
+            assert command[command.index('--system-prompt-override') + 1].encode() == raw, stage
+            pathlib.Path(command[command.index('--prompt-file') + 1]).unlink()
+    print('PASS: six read-only stage prompts match image metadata and ' +
+          ('Codex generation requests' if agent == 'codex' else 'Grok system overrides'))
     requests = [
         {'id':1,'method':'initialize'},
         {'id':2,'method':'tools/list'},
@@ -265,8 +318,8 @@ def main():
                     time.monotonic() + 1800,
                     threading.Event(),
                 )
-                agents.require_current_image(agent)
-                details = agents.invoke(agent, "check", timeout=90)
+                image_id = agents.require_current_image(agent)
+                details = agents.invoke(agent, "check", timeout=90, image=image_id)
                 assert details["policy_ready"] and details["policy_revision"] == POLICY_REVISION
                 print(json.dumps(details), flush=True)
                 inputs = fixture(directory / (agent + "-probe"), "temporary fixture", images=True)
@@ -278,12 +331,8 @@ def main():
                     "--mount",
                     "type=bind,src=" + str(skill) + ",dst=/skill,readonly",
                 ]
-                print(
-                    agents.command(
-                        [*agents.run_args(agent, name), *mounts, "--entrypoint", "python", agents.image(agent), "-c", PROBE, agent],
-                        timeout=90,
-                    )
-                )
+                probe = [*agents.run_args(agent, name), *mounts, "--network", "none", "--entrypoint", "python"]
+                print(agents.command([*probe, image_id, "-c", PROBE, agent], timeout=90, data=json.dumps(details["instructions"])))
                 with Image.open(inputs / "pixel.webp") as prepared, Image.open(io.BytesIO(base64.b64decode(PNG))) as original:
                     assert prepared.tobytes() == original.tobytes()
                 if not args.live:
@@ -322,7 +371,7 @@ def main():
                             agent,
                             job,
                             skill if media else ASSETS / "skills" / "writing" / "no-ref",
-                            {"model": chosen, "effort": effort},
+                            {"model": chosen, "effort": effort, "image_id": image_id},
                             threading.Event(),
                             time.monotonic() + 300,
                         )
@@ -334,7 +383,7 @@ def main():
                         assert ("detailed_description:" if media else "integrated_multimodal_description:") in finalized_markdown(output)
                     assert before == {p.name: p.read_bytes() for p in job.iterdir()}
                     print("PASS " + agent + " " + case, flush=True)
-            print("PASS: selected Docker and live regression scenarios", flush=True)
+            print("PASS: Docker and live regression scenarios" if args.live else "PASS: offline Docker checks", flush=True)
         finally:
             agents.close()
             for agent in providers:

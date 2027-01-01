@@ -121,7 +121,7 @@ class FixtureServer:
             "installed": True,
             "authenticated": True,
             "policy_ready": True,
-            "policy_revision": 8,
+            "policy_revision": 9,
             "ready": self.available,
             "version": "fixture",
             "models": [{"id": "fixture", "name": "Fixture model", "efforts": ["medium"]}],

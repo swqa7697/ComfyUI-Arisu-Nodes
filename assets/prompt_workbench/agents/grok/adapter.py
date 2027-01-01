@@ -12,6 +12,7 @@ from contract import INPUTS, POLICY_REVISION, contained_file, read_text
 from events import EventValidationError, ProviderResultError, failure_reason
 from gate import ToolDenied, check_call
 from process import rpc, run
+from prompts import INSTRUCTION_LIMIT
 
 from agents.grok.hook import normalize
 
@@ -181,7 +182,9 @@ def write_prompt(path: Path, prompt: str, assets: List[Dict[str, Any]]):
         raise
 
 
-def command(model: str, effort: str, prompt: str, assets: List[Dict[str, Any]], context_window: Optional[int] = None) -> List[str]:
+def command(
+    model: str, effort: str, prompt: str, assets: List[Dict[str, Any]], instructions: Path, context_window: Optional[int] = None
+) -> List[str]:
     if context_window is not None:
         if not _valid_window(context_window):
             raise ValueError("invalid Grok context window")
@@ -211,7 +214,7 @@ def command(model: str, effort: str, prompt: str, assets: List[Dict[str, Any]], 
         "--tools",
         "search_tool,use_tool",
         "--system-prompt-override",
-        read_text(Path("/opt/workbench/instructions.txt")),
+        read_text(instructions, INSTRUCTION_LIMIT),
     ]
     if effort:
         arguments += ["--effort", effort]

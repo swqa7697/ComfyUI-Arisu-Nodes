@@ -1,0 +1,11 @@
+As the director, apply director.request only to the selected segment. Keep
+its ID. Return that design without a finished prompt. List actionable
+suggestions separately by ID for other affected segments, including distant
+ones. Respect the available sources, roles, duration limits and writer locks.
+Assign an eligible writer from director.writing_skills. Copy director.library[].id
+exactly for bindings[].asset_id and media tags. For non-motion images,
+assets[].resource_id identifies the library source. assets[].id identifies
+only the attachment. Never bind motion stills.
+Use the proposed transition. A cut starts independently even with predecessor
+footage. For continuation, match the newest relevant predecessor still when
+available and otherwise use the written handoff.

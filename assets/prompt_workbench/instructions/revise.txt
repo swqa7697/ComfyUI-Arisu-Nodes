@@ -1,0 +1,16 @@
+As the director, read the whole film and plan the changes in director.request.
+If director.suggestions is nonempty, limit this follow-up to those approved
+edits. Retain applicable prior_rules. Return shared rules and one instruction
+per director.targets entry in film order. Link each requirement to all
+applicable target IDs in nonempty coverage. Cover every target, including
+details to preserve. Report conflicts with fixed choices or use [] if none.
+Keep order, durations, transitions, bindings and writers fixed. In prompts
+mode keep all direction fixed. Include film_changes with the new outline,
+continuity and story coverage only in direction mode with every segment
+targeted. Suggest changes only outside director.targets. Use [] for
+suggestions on full-film revisions. Omit finished prompts.
+Use director.selections to map each target's original library IDs to the
+prepared media for its crops, clips and soundtrack choices. Use the original
+IDs in instructions. Each transition determines the opening. A cut starts
+independently even with predecessor footage. For continuation, match the
+newest relevant predecessor still or use the written handoff if unavailable.

@@ -23,12 +23,12 @@ from PIL import Image
 
 from src.arisu_nodes.common.media import revision_for
 from src.arisu_nodes.common.paths import CONFIG_NAME, CONFIG_TEMPLATE, read_configuration
-from src.arisu_nodes.minimax_h3 import agent_api, workbench_routes
+from src.arisu_nodes.minimax_h3 import agent_api, agent_instructions, workbench_routes
 from src.arisu_nodes.minimax_h3.agent_backends import GenerationResult
 from src.arisu_nodes.minimax_h3.agent_docker import ASSETS, IMAGE_SOURCE_LABEL, POLICY_REVISION, image_source_digest
 from src.arisu_nodes.minimax_h3.workbench import Workbench
 from tests.support.media import make_audio, make_av, make_video
-from tests.support.workbench import h3_prompt
+from tests.support.workbench import cli_image, h3_prompt
 
 pytestmark = pytest.mark.comfyui
 
@@ -36,7 +36,8 @@ pytestmark = pytest.mark.comfyui
 def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     owner = Workbench(tmp_path / "user", tmp_path / "cache")
     real_status = owner.agents.status
-    status = {"docker": True, "agents": {"codex": {"ready": True, "selection": {"model": "test", "effort": "medium"}}}}
+    image = cli_image(tmp_path, monkeypatch)
+    status = {"docker": True, "agents": {"codex": {**image, "ready": True, "selection": {"model": "test", "effort": "medium"}}}}
     monkeypatch.setattr(owner.agents, "status", lambda *args: status)
     queued = []
     server = SimpleNamespace(routes=web.RouteTableDef(), number=0, prompt_queue=SimpleNamespace(put=queued.append), app=None)
@@ -95,10 +96,11 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             }
             entered, finish = threading.Event(), threading.Event()
 
-            def inspect_agent(*args: Any) -> Dict[str, Any]:
+            def inspect_agent(*args: Any, **kwargs: Any) -> Dict[str, Any]:
                 entered.set()
                 assert finish.wait(5)
                 return {
+                    "instructions": image["instructions"],
                     "authenticated": True,
                     "policy_ready": True,
                     "policy_revision": POLICY_REVISION,
@@ -112,7 +114,11 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 local.setattr(
                     owner.agents,
                     "command",
-                    lambda args, **kwargs: json.dumps([{"Config": {"Labels": labels}}]) if args[:2] == ["image", "inspect"] else "linux",
+                    lambda args, **kwargs: (
+                        json.dumps([{"Id": image["image_id"], "Config": {"Labels": labels}}])
+                        if args[:2] == ["image", "inspect"]
+                        else "linux"
+                    ),
                 )
                 local.setattr(owner.agents, "owned", lambda kind, name: name in (owner.agents.image("codex"), owner.agents.volume("codex")))
                 # A previously installed image has the current policy but no fingerprint.
@@ -148,7 +154,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     finish.set()
                     await probe
                     response = await request
-            monkeypatch.setattr(owner.agents, "require_current_image", lambda agent: None)
+            monkeypatch.setattr(owner.agents, "require_current_image", lambda agent: image["image_id"])
             assert response.status == 202
             identifier = (await response.json())["id"]
             assert not queued and (await response.json())["prompt_id"] is None
@@ -165,7 +171,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 local.setattr(owner.agents, "command", lambda *args, **kwargs: "linux")
                 local.setattr(owner.agents, "owned", lambda *args: True)
                 catalogue = {"authenticated": True, "policy_ready": True, "policy_revision": POLICY_REVISION, "models": [model]}
-                local.setattr(owner.agents, "invoke", lambda *args: catalogue)
+                local.setattr(owner.agents, "invoke", lambda *args, **kwargs: {**catalogue, "instructions": image["instructions"]})
                 legacy = real_status(refresh=True)["agents"]["grok"]["selection"]
                 assert legacy == {"model": "test", "effort": "medium"}
                 configure = {"agent": "grok", "action": "configure", **legacy}
@@ -516,6 +522,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                         status["agents"],
                         agent,
                         {
+                            **image,
                             "ready": True,
                             "selection": {"model": "test", "effort": "medium"},
                             "models": [{"id": "test", "efforts": ["medium"]}, {"id": model_id, "efforts": [effort]}],
@@ -630,7 +637,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             with monkeypatch.context() as local:
                 local.setattr(owner, "execute", real_execute)
                 local.setattr(workbench_routes, "image_roots", lambda *args: {"input": str(root), "output": str(output)})
-                await _direct_profiles(client, owner, local, root)
+                await _direct_profiles(client, owner, local, root, image)
             # Real operations still refuse concurrent generation immediately.
             owner.agents.guard.acquire()
             try:
@@ -713,7 +720,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
     asyncio.run(scenario())
 
 
-async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.MonkeyPatch, root: Path):
+async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.MonkeyPatch, root: Path, cli_info: Dict[str, Any]):
     """Exercise two saved connections through the HTTP boundary without a real provider."""
     patch.setattr(owner.agents, "status", lambda: {"docker": False, "agents": {}})
     patch.setattr(owner.agents, "require_current_image", lambda *args: pytest.fail("Docker admission on direct job"))
@@ -807,6 +814,11 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                     assert context["retry_feedback"] and "missing" not in context["retry_feedback"]
             if stage in ("plan", "refine"):
                 assert data["response_format"]["type"] == ("json_schema" if streaming else "json_object")
+                schema = json.loads(data["messages"][0]["content"].splitlines()[-1])
+                if streaming:
+                    assert data["response_format"]["json_schema"] == {"name": stage, "strict": True, "schema": schema}
+                if stage == "plan":
+                    assert schema["properties"]["coverage"]["type"] == ("array" if streaming else "object")
         if stage in roles:
             assert (data["model"], data["reasoning_effort"]) == roles[stage]
         elif streaming:
@@ -1227,6 +1239,20 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
         roles.clear()
         received.clear()
 
+        # A writer may receive new predecessor text, but never new instructions on an old approval.
+        with patch.context() as changed:
+            package = root / "package"
+            parts = shutil.copytree(ASSETS / "instructions", package / "instructions")
+            changed.setattr(agent_instructions, "ASSETS", package)
+            path = await start(first, "refine")
+            await approve(path, await poll(path, "awaiting_approval"))
+            proposal = await poll(path, "awaiting_revised_approval")
+            (parts / "write.txt").write_text("Changed after the preview.")
+            await approve(path, proposal)
+            failed = await poll(path, "failed")
+            assert not failed["draft"] and received == ["refine"]
+            received.clear()
+
         # A change of destination needs writer approval in both directions.
         def cli(_agent: str, directory: Path, *_args: Any) -> str:
             task = json.loads((directory / "context.json").read_text())["director"]["task"]
@@ -1236,9 +1262,9 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             return "```text\n" + h3_prompt("Close <Picture:box>.") + "\n```"
 
         with patch.context() as mixed:
-            provider = {"ready": True, "selection": {"model": "test", "effort": "low"}}
+            provider = {**cli_info, "ready": True, "selection": {"model": "test", "effort": "low"}}
             mixed.setattr(owner.agents, "status", lambda: {"docker": True, "agents": {"codex": provider}})
-            mixed.setattr(owner.agents, "require_current_image", lambda _agent: None)
+            mixed.setattr(owner.agents, "require_current_image", lambda _agent: cli_info["image_id"])
             mixed.setattr(owner.agents, "generate", cli)
             for director, writer in ((None, binding(saved)), (first, {"agent": "codex"})):
                 path = await start(director, "refine", writer=writer)
@@ -1254,7 +1280,7 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                 received.clear()
 
         with patch.context() as voices:
-            await _voice_jobs(owner, voices, root, token, client, post, poll)
+            await _voice_jobs(owner, voices, root, token, client, post, poll, cli_info)
 
         # Review expiry and a replaced file both block an unused approval and thumbnail.
         path = await start(saved)
@@ -1299,7 +1325,9 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
         assert "grok" in read_configuration(owner.directory)["workbench"] and not owner.profiles.public({"models": []})
 
 
-async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, token: str, client: TestClient, post: Any, poll: Any):
+async def _voice_jobs(
+    owner: Workbench, patch: pytest.MonkeyPatch, root: Path, token: str, client: TestClient, post: Any, poll: Any, cli_info: Dict[str, Any]
+):
     """Analyze independently, then compare saved results in actual direct and MCP deliveries."""
     providers = ("api", "native", "codex", "grok")
     generation = {
@@ -1340,7 +1368,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
             "options": options,
             "model": identifier,
             "capabilities": limits,
-            "generation": generation,
+            "generation": {**generation, "structured_output": "fenced_json"},
         }
 
     uploads, calls = [], []
@@ -1378,7 +1406,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         else:
             return "```text\n" + h3_prompt("Whisper: 快跑！" if "revision_plan" in direction else "快跑！") + "\n```"
         raw = json.dumps(result)
-        return "```json\n" + raw + "\n```" if provider in ("codex", "grok") else raw
+        return "```json\n" + raw + "\n```" if provider != "api" else raw
 
     def cli(provider: str, directory: Path, *_args: Any) -> str:
         payload = importlib.import_module("mcp_server").call("get_context", {}, directory)
@@ -1643,9 +1671,9 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
     # Make writing backends available only after the standalone job has completed.
     patch.setattr(owner.profiles, "native", SimpleNamespace(resolve=local, generate=native))
     patch.setattr(owner.agents, "generate", cli)
-    patch.setattr(owner.agents, "require_current_image", lambda provider: None)
+    patch.setattr(owner.agents, "require_current_image", lambda provider: cli_info["image_id"])
     available = {
-        key: {"ready": True, "selection": {"model": key, "effort": "low"}, "models": [{"id": key}, {"id": key + "-second"}]}
+        key: {**cli_info, "ready": True, "selection": {"model": key, "effort": "low"}, "models": [{"id": key}, {"id": key + "-second"}]}
         for key in providers[2:]
     }
     patch.setattr(owner.agents, "status", lambda: {"docker": True, "agents": available})
@@ -1845,6 +1873,7 @@ async def _voice_jobs(owner: Workbench, patch: pytest.MonkeyPatch, root: Path, t
         assert [(name, stage) for name, stage, _ in calls[3:]] == [(director, "review")] * 2
         assert all(context["director"]["suggestion_targets"] == ["shot0", "shot2"] for _, _, context in calls[3:])
         reviewed = calls[-1][2]
+        assert reviewed == {**calls[-2][2], "retry_feedback": reviewed["retry_feedback"]}
         assert reviewed["references"] == calls[0][2]["references"]
         assert [row["prompt"] for row in reviewed["director"]["segments"]] == [h3_prompt("快跑！"), h3_prompt("Whisper: 快跑！")] * 2
         assert json.loads(result["draft"])["review"]["checks"][0]["segment_ids"] == whisper["segment_ids"]

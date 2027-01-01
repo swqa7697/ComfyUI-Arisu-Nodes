@@ -140,6 +140,10 @@ def register_routes(server: Any, owner: Workbench):
     @routes.get("/arisu/workbench/status")
     async def status(request: web.Request) -> web.Response:
         value = dict(await asyncio.to_thread(owner.agents.status))
+        value["agents"] = {
+            agent: {k: v for k, v in info.items() if k not in ("image_id", "instructions")}
+            for agent, info in value.get("agents", {}).items()
+        }
         value["native"] = await asyncio.to_thread(agent_native.catalog)
         value["profiles"] = await asyncio.to_thread(owner.profiles.public, value["native"])
         skills = await asyncio.to_thread(skill_catalog, owner.directory)
