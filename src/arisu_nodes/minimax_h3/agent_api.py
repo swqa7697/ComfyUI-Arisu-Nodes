@@ -17,6 +17,7 @@ from PIL import Image
 
 from .agent_activity import ApiActivity
 from .agent_backends import GenerationRequest, GenerationResult
+from .agent_budget import InputBudgetExceeded
 from .core import h3_json
 from .proxy_worker import LimitedOutput
 from .workbench_images import IMAGE_LIMIT
@@ -84,13 +85,13 @@ def payload(profile: Dict[str, Any], request: GenerationRequest) -> bytes:
                 staged.save(LimitedOutput(stream, min(IMAGE_LIMIT, max(0, remaining))), format="PNG")
             image = stream.getvalue()
         if 4 * ((len(image) + 2) // 3) > remaining:
-            raise ValueError("The encoded request exceeds the profile byte limit. Reduce visual samples or change profiles.")
+            raise InputBudgetExceeded("The encoded request exceeds the profile byte limit. Reduce visual samples or change profiles.")
         url = "data:" + mime + ";base64," + base64.b64encode(image).decode("ascii")
         block = {"type": "image_url", "image_url": {"url": url}}
         content.append(block)
         remaining -= 1 + len(_encode(block))
     if remaining < 0:
-        raise ValueError("The encoded request exceeds the profile byte limit.")
+        raise InputBudgetExceeded("The encoded request exceeds the profile byte limit.")
     return _encode(data)
 
 

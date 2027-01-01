@@ -154,9 +154,57 @@ class FixtureServer:
         if "director" not in request:
             return DRAFT
         doc = json.loads(request["prompt"][request["node_id"]]["inputs"]["film_json"])
-        if request["director"]["task"] == "refine":
+        task = request["director"]
+        suggestion = {
+            "segment_id": "launch",
+            "category": "camera",
+            "priority": "recommended",
+            "reason": "The next shot begins with a still camera.",
+            "instruction": "Stop the pan as the boat leaves the bank.",
+            "preserve": ["Keep the launch in close-up."],
+        }
+        if task["task"] == "refine":
             segment = next(s for s in doc["segments"] if s["id"] == doc["selected"])
-            return json.dumps({"version": 1, "segment": {**segment, "prompt": "The camera settles on the paper boat."}, "suggestions": []})
+            return json.dumps(
+                {
+                    "version": 1,
+                    "segment": {**segment, "prompt": "The camera settles on the paper boat."},
+                    "suggestions": [suggestion] if doc["selected"] == "follow" else [],
+                }
+            )
+        if task["task"] == "revise":
+            directions = []
+            changes = []
+            for segment in doc["segments"]:
+                if segment["id"] not in task["targets"]:
+                    continue
+                instruction = task["suggestions"][0]["instruction"] if task.get("suggestions") else "Slow the pan."
+                revised = {**segment, "prompt": segment["prompt"] + " " + instruction}
+                direction = {"id": segment["id"], "instruction": instruction}
+                if task["mode"] == "direction":
+                    revised["closing"] = "Still camera above the pond"
+                    direction.update({k: revised[k] for k in ("intent", "opening", "closing")})
+                changes.append(revised)
+                directions.append(direction)
+            coverage = {"requirement": "Gentle camera movement", "segment_ids": task["targets"]}
+            plan = {
+                "global_rules": "Keep the camera near the water.",
+                "preserve": "Keep the morning light.",
+                "continuity": "Soft morning light. Steady camera.",
+                "coverage": [coverage],
+                "boundaries": "Finish the pan before the next shot.",
+                "conflicts": [],
+                "segments": directions,
+            }
+            check = {**coverage, "status": "pass", "detail": "The pan ends smoothly."}
+            review = {"checks": [check], "corrections": []} if task["check"] else None
+            if review and len(changes) == 2:
+                check.update(status="warning", detail="The pan continues into the still shot.")
+                review["corrections"].append(suggestion)
+            result = {"version": 1, "changes": changes, "plan": plan, "suggestions": [], "review": review}
+            if task["mode"] == "direction" and len(changes) == len(doc["segments"]):
+                result["film_changes"] = {"outline": doc["outline"], "coverage": doc["coverage"], "continuity": plan["continuity"]}
+            return json.dumps(result)
         segments = [
             {
                 "id": key,

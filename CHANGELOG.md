@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Revise selected prompts or the entire film in Director Workbench with one request. Keep the shot structure, timing, assets and writing skills. Optionally update direction and check continuity across segments.
+- Follow Director suggestions for other segments and correct flagged prompts from **Review Draft**. Review and apply the combined changes in one undoable edit.
+
 ## [1.6.0] - 2026-12-30
 
 ### Added

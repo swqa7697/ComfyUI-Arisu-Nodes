@@ -18,7 +18,7 @@ from safetensors.torch import save_file
 
 from src.arisu_nodes.common.media import MediaRef, revision_for
 from src.arisu_nodes.minimax_h3 import agent_generation, director_generation, media, nodes, workbench, workbench_execution
-from src.arisu_nodes.minimax_h3.agent_budget import retained
+from src.arisu_nodes.minimax_h3.agent_budget import InputBudgetExceeded, retained
 from src.arisu_nodes.minimax_h3.agent_context import compile_request
 from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, preparation_graph, workbench_options
 from src.arisu_nodes.minimax_h3.director_task import DirectorTask
@@ -865,3 +865,162 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
     revision = json.loads(director_generation.generate(job, context, revise))
     assert revision["segment"]["id"] == "arrival" and revision["suggestions"] == ["Extend the wave."]
     assert job.director.document["segments"] == original["segments"]
+
+    # Two disjoint revisions use different selections of the same source. Neither may replace the intervening cut.
+    crop = {"left": 2, "top": 1, "width": 6, "height": 5}
+    fixed = {**original["segments"][1], "transition": "cut", "overlap_frames": 0}
+    end = {
+        **original["segments"][0],
+        "id": "return",
+        "prompt": "Look back.",
+        "bindings": [{"asset_id": "coat", "role": "image", "crop": crop}],
+    }
+    film = {**original, "selected": "wave", "segments": [original["segments"][0], fixed, end]}
+    make_video(Path(payload["roots"]["input"]) / "silent.mkv", seconds=2)
+    film["assets"] = [dict(a, path="silent.mkv", include_audio=True) if a["id"] == "pan" else a for a in original["assets"]]
+    graph = {"d": {"class_type": "ArisuMiniMaxH3DirectorWorkbench", "inputs": {"film_json": json.dumps(film)}}}
+    suggestions = [
+        {
+            "segment_id": "return",
+            "category": "wardrobe",
+            "priority": "required",
+            "reason": "Match arrival.",
+            "instruction": "Use blue.",
+            "preserve": ["Watch"],
+        }
+    ]
+    action = {
+        "task": "revise",
+        "request": "Blue coat",
+        "targets": ["return", "arrival"],
+        "mode": "direction",
+        "check": True,
+        "suggestions": suggestions,
+    }
+    for override in (
+        {"targets": []},
+        {"targets": ["return", "return"]},
+        {"targets": ["missing"]},
+        {"targets": ["arrival"]},
+        {"predecessors": {"wave": {}}},
+    ):
+        with pytest.raises(ValueError):
+            DirectorTask.capture({**action, **override}, graph, "d", skills)
+    task = DirectorTask.capture(action, graph, "d", skills)
+    job.director = task
+    job.resources = task.prepare_resources(job.roots)
+    job.directory = tmp_path / "batch"
+    job.directory.mkdir()
+    assets = stage(
+        {
+            **payload,
+            "directory": str(job.directory),
+            "max_bytes": 1000000,
+            "resources": [{"role": "reference", "item": item.__dict__} for item in job.resources.sources()],
+        }
+    )
+    context = job_context(job, assets, job.resources)
+    context["director"] = task.stage(job.directory / "skill", skills, 1024 * 1024, skill_catalog(user, directors=True))
+    targets = ["arrival", "return"]
+    entries = [{"id": key, "instruction": "Blue", "intent": "Cross", "opening": "Hold", "closing": "Turn"} for key in targets]
+    plan = {
+        "version": 1,
+        "segments": entries,
+        "global_rules": "Blue coat",
+        "continuity": "Noon",
+        "boundaries": "Match the cut",
+        "preserve": "Watch",
+        "coverage": [{"requirement": "Blue", "segment_ids": targets}],
+        "conflicts": [],
+        "suggestions": [],
+    }
+
+    def batch(phase: str, data: Dict[str, Any], accept: Callable[..., Any], **progress: Any) -> Any:
+        info = data["director"]
+        if phase == "revise":
+            assert info["targets"] == targets and info["segments"][1]["prompt"] == "Turn."
+            for invalid in (
+                {"segments": entries[:1]},
+                {"segments": [entries[0], entries[0]]},
+                {"segments": [entries[0], {**entries[1], "seconds": 5}]},
+                {"film_changes": {}},
+                {"suggestions": suggestions},
+                {"coverage": coverage},
+                {"coverage": [{"requirement": "Blue", "segment_ids": ["arrival"]}]},
+            ):
+                with pytest.raises(ValueError):
+                    accept(json.dumps({**plan, **invalid}), [])
+            return accept(json.dumps(plan), [])
+        if phase == "write":
+            if info["selected"] == "return":
+                assert info["original_prompt"] == "Look back." and info["previous"]["prompt"] == "Turn."
+                assert info["suggestions"] == suggestions
+                assert [(a["resource_id"], a["width"], a["height"]) for a in data["assets"]] == [("coat", 6, 5)]
+            else:
+                assert info["next_opening"] == "Look up" and data["assets"][-1]["width"] != 6
+                assert not info["suggestions"]
+                with pytest.raises(ValueError):
+                    accept("```text\n" + h3_prompt("<Audio:pan>") + "\n```", data["assets"])
+                return accept("```text\n" + h3_prompt("Blue <Picture 1>. <Audio 1>") + "\n```", data["assets"])
+            assert info["revision_plan"]["global_rules"] == "Blue coat" and info["request"] == "Blue coat"
+            return accept("```text\n" + h3_prompt("Blue <Picture 1>.") + "\n```", data["assets"])
+        assert phase == "review"
+        assert [s["prompt"] for s in info["segments"]] == [
+            h3_prompt("Blue <Picture:coat>. <Audio:bell>"),
+            "Turn.",
+            h3_prompt("Blue <Picture:coat>."),
+        ]
+        check = {"requirement": "Blue", "segment_ids": targets, "detail": "Both coats match.", "status": "pass"}
+        response = {"version": 1, "checks": [check], "corrections": [], "suggestions": []}
+        for invalid in ({"checks": [{**check, "segment_ids": ["arrival"]}]}, {"corrections": [{**suggestions[0], "segment_id": "wave"}]}):
+            with pytest.raises(ValueError):
+                accept(json.dumps({**response, **invalid}), [])
+        return accept(json.dumps(response), [])
+
+    revised = json.loads(director_generation.generate(job, context, batch))
+    assert [s["id"] for s in revised["changes"]] == targets and revised["review"]["checks"]
+    assert task.document["segments"] == film["segments"] and revised["changes"][1]["bindings"] == end["bindings"]
+
+    # Revise the entire sequence. Split an oversized review without dropping either side of the join.
+    graph["d"]["inputs"]["film_json"] = json.dumps(original)
+    complete = {**action, "targets": ["arrival", "wave"], "suggestions": []}
+    with pytest.raises(ValueError):
+        DirectorTask.capture(
+            {**complete, "predecessors": {"wave": {"segment": "arrival", "project": "", "take": "a" * 32, "video": "clip.mp4"}}},
+            graph,
+            "d",
+            skills,
+        )
+    task = DirectorTask.capture(complete, graph, "d", skills)
+    job.director = task
+    job.resources = task.prepare_resources(job.roots)
+    context = job_context(job, [a for a in assets if a["resource_id"] in task.originals], job.resources)
+    job.directory = tmp_path / "entire"
+    job.directory.mkdir()
+    context["director"] = task.stage(job.directory / "skill", skills, 1024 * 1024, skill_catalog(user, directors=True))
+
+    def entire(phase: str, data: Dict[str, Any], accept: Callable[..., Any], **progress: Any) -> Any:
+        info = data["director"]
+        if phase == "revise":
+            changes = {"outline": "Leave", "continuity": "Blue", "coverage": coverage}
+            result = {
+                **plan,
+                "film_changes": changes,
+                "segments": [entries[0], {**entries[1], "id": "wave"}],
+                "coverage": [{"requirement": "Blue", "segment_ids": complete["targets"]}],
+            }
+            return accept(json.dumps(result), [])
+        if phase == "write":
+            if info["selected"] == "wave":
+                assert info["previous"]["prompt"] == h3_prompt("Blue.") and not data["motion"]["present"]
+            return accept("```text\n" + h3_prompt("Blue.", references=info["selected"] == "arrival") + "\n```", data["assets"])
+        if not info["grouped"]:
+            raise InputBudgetExceeded("Comparison too large")
+        assert all(s["prompt"] for s in info["segments"])
+        assert len(info["original_prompts"]) == 1 and info["revision_plan"]["global_rules"] == "Blue coat"
+        check = {**info["revision_plan"]["coverage"][0], "status": "pass", "detail": "Matches"}
+        return accept(json.dumps({"version": 1, "checks": [check], "corrections": [], "suggestions": []}), [])
+
+    result = json.loads(director_generation.generate(job, context, entire))
+    assert [c["segment_ids"] for c in result["review"]["checks"]] == [["arrival"], ["wave"]]
+    assert result["film_changes"]["coverage"] == {"Goodbye": ["wave"]} and result["changes"][1]["skill_locked"]

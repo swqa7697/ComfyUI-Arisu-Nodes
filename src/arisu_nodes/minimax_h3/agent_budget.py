@@ -7,6 +7,10 @@ from decimal import Decimal
 from typing import Any, Dict, List, Tuple
 
 
+class InputBudgetExceeded(ValueError):
+    """An assignment cannot fit its input limits before dispatch."""
+
+
 def retained(assets: List[Dict[str, Any]], slots: int) -> List[Dict[str, Any]]:
     """Keep independent images, motion end and video endpoints before filling gaps."""
     if len(assets) <= slots:
@@ -26,7 +30,7 @@ def retained(assets: List[Dict[str, Any]], slots: int) -> List[Dict[str, Any]]:
         else:
             selected.add(indices[0])
     if len(selected) > slots:
-        raise ValueError(
+        raise InputBudgetExceeded(
             f"At least {len(selected)} images are required. This model allows {slots}. Choose a different model or adjust the sources."
         )
     if motion and len(selected) < slots:
@@ -55,7 +59,7 @@ def token_estimate(text_bytes: int, images: int, window: int, reserve: int) -> i
     # Approximate only. No model-specific tokenizer or patch geometry is assumed.
     estimate = (text_bytes + 2) // 3 + images * 1024 + 256
     if estimate + reserve > window:
-        raise ValueError(
+        raise InputBudgetExceeded(
             f"Estimated input ({estimate}) plus reserved output ({reserve}) exceeds the {window}-token window. Reduce samples or choose a larger context."
         )
     return estimate

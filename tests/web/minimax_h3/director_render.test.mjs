@@ -9,9 +9,11 @@ import {
   renderStatus,
   renderTake,
   revisionFootage,
+  revisionPredecessors,
   saverCandidates,
   takeLocation,
 } from '../../../web/js/minimax_h3/director_render.js';
+import { applyDraft } from '../../../web/js/minimax_h3/director_review.js';
 import { api, jsonResponse, resetApi } from '../support/api.mjs';
 import { app, resetApp } from '../support/app.mjs';
 import { makeGraph, makeNode } from '../support/litegraph.mjs';
@@ -187,6 +189,34 @@ test('Director renders through either saver into the default or project director
   assert.equal(second.predecessor, first.id);
   await refresh();
   assert.deepEqual([renderStatus(director, 'a', FILM), renderStatus(director, 'b', FILM)], ['Rendered', 'Rendered']);
+
+  // A pending or newly selected revision makes the saved tail unusable through the next cut.
+  const third = { ...FILM.segments[1], id: 'c', prompt: 'C' };
+  const sequence = { ...FILM, segments: [...FILM.segments, third] };
+  const tails = await revisionPredecessors(director, sequence, ['b', 'c']);
+  assert.deepEqual(Object.keys(tails), ['b']);
+  assert.equal(tails.b.take, first.id);
+  assert.deepEqual(await revisionPredecessors(director, sequence, ['a', 'c']), {});
+  assert.deepEqual(await revisionPredecessors(director, sequence, ['c'], [sequence.segments[0]]), {});
+
+  // Applying an out-of-date batch cannot overwrite a later edit, even on a fixed neighboring shot.
+  const draft = { changes: [sequence.segments[0], third].map((segment) => ({ ...segment, prompt: `${segment.prompt} at night` })) };
+  const revised = structuredClone(sequence);
+  revised.selected = 'b';
+  revised.segments[1].prompt = 'A manual change';
+  assert.throws(() => applyDraft(revised, draft, { before: sequence }));
+  assert.deepEqual(
+    revised.segments.map((s) => s.prompt),
+    ['A', 'A manual change', 'C'],
+  );
+  revised.segments[1].prompt = 'B';
+  applyDraft(revised, draft, { before: sequence });
+  assert.deepEqual(
+    revised.segments.map((s) => s.prompt),
+    ['A at night', 'B', 'C at night'],
+  );
+  assert.equal(revised.selected, 'b');
+  assert.equal(await revisionFootage(director, revised, 2), null);
 
   // Legacy receipts captured the tail cut but no hold mode. Only a continuation needs another render.
   const legacy = { properties: structuredClone(director.properties) };

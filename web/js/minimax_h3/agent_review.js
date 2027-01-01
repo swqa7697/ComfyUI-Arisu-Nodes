@@ -36,6 +36,8 @@ const stages = {
   plan: 'Film planning',
   write: 'Segment writing',
   refine: 'Planning a segment revision',
+  revise: 'Planning prompt revisions',
+  review: 'Checking film continuity',
 };
 const usesCLI = (backend) => backend === 'codex' || backend === 'grok';
 const text = (tag, textContent, className = '') => el(tag, { textContent, className });
@@ -174,6 +176,13 @@ function writingReview(run, job, dialog, time) {
     ),
     text('p', review.stage === 'plan' ? 'The director plans the film, then a separate writer drafts each segment.' : ''),
     text('p', review.stage === 'refine' ? 'The director revises the plan, then a writer drafts the selected segment.' : ''),
+    text('p', review.stage === 'revise' ? 'The director reads the full film. Review the selected writers before they start.' : ''),
+    text(
+      'p',
+      review.stage === 'review'
+        ? 'The director checks the proposed film for conflicts and suggests corrections. This step changes no prompts.'
+        : '',
+    ),
     time,
   ]);
   const disclosure = [

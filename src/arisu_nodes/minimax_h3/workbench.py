@@ -250,6 +250,8 @@ def job_context(job: Generation, assets: List[Dict[str, Any]], resources: Resour
         validate_masked_overlap(frames, overlap)
     delivered = (frames - overlap - CLIP_FRAME_STEP) / FPS if frames else None
     director_notes = {a["id"]: a.get("note", "") for a in job.director.document["assets"]} if job.director else {}
+    if job.director:
+        director_notes.update({alias: director_notes[source] for alias, source in job.director.originals.items()})
     references = []
     for item in resources.images + resources.videos + resources.audios:
         if item.muted:
@@ -603,14 +605,17 @@ class Workbench:
             media_key = hashlib.sha256(json.dumps([sources, PROCESSING], sort_keys=True).encode()).hexdigest()
             assets = self.restore_assets(job, media_key)
             predecessor = job.director.predecessor if job.director else None
-            if assets is None or predecessor:
+            predecessors = job.director.predecessors if job.director else {}
+            if assets is None or predecessor or predecessors:
                 # Account for both each pending GPU motion still and its cache link.
                 motion_reserve = 2 * MOTION_SAMPLE_LIMIT * IMAGE_LIMIT if job.queue_finished and not job.prepared.is_set() else 0
                 payload = {
                     "directory": str(job.directory),
                     "roots": job.roots,
                     "resources": sources if assets is None else [],
-                    "predecessor": asdict(predecessor) if predecessor else None,
+                    "predecessors": {key: asdict(item) for key, item in predecessors.items()}
+                    if predecessors
+                    else ({"": asdict(predecessor)} if predecessor else {}),
                     "max_bytes": max(0, CACHE_LIMIT - self.used_bytes() - motion_reserve),
                 }
                 process = subprocess.Popen(
@@ -636,8 +641,11 @@ class Workbench:
                         logger.warning("Workbench media worker: %s", stderr[-4000:])
                     raise ValueError("selected media could not be prepared")
                 staged = json.loads(stdout)
-                if predecessor:
+                if predecessor or predecessors:
                     job.motion = [asset for asset in staged if asset["role"] == "motion"]
+                    active_tails = {asset["target"] for asset in job.motion}
+                    for key in set(predecessors) - active_tails:
+                        del predecessors[key]
                 if assets is None:
                     assets = [asset for asset in staged if asset["role"] != "motion"]
                     self.store_assets(job, media_key, assets)

@@ -126,13 +126,13 @@ def stage(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
                     raise ValueError("selected video has incomplete coverage")
         # Audio remains metadata/notes only, including video soundtracks.
         validate_workbench_source(roots, item)
-    if payload.get("predecessor"):
+    for target, predecessor in payload.get("predecessors", {}).items():
         # A disappearing or unreadable take still permits a film-plan revision.
         start = len(assets)
         try:
-            frames = read_director_tail(roots, MediaRef(**payload["predecessor"]))
+            frames = read_director_tail(roots, MediaRef(**predecessor))
             for index, (image, timestamp) in enumerate(frames):
-                picture(image, "motion", "motion", sequence_index=index, timestamp=timestamp)
+                picture(image, "motion", "motion", sequence_index=index, timestamp=timestamp, target=target)
         except MotionFootageError:
             for asset in assets[start:]:
                 (directory / asset["file"]).unlink()

@@ -536,6 +536,108 @@ def test_resource_studio():
             browser.close()
 
 
+def inspect_revisions(page: Page, server: FixtureServer, name: str, node_id: str):
+    """Follow a suggestion on a pending draft, then revise prompts without changing the render selection."""
+    panel = page.locator(".arisu-director")
+    open_review = panel.get_by_role("button", name="Review Draft")
+    review = page.get_by_role("dialog", name="Generation Results")
+
+    def film() -> Dict[str, Any]:
+        return json.loads(widget_value(page, node_id, "film_json"))
+
+    original = film()
+
+    def apply_and_undo() -> Dict[str, Any]:
+        assert film() == original
+        review.get_by_role("button", name="Apply to Workbench").click()
+        review.get_by_role("button", name="Close", exact=True).click()
+        applied = film()
+        page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.undo()")
+        assert film() == original
+        return applied
+
+    # The single revision has been undone. Its proposal can still guide a follow-up without first editing the film.
+    open_review.click()
+    suggestion = review.get_by_role("checkbox", name="Suggestion 1 for segment 1")
+    expect(suggestion).to_be_checked()
+    suggestion.press("Space")
+    expect(suggestion).not_to_be_checked()
+    suggestion.press("Space")
+    # A failed follow-up must leave the first proposal available for a retry.
+    follow = review.get_by_role("button", name="Revise selected (1)")
+    server.fail_generation = True
+    follow.click()
+    expect(panel.locator(".status")).to_contain_text("Simulated provider unavailable")
+    server.fail_generation = False
+    open_review.click()
+    with page.expect_response("**/arisu/workbench/generate"):
+        follow.click()
+    expect(panel.locator(".status")).to_contain_text("Output ready to apply")
+    follow_up = server.generation_requests[-1]
+    revised = json.loads(follow_up["prompt"][node_id]["inputs"]["film_json"])
+    assert revised["segments"][1]["prompt"] == "The camera settles on the paper boat."
+    assert follow_up["director"]["targets"] == ["launch"]
+    assert follow_up["director"]["suggestions"][0]["segment_id"] == "launch"
+    open_review.click()
+    review.get_by_text("Continuity review", exact=False).click()
+    expect(review.get_by_text("The pan ends smoothly.", exact=True)).to_be_visible()
+    review.get_by_text("1. Launch the paper boat", exact=False).click()
+    correction = follow_up["director"]["suggestions"][0]["instruction"]
+    expect(review.get_by_text(f"{DRAFT} {correction}", exact=True)).to_be_visible()
+    screenshot(page, name, "director-follow-up")
+    applied = apply_and_undo()
+    assert applied["segments"][1] == revised["segments"][1]
+    assert applied["segments"][0]["prompt"] == f"{DRAFT} {correction}"
+
+    launch = panel.get_by_role("button", name="Revise Prompts", exact=True)
+    launch.press("Enter")
+    dialog = page.get_by_role("dialog", name="Revise Prompts", exact=True)
+    scope = dialog.get_by_label("Scope", exact=True)
+    scope.select_option(label="Selected segments")
+    first = dialog.get_by_role("checkbox", name="Segment 1", exact=True)
+    second = dialog.get_by_role("checkbox", name="Segment 2", exact=True)
+    expect(second).to_be_checked()
+    dialog.get_by_role("button", name="Invert").click()
+    expect(first).to_be_checked()
+    expect(second).not_to_be_checked()
+    second.press("Space")
+    dialog.get_by_label("Revision mode", exact=True).select_option(label="Prompts only")
+    dialog.get_by_label("Revision request", exact=True).fill("Slow the pan across the pond.")
+    submit = dialog.get_by_role("button", name="Revise 2 segments", exact=True)
+    screenshot(page, name, "director-batch")
+    viewport = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 620})
+    contained(page, "dialog.arisu-director-dialog")
+    contained(page, ".arisu-director-dialog .dialog-body")
+    first.scroll_into_view_if_needed()
+    expect(submit).to_be_in_viewport()
+    screenshot(page, name, "director-mobile-batch")
+    page.set_viewport_size(viewport)
+    page.keyboard.press("Escape")
+    expect(launch).to_be_focused()
+    launch.click()
+    scope.select_option(label="Entire film")
+    with page.expect_response("**/arisu/workbench/generate"):
+        submit.click()
+    expect(panel.locator(".status")).to_contain_text("Output ready to apply")
+    task = server.generation_requests[-1]["director"]
+    assert task["targets"] == ["launch", "follow"] and task["mode"] == "prompts" and task["check"]
+    open_review.click()
+    # A correction targets only the flagged row, while the unflagged prompt remains part of the same draft.
+    with page.expect_response("**/arisu/workbench/generate"):
+        review.get_by_role("button", name="Fix selected (1)").click()
+    expect(panel.locator(".status")).to_contain_text("Output ready to apply")
+    assert server.generation_requests[-1]["director"]["targets"] == ["launch"]
+    open_review.click()
+    review.get_by_text("Previous draft review", exact=False).click()
+    expect(review.get_by_text("The pan continues into the still shot.", exact=True)).to_be_visible()
+    expect(review.get_by_role("button", name="Fix selected (1)")).to_have_count(0)
+    applied = apply_and_undo()
+    expected = [{**row, "prompt": row["prompt"] + " Slow the pan."} for row in original["segments"]]
+    expected[0]["prompt"] += " " + correction
+    assert applied == {**original, "segments": expected}
+
+
 def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     """Plan once, review the film, and undo a local revision in the real editor; return the Director node ID."""
     node_id = add_node(page, "ArisuMiniMaxH3DirectorWorkbench")
@@ -781,6 +883,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     screenshot(page, name, "director-compare")
     page.evaluate("window.comfyAPI.app.app.extensionManager.workflow.activeWorkflow.changeTracker.captureCanvasState()")
     review.get_by_role("button", name="Apply to Workbench", exact=True).click()
+    expect(review.get_by_role("button", name="Revise selected (1)")).to_be_enabled()
     review.get_by_role("button", name="Close", exact=True).click()
     after_revision = json.loads(widget_value(page, node_id, "film_json"))
     assert after_revision["segments"][0] == before_revision["segments"][0]
@@ -800,6 +903,7 @@ def inspect_director(page: Page, server: FixtureServer, name: str) -> str:
     expect(timeline.locator(".card-time")).to_have_text(["0 s – 5.88 s", "5.88 s – 10.83 s"])
     assert cards.nth(0).bounding_box()["x"] < cards.nth(1).bounding_box()["x"]
     screenshot(page, name, "director-segments")
+    inspect_revisions(page, server, name, node_id)
     page.evaluate("id => window.comfyAPI.app.app.graph.getNodeById(id).setSize([420, 640])", node_id)
     page.wait_for_function("document.querySelector('.arisu-director').clientWidth < 565")
     assert cards.nth(0).bounding_box()["y"] < cards.nth(1).bounding_box()["y"]

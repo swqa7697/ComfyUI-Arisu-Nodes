@@ -58,6 +58,10 @@ def _correction(stage: str, error: ValueError) -> str:
         return "Correct the media tags. Cite only assigned inputs, never image attachment IDs or unbound references."
     if "budget" in reason or "characters" in reason:
         return "Shorten the answer within the supplied limits and keep all required fields complete."
+    if stage == "revise":
+        return "Follow the revision schema and mode. Include each target ID exactly once, in film order. Suggest edits only outside the targets."
+    if stage == "review":
+        return "Check every revision requirement. Put fixes to targets in corrections and changes to other segments in suggestions. Use the schema."
     if stage in ("plan", "refine"):
         return "Check the complete design against the schema, IDs, timings, transitions, coverage, bindings and writer locks. Omit all prompts."
     return "Return exactly one text fence with the complete fields of the selected writer in order. Omit commentary and tool or reasoning records."
@@ -81,6 +85,7 @@ class GenerationJob:
         self.job = job
         self.backend = job.options["agent"]
         self.cross_backend = bool(job.writer and job.writer[0]["agent"] != self.backend)
+        self.director_role = (job.options, job.selection) if job.writer else None
         self.lock = threading.Condition()
         self.review: Optional[Dict[str, Any]] = None
         self.recompile: Optional[Callable[[], Delivery]] = None
@@ -182,7 +187,7 @@ class GenerationJob:
                 if job.motion_source:
                     with source_file(job.roots, job.motion_source):
                         pass
-                elif job.director and job.director.predecessor:
+                elif job.director:
                     job.director.check_predecessor(job.roots)
         except (OSError, ValueError, KeyError):
             label = f"Submitted asset {source}" if source and self.cli else "A submitted source"
@@ -193,7 +198,7 @@ class GenerationJob:
         """Check only the destinations reserved by the current operation."""
         job = self.job
         roles = [(job.options, job.selection)]
-        if job.phase != "write" and job.writer:
+        if job.phase not in ("write", "review") and job.writer:
             roles.append(job.writer)
         for options, selection in roles:
             agent = options["agent"]
@@ -500,7 +505,7 @@ class GenerationJob:
     def prepare_writers(self, contexts: List[Dict[str, Any]]):
         """Disclose the exact approved documents and retained images after outline selection."""
         # The validated outline is final. Keep the original job identity, deadline,
-        # cancellation and owner while switching all later calls to the frozen writer.
+        # cancellation and owner while switching to the frozen writer.
         with self.lock:
             if self.job.writer:
                 self.job.options, self.job.selection = self.job.writer
@@ -576,8 +581,14 @@ class GenerationJob:
     ) -> Any:
         """Retain accepted steps on the worker stack and retry only this step on approval."""
         job = self.job
-        job.phase = stage
-        self.index, self.count = segment_index, segment_count
+        with self.lock:
+            if stage == "review":
+                self.writer_clip = None
+                if self.director_role:
+                    job.options, job.selection = self.director_role
+                    self.backend = job.options["agent"]
+            job.phase = stage
+            self.index, self.count = segment_index, segment_count
 
         def compile_current() -> Delivery:
             return compile_request(job, stage, context, schema, cli=self.cli)
@@ -612,7 +623,7 @@ class GenerationJob:
                 if self.cli:
                     self.maximum = 1
                     job.state = "generating"
-                elif job.writer:
+                elif job.writer or stage == "revise":
                     self._wait(delivery, 1, "Review the director call. Writer requests will be reviewed separately.")
                 else:
                     self._wait(delivery, _expected(context) if stage == "plan" else 2 if stage == "refine" else 1)
@@ -622,14 +633,26 @@ class GenerationJob:
                     self.maximum = self.started + self.count
             elif not 1 <= self.index <= len(self.writers) or self.writers[self.index - 1] != delivery.scope():
                 raise ValueError("The segment material changed after review.")
+        elif stage == "review":
+            grouped = context["director"].get("grouped", False)
+            if self.cli and not self.cross_backend and not job.audio and not grouped:
+                self.maximum = self.started + 1
+            else:
+                reason = (
+                    "Full review exceeds the input limit. Review this group with its adjacent segments and shared rules."
+                    if grouped
+                    else "The Director will check the revised prompts in the full film for consistency."
+                )
+                self._wait(delivery, self.started + 1, reason)
         unit = "CLI task" if self.cli else "call"
+        limit = 1 + MAX_SEGMENTS + MAX_RETRIES + (len(job.director.targets) if stage == "review" else 0)
         while True:
             if self.started >= self.maximum:
                 self._wait(delivery, self.started + 1, f"The approved {unit} limit was reached. Review this additional {unit}.")
             self._current()
             with self.lock:
                 self._check()
-                if self.started >= min(self.maximum, 1 + MAX_SEGMENTS + MAX_RETRIES):
+                if self.started >= min(self.maximum, limit):
                     raise ValueError("Approved call limit reached.")
                 self._begin()
                 self.started += 1
@@ -706,6 +729,7 @@ class GenerationJob:
             self.review = None
             self.preview_cache.clear()
             self.recompile = self.revised = None
+            self.director_role = None
             if self.job.audio:
                 self.audio_usage = self.job.audio.public()
             self.writers.clear()

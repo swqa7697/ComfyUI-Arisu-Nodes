@@ -25,6 +25,13 @@ function preview(asset) {
   });
 }
 
+export function segmentThumbnail(doc, segment) {
+  for (const binding of segment.bindings) {
+    const asset = doc.assets.find((item) => item.id === binding.asset_id && !item.muted);
+    if (asset && asset.kind !== 'audio') return preview(boundMedia(asset, binding));
+  }
+}
+
 function task(ui) {
   ui.state.media?.abort();
   const controller = new AbortController();

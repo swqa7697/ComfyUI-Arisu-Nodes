@@ -13,6 +13,7 @@ import tempfile
 from typing import Any, Dict, Iterator, List, Tuple
 
 from contract import (
+    DIRECTOR_TASKS,
     MAX_TEXT,
     POLICY_REVISION,
     DirectorBudgetError,
@@ -40,6 +41,8 @@ TASKS = {
     "prompt": "Plan and write one standalone H3 clip. Return its complete prompt in one text fence.",
     "plan": "Design the film and assign a writer to each segment. Return only the design in one json fence using director.schema.",
     "refine": "Redesign only the selected segment. Return the design and suggestions in one json fence using director.schema.",
+    "revise": "Plan the requested changes to director.targets in film order. Return one json fence using director.schema.",
+    "review": "Check the revised film against the revision plan. Return one json fence using director.schema.",
     "write": "Write the assigned segment only. Use stable library tags. Return its complete H3 prompt in one text fence.",
 }
 EVENT_LIMIT = 1024 * 1024
@@ -99,6 +102,33 @@ def pipe_lines(process: subprocess.Popen, agent: str) -> Iterator[Tuple[str, byt
         selector.close()
 
 
+def _check_director_result(content: str, director: Dict[str, Any]):
+    """Separate director responses from writer prompts before host validation."""
+    try:
+        payload = json.loads(content)
+    except (ValueError, RecursionError):
+        raise DirectorResponseError("json") from None
+    if not isinstance(payload, dict):
+        raise DirectorResponseError("structure")
+    stage = director["task"]
+    if stage == "review":
+        if not isinstance(payload.get("checks"), list) or set(payload) != {"version", "checks", "corrections", "suggestions"}:
+            raise DirectorResponseError("structure")
+        return
+    segments = [payload.get("segment")] if stage == "refine" else payload.get("segments")
+    if not isinstance(segments, list) or not segments or not all(isinstance(s, dict) and "prompt" not in s for s in segments):
+        raise DirectorResponseError("structure")
+    if stage == "revise":
+        if [segment.get("id") for segment in segments] != director["targets"] or any("skill" in s for s in segments):
+            raise DirectorResponseError("structure")
+        return
+    writers = {row["id"] for row in director["writing_skills"]}
+    for segment in segments:
+        skill = segment.get("skill")
+        if not isinstance(skill, str) or skill not in writers:
+            raise DirectorResponseError("skill")
+
+
 def generate(agent: str, options: Dict[str, Any]):
     """Validate tools and final output while supervising the native CLI process."""
     model, effort = options.get("model"), options.get("effort", "")
@@ -118,7 +148,7 @@ def generate(agent: str, options: Dict[str, Any]):
     manifest = context()
     director = manifest.get("director")
     stage = director["task"] if director else "prompt"
-    design = stage in ("plan", "refine")
+    design = stage in DIRECTOR_TASKS
     prompt = (
         "Use Workbench MCP to read get_context and every guide_documents entry with read_skill. "
         + TASKS[stage]
@@ -219,21 +249,7 @@ def generate(agent: str, options: Dict[str, Any]):
                 raise DirectorResponseError("skill_unread")
             raise WorkbenchResponseError("skill_unread")
         if design:
-            # Only the host starts a writer, after validating every design decision.
-            try:
-                payload = json.loads(content)
-            except (ValueError, RecursionError):
-                raise DirectorResponseError("json") from None
-            if not isinstance(payload, dict):
-                raise DirectorResponseError("structure")
-            segments = payload.get("segments") if stage == "plan" else [payload.get("segment")]
-            if not isinstance(segments, list) or not segments or not all(isinstance(s, dict) and "prompt" not in s for s in segments):
-                raise DirectorResponseError("structure")
-            writers = {row["id"] for row in director["writing_skills"]}
-            for segment in segments:
-                skill = segment.get("skill")
-                if not isinstance(skill, str) or skill not in writers:
-                    raise DirectorResponseError("skill")
+            _check_director_result(content, director)
         label = "json" if design else "text"
         # Keep a trailing CR in the draft distinct from the closing line break.
         newline = "\r\n" if content.endswith("\r") else "\n"

@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -202,7 +202,10 @@ class VoiceReview:
             }
             self.rows[item.id] = row
             # Notes alone need no media probe when this reference has no result to match.
-            if not self.profile and item.id not in saved_sources:
+            source = job.director.originals.get(item.id, item.id) if job.director else item.id
+            if source != item.id:
+                row["original_id"] = source
+            if not self.profile and source not in saved_sources:
                 row.update(error="No saved analysis for this source. Using notes only.")
                 continue
             try:
@@ -213,10 +216,10 @@ class VoiceReview:
             except (OSError, ValueError):
                 raise ValueError("Cannot verify the audio selection. Reselect the source and clip.") from None
             key = (scope, item.root, item.path, item.revision, selection, "voice_profile", PROCESSING, settings, 1)
-            sample = Sample(item, selection, key)
+            sample = Sample(replace(item, id=source), selection, key)
             self.samples[item.id] = sample
             row["seconds"] = selection.duration
-            saved = self.saved.get((item.id, sample.sample_id))
+            saved = self.saved.get((source, sample.sample_id))
             if saved and sample.matches(saved["clip"]):
                 row.update(saved=True, **saved["result"])
                 if not self.reanalyze:
@@ -251,7 +254,7 @@ class VoiceReview:
             raise ValueError("No reviewed voice for this source.")
         return {
             "version": 1,
-            "id": identifier,
+            "id": row.get("original_id", identifier),
             "sample_id": self.samples[identifier].sample_id,
             "start": row["start"],
             "end": row["end"],
@@ -331,8 +334,9 @@ class VoiceReview:
             if ref["kind"] == "audio":
                 identifier = ref["id"]
                 item = bound.get(identifier)
-                row = self.rows.get(identifier)
-                sample = self.samples.get(identifier)
+                alias = job.director.selections.get(segment["id"], {}).get(identifier, identifier) if segment else identifier
+                row = self.rows.get(alias)
+                sample = self.samples.get(alias)
                 analysis = None
                 reason = "Notes only"
                 if sample and item:
@@ -346,6 +350,7 @@ class VoiceReview:
                     else:
                         reason = "Audio selection changed. Using notes only."
                 if analysis:
+                    analysis = {**analysis, "source_id": identifier}
                     ref = {**ref, "audio_analysis": analysis}
                     reason = ""
                 preview.append({"id": identifier, "note": ref["note"], "analysis": analysis, "reason": reason})
