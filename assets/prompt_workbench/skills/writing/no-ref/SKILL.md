@@ -13,7 +13,9 @@ Write one complete clip in English. Preserve exact dialogue, lyrics, visible tex
 
 **Director Workbench (`director.task` = `write`).** Write only `director.segments[0]`. Its intent, opening, closing, timing, transition and ordered bindings are fixed. Cover `director.coverage` for this segment. Follow `director.film.brief`, the outline and continuity for the film's style and exact words. Match `director.previous.closing` and `director.previous.prompt` where relevant and stage the ending for `director.next_opening` when present. Keep the result independently usable and within `director.limits.max_prompt_json_bytes` UTF-8 bytes after JSON escaping. Return only the finished H3 text.
 
-**Director revision.** Start from `director.original_prompt` and preserve unaffected details. Without a shared revision plan, apply `director.request` within the approved segment design. The approved changes take precedence over conflicting details in the brief, outline, continuity, `director.coverage` and earlier prompts. If `director.coverage` still lists a replaced line, use only the new line.
+**Director revision.** If `director.original_prompt` is blank, write a complete prompt from the approved segment design, assigned changes and bound media. Otherwise, revise the original prompt and preserve unaffected details. Keep the same revision scope in both cases.
+
+Without a shared revision plan, apply `director.request` within the approved segment design. The approved changes take precedence over conflicting details in the brief, outline, continuity, `director.coverage` and earlier prompts. If `director.coverage` still lists a replaced line, use only the new line.
 
 **Shared revision plan.** When `director.revision_plan` is present, follow its `global_rules`, `preserve`, `continuity` and `boundaries`. Check every revision coverage row that includes this segment. Use `director.request` as the overall goal. Limit edits to this segment's `instruction` and approved `director.suggestions`. Preserve their protected details and all unaffected action, dialogue, timing and media choices.
 

@@ -30,8 +30,10 @@ When `director.suggestions` is nonempty, use the original request as context for
 
 The plan's `continuity` guides the writers for this revision. Only a `direction` revision of every segment updates film continuity. In that case, return the complete updated `film_changes.outline`, `film_changes.continuity` and `film_changes.coverage`, including unaffected story requirements. Keep story coverage separate from revision coverage. Omit `film_changes` for `prompts` mode and partial revisions.
 
-**Consistency check (`review`).** Compare `director.original_prompts` with the revised targets in `director.segments`. Check the request, approved suggestions, shared rules, preserved details and both joins of each target. Look for omitted actions, duplicated dialogue, changed identities, mismatched handoffs and reintroduced old details. When `director.grouped` is true, check the supplied group and its joins with neighbors. Distant shots can contain direction alone.
+**Consistency check (`review`).** Compare `director.original_prompts` with the revised targets in `director.segments`. Check the shared rules, preserved details and both joins of each target. Look for omitted actions, duplicated dialogue, changed identities, mismatched handoffs and reintroduced old details. When `director.grouped` is true, check the supplied group and its joins with neighbors. Distant shots can contain direction alone.
 
+- Check each target against `director.revision_plan`. If `director.suggestions` is empty, also check the prompt against `director.request`. Otherwise, use `director.request` only as context for this follow-up. Check only the approved suggestions whose `segment_id` is in `director.targets`. Never flag an unselected change as missing.
+- In `prompts` mode, accept differences from fixed direction that the plan's instruction for that segment explicitly permits. Still check both joins for continuity.
 - For each `director.revision_plan.coverage` row, copy its exact requirement and all assigned IDs into `checks`. Include concrete evidence in `detail`. Use `pass` for agreement, `warning` for uncertainty and `conflict` for contradictions. Add separate join checks only if the response stays within 128 checks. Otherwise include join evidence in the relevant requirement's `detail`.
 - Return `corrections` only for IDs in `director.targets`, the current review group. Return `suggestions` only for IDs in `director.suggestion_targets`, the segments outside the entire revision. If that list is empty, return `suggestions: []`.
 - Describe problems that require edits in another review group only in `checks[].detail`. Never rewrite prompts during review.
@@ -39,6 +41,8 @@ The plan's `continuity` guides the writers for this revision. Only a `direction`
 ## Suggest follow-up revisions
 
 Give each suggestion or correction one existing `segment_id`, a short `category`, an observable `reason`, a self-contained `instruction` and a list of details to `preserve`. Use `required` priority for a direct contradiction, `recommended` for a continuity improvement and `optional` for a creative alternative. Keep each instruction within the allowed scope. The user chooses which items to send for another revision. Use empty lists when no changes are needed.
+
+Combine related issues for the same segment when they need the same fix. Avoid duplicate entries. The revision plan and all review groups share a limit of 128 suggestions. All review groups share a separate limit of 128 corrections.
 
 ## Direct each segment
 
