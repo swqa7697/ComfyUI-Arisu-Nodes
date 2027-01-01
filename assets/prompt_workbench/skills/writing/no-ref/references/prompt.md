@@ -1,5 +1,7 @@
 # Standalone clip planning
 
+Plan the clip yourself. Inspect the keyframes, references, chronological video stills and notes. Decide which details each source should preserve, transfer or suggest. Infer setting, blocking, motion and sound where the brief leaves room.
+
 Start from `requirements`, including exact words, actions, screen positions and shot order. Preserve `trigger_words`. Use `frame_count` at 24 fps or `duration_seconds` for the sampled length and `aspect_ratio` for the canvas. Use six seconds or 16:9 for a missing value.
 
 ## Inspect the supplied material

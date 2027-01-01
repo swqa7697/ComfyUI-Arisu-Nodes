@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -26,6 +27,14 @@ Example of the wrapping only. Replace the sample sentence with the full prompt f
 The camera slowly follows a paper boat as it drifts under a bridge.
 ```"""
 _TOOL = re.compile(r"\b(?:get_context|read_skill|MCP|shell|browse the web)\b", re.IGNORECASE)
+_BUNDLED_REFERENCES = {
+    "prompt": ("practical-tips", "prompt"),
+    "plan": ("design", "plan"),
+    "refine": ("design", "refine", "suggestions"),
+    "revise": ("revise", "suggestions"),
+    "review": ("review", "suggestions"),
+    "write": ("practical-tips", "director"),
+}
 _DOCUMENT_PATH = r"[\w./-]+\.(?:md|txt)"
 _REFERENCE = re.compile(
     r"""\[[^\[\]\r\n]*\]\((?P<link>[^()\r\n]*)\)"""
@@ -96,34 +105,41 @@ def _custom_references(root: Path, parent: Path, text: str) -> Iterator[str]:
             raise ValueError(f"Missing guide document '{relative}' in the selected guide.")
 
 
-def _documents(root: Path, key: str, stage: str, motion: bool) -> Dict[str, str]:
+def _documents(root: Path, key: str, stage: str, context: Dict[str, Any]) -> Dict[str, str]:
     """Select bundled guides or follow explicit text references inside a staged custom guide."""
     bundled = key.startswith("bundled:")
     pending = ["SKILL.md"]
-    if bundled and stage in ("prompt", "write"):
-        pending.append("references/practical-tips.md")
-        if motion:
+    if bundled:
+        pending.extend(f"references/{name}.md" for name in _BUNDLED_REFERENCES[stage])
+        # An empty original still has a revision scope. A planned overlap can lack footage.
+        if stage == "write" and "original_prompt" in context["director"]:
+            pending.append("references/revision.md")
+        if stage in ("prompt", "write") and context["motion"]["context_length"]:
             pending.append("references/motion-context.md")
-        if stage == "prompt":
-            pending.append("references/prompt.md")
     pending.reverse()
+    resolved_root = root.resolve()
+    checked_folders = {root}
     result = {}
     while pending:
         name = pending.pop()
         if name in result:
             continue
-        path = root / name
-        if (
-            len(result) >= 128
-            or path.is_symlink()
-            or not path.is_file()
-            or not path.resolve().is_relative_to(root.resolve())
-            or path.stat().st_size > 1024 * 1024
-            or ".." in Path(name).parts
-            or Path(name).is_absolute()
-        ):
-            raise ValueError("A required guide document is missing, unsafe or too large.")
-        text = path.read_text(encoding="utf-8")
+        relative = Path(name)
+        path = root / relative
+        try:
+            if len(result) >= 128 or ".." in relative.parts or relative.is_absolute():
+                raise ValueError
+            # The staged tree is immutable. Resolve each folder once and reject links at every leaf.
+            if path.parent not in checked_folders:
+                if not path.parent.resolve().is_relative_to(resolved_root):
+                    raise ValueError
+                checked_folders.add(path.parent)
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+                raise ValueError
+            text = path.read_text(encoding="utf-8")
+        except (OSError, RuntimeError, ValueError):
+            raise ValueError("A required guide document is missing, unsafe or too large.") from None
         if not text.strip() or "\x00" in text:
             raise ValueError("A required guide document is empty or invalid.")
         result[name] = text
@@ -228,7 +244,7 @@ def compile_request(job: Any, stage: str, context: Dict[str, Any], schema: Optio
     if stage == "write":
         key = context["director"]["segments"][0]["skill"]
         root = job.director.writer_folders[key]
-    selected = _documents(root, key, stage, bool(context["motion"]["context_length"]))
+    selected = _documents(root, key, stage, context)
     documents = {}
     guides = []
     warnings = []

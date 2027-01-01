@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Send only the system instructions for the current Workbench task to Codex, Grok, API profiles and local models. Select **Update CLI** for each installed CLI provider before generating.
+- Limit system instructions and required bundled guide documents to the current Workbench task for Codex, Grok, API profiles and local models. Select **Update CLI** for each installed CLI provider before generating.
 
 ## [1.6.0] - 2026-12-30
 

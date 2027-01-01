@@ -1,10 +1,8 @@
 # Masked continuation at 24 fps
 
-In Prompt, use a masked opening only when `motion.present` is true. In Director, use the assigned `transition`. A continuation may be planned before footage exists. A revision to a cut opens independently, even if predecessor stills are present.
-
 ## Match the previous ending
 
-For a continuation, follow the closing direction and unfinished action. Use `motion.previous_prompt` when supplied in Prompt, or `director.previous` in Director. Keep names, wardrobe, props in hand, framing, camera movement, screen direction and speed consistent. Leave completed actions and dialogue in the previous clip.
+Follow the supplied closing direction and unfinished action. Keep names, wardrobe, props in hand, framing, camera movement, screen direction and speed consistent. Leave completed actions and dialogue in the previous clip.
 
 For new speech, follow the current brief, segment direction, notes and eligible voice traits. Never restore omitted voice traits or sample delivery from the previous prompt.
 

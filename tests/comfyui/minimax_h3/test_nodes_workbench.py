@@ -813,12 +813,27 @@ def _check_instructions(job: Generation, context: Dict[str, Any], patch: pytest.
             assert (updated[agent, phase] != body) == (part in ("common", phase, protocol)), (part, agent, phase)
         path.write_bytes(saved)
 
+    def check_guides(selected: Generation, phase: str, data: Dict[str, Any], *references: str):
+        """Compare the CLI reading list with the documents delivered inline for this assignment."""
+        schema = None if phase in ("prompt", "write") else director_generation.response_schema(phase, "fenced_json", data["director"])
+        cli = replace(selected, options={**selected.options, "agent": "grok"}, selection=grok.selection)
+        mounted = compile_request(cli, phase, data, schema)
+        inline = compile_request(selected, phase, data, schema)
+        names = json.loads(mounted.request.text)["guide_documents"]
+        assert names == ["SKILL.md", *(f"references/{name}.md" for name in references)], phase
+        assert mounted.mount is not None
+        assert mounted.documents == inline.documents
+        assert [doc["text"] for doc in json.loads(inline.request.text)["guides"]] == [
+            (mounted.mount / name).read_text(encoding="utf-8") for name in names
+        ]
+
     # A change in the guide or in motion evidence must never select another task.
+    writers = {}
     for name in ("custom:chosen", "bundled:no-ref", "bundled:with-ref"):
         directory = job.directory
         if name.startswith("bundled:"):
             directory = base / name.removeprefix("bundled:")
-            shutil.copytree(workbench.ASSETS / "skills" / "writing" / directory.name, directory / "skill")
+            writers[name] = shutil.copytree(workbench.ASSETS / "skills" / "writing" / directory.name, directory / "skill")
             for image in job.directory.glob("*.webp"):
                 shutil.copyfile(image, directory / image.name)
         writer = replace(job, directory=directory, options={**job.options, "skill": name})
@@ -828,6 +843,43 @@ def _check_instructions(job: Generation, context: Dict[str, Any], patch: pytest.
             assert any(doc.endswith("motion-context.md") for doc in delivery.documents) == (
                 name.startswith("bundled:") and data["motion"]["present"]
             )
+        if name in writers:
+            check_guides(writer, "prompt", context, "practical-tips", "prompt", "motion-context")
+
+    directory = base / "sequence-director"
+    shutil.copytree(workbench.ASSETS / "skills" / "director" / directory.name, directory / "skill")
+    film = replace(
+        job,
+        directory=directory,
+        options={**job.options, "skill": "bundled:sequence-director"},
+        director=SimpleNamespace(writer_folders=writers),
+    )
+    empty = job_context(replace(job, motion=[]), [], ResourceBundle())
+    planning = {**empty, "workbench": "director", "director": {**direction, "task": "plan"}}
+    checking = {**planning, "director": {**direction, "task": "review"}}
+    check_guides(film, "review", checking, "review", "suggestions")
+    review_guide = directory / "skill" / "references" / "review.md"
+    review_guide.unlink()
+    with pytest.raises(ValueError, match="guide document"):
+        check_guides(film, "review", checking, "review", "suggestions")
+    review_guide.symlink_to("plan.md")
+    with pytest.raises(ValueError, match="guide document"):
+        check_guides(film, "review", checking, "review", "suggestions")
+    check_guides(film, "plan", planning, "design", "plan")
+    check_guides(film, "refine", {**planning, "director": {**direction, "task": "refine"}}, "design", "refine", "suggestions")
+    check_guides(film, "revise", {**planning, "director": {**direction, "task": "revise"}}, "revise", "suggestions")
+
+    for name in writers:
+        scope = {"task": "write", "segments": [{"skill": name}]}
+        clip = {**empty, "workbench": "director", "director": scope}
+        check_guides(film, "write", clip, "practical-tips", "director")
+        # A planned continuation can lack stills. A blank original still needs revision instructions.
+        clip["motion"] = {**empty["motion"], "context_length": 22}
+        check_guides(film, "write", clip, "practical-tips", "director", "motion-context")
+        scope["original_prompt"] = ""
+        check_guides(film, "write", clip, "practical-tips", "director", "revision", "motion-context")
+        scope.update(original_prompt="The train arrives.", revision_plan={})
+        check_guides(film, "write", {**clip, "motion": empty["motion"]}, "practical-tips", "director", "revision")
 
     review = {**context, "workbench": "director", "director": {**direction, "task": "review"}}
     for phase, data, invalid_schema in (
