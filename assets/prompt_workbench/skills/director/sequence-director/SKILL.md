@@ -1,6 +1,6 @@
 ---
 name: sequence-director
-description: Plan a MiniMax H3 film or revise one segment and assign its writer.
+description: Plan a MiniMax H3 film, revise one or more segments and check continuity across the film.
 ---
 
 # MiniMax H3 sequence director
@@ -16,9 +16,28 @@ Design the story and assign one writer to each segment. Workbench checks your de
 - `coverage` connects each distinct requirement to the IDs of all segments responsible for it. Use concise, unique requirements. Assign exact dialogue, readable text and trigger words to the intended segments. Keep the original language and punctuation.
 - `segments` contains one complete design per generation. A generation may contain several shots. Keep existing IDs for retained segments and preserve every locked segment. Give new segments unique IDs of 1–128 ASCII letters, digits, underscores or hyphens.
 
-**Revision (`refine`).** Return the complete replacement design for `director.selected` with its original ID. Apply `director.request`, including local exceptions to the brief. Preserve unaffected choices. Check the previous closing, next opening and both joins after any change to timing, bindings or transition. If a neighbor needs work, describe the proposed edit in `suggestions`. Use an empty list when none are needed. Leave every other segment unchanged.
+**Revision (`refine`).** Return the complete replacement design for `director.selected` with its original ID. Apply `director.request`, including local exceptions to the brief. Preserve unaffected choices. Check the previous closing, next opening and both joins after any change to timing, bindings or transition. Check distant consequences too, such as a costume that reappears or an earlier setup for a later line. Put proposed edits to other segments in `suggestions`. Leave those segments unchanged.
+
+**Batch revision (`revise`).** Read the whole film, all original prompts, `director.request` and the approved `director.suggestions`. Return a shared plan and one instruction for each ID in `director.targets`, in that order. Keep every other segment fixed. Use `director.prior_rules` to retain decisions from the preceding round. Give the current request priority over older creative choices. Apply each selected suggestion within that request. Preserve their protected details. Never change timing, order, transitions, overlaps, bindings, crops, clip selections or writers.
+
+1. In `global_rules`, specify how each requested change should appear across shots. In `preserve`, name the story beats, exact words and other details that must survive. Use `continuity` to track identities, screen direction, light, props and voices through the changes. Record deliberate exceptions and their locations.
+2. Give `coverage` one row per distinct change or preservation requirement. Link its exact `requirement` text to every applicable target in `segment_ids`. Cover every target. For example, a wardrobe change also applies to a reflection. A shot without the character can preserve its existing composition.
+3. Record both sides of the joins in `boundaries`, especially at gaps in the selection. If a fixed shot or bound asset prevents a consistent change, explain the conflict in `conflicts`. Keep the fixed choice and propose a separate edit when appropriate. Use an empty array for no conflicts.
+4. Give each target an `id` and a concrete `instruction`. In `prompts` mode keep all direction fixed. In `direction` mode also supply the complete revised `intent`, `opening` and `closing`. When the schema includes `film_changes`, return the full updated outline, continuity and story coverage, including unaffected requirements. Keep these separate from revision coverage.
+5. Use `director.selections[segment_id]` to match each bound asset to its prepared selection. The same source can have different crops, clips or soundtracks. Use original binding IDs in instructions. Writers receive the relevant tail stills only if the predecessor chain remains valid.
+
+**Consistency check (`review`).** Compare `director.original_prompts` with the revised targets in `director.segments`. Check the request, approved suggestions, shared rules, preserved details and both joins of each target. Look for omitted actions, duplicated dialogue, changed identities, mismatched handoffs and reintroduced old details. When `director.grouped` is true, check the supplied group and its neighbors. Distant shots can contain direction alone.
+
+- For each `director.revision_plan.coverage` row, copy its exact requirement and all assigned IDs into `checks`. Include concrete evidence in `detail`. Use `pass` for agreement, `warning` for uncertainty and `conflict` for contradictions. Add separate join checks when useful.
+- Return targeted `corrections` for defects in the current targets. Put edits to other affected segments in `suggestions`. Never rewrite prompts during review.
+
+## Suggest follow-up revisions
+
+Give each suggestion or correction one existing `segment_id`, a short `category`, an observable `reason`, a self-contained `instruction` and a list of details to `preserve`. Use `required` priority for a direct contradiction, `recommended` for a continuity improvement and `optional` for a creative alternative. Keep each instruction within the allowed scope. The user chooses which items to send for another revision. Use empty lists when no changes are needed.
 
 ## Direct each segment
+
+Use the following design and assignment steps for `plan` and `refine`. For `revise` and `review`, respect existing choices and use the timing and media rules to check consistency.
 
 1. Describe the visible action, camera movement, exact speech and timed sound cues in `intent`. Give each beat and reaction room to finish. Use `opening` and `closing` to specify the framing, positions, props, unfinished movements and sound at the visible boundaries. Each field must make sense to the assigned writer.
 2. Choose `seconds` within `director.film.min_seconds` and `director.film.max_seconds`. Equal bounds fix the duration. Use the optional `target_runtime` to pace the delivered film. A brief reveal may need less time than an exchange of glances. Allow the action to determine where to cut.
@@ -61,8 +80,8 @@ Plan the new lines and delivery for the action. Use supplied `observed_delivery`
 
 Verify coverage, unique IDs, adjacent states, timing and writer eligibility. Follow the host's schema for this task. Omit `prompt`, `uid` and `skill_locked`.
 
-- For each segment, supply nonblank `intent`, `opening`, `closing` and `skill_reason` fields of at most 4,096 characters each. Explain the choice even when the user selected the writer.
+- For each segment in `plan` or `refine`, supply nonblank `intent`, `opening`, `closing` and `skill_reason` fields of at most 4,096 characters each. Explain the choice even when the user selected the writer.
 - For `plan`, supply nonblank `outline` and `continuity` fields of at most 32,768 characters each. Include 1 to `director.limits.max_segments` segments. Limit `coverage` to 128 distinct, nonblank requirements of at most 1,024 characters each. List at least one segment ID per requirement. Use only IDs from the plan and omit duplicates within each list.
-- For `refine`, limit `suggestions` to 16 entries. Each entry must contain nonblank text of at most 4,096 characters.
+- For revision and review, keep each list within 128 entries. Use at most 128 characters for a category, 4,096 for a reason or instruction and 32 preserved details of at most 1,024 characters each. Use nonblank text throughout.
 
 Keep the design concise. Leave room for all assigned writers' prompts within `director.limits.max_result_utf8_bytes`.

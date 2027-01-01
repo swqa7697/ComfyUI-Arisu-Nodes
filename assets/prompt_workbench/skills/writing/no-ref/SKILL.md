@@ -15,6 +15,10 @@ Write one complete clip in English. Preserve exact dialogue, lyrics, visible tex
 
 **Director revision.** Apply `director.request` to `director.original_prompt` within the approved segment design. The revised design and request take precedence over conflicting details in the brief, outline, continuity, `director.coverage` and earlier prompts. Preserve unaffected details. If `director.coverage` still lists a line the request replaced, use only the new line.
 
+**Shared revision plan.** When `director.revision_plan` is present, follow its `global_rules`, `preserve`, `continuity` and `boundaries`. Apply the instruction for this segment and the approved `director.suggestions`, including their protected details. Check every revision coverage row that includes this segment. Keep unaffected action, dialogue, timing and media choices. Do not invent appearances to illustrate a rule that applies elsewhere.
+
+Use the latest supplied previous prompt and closing. Match the next opening without duplicating its action. A continuation can follow a newly revised segment with no valid tail stills. In that case, use the written handoff. Never infer an old take from an earlier prompt. In prompts-only mode, apply the requested wording and visual changes within the fixed shot structure. Return only this segment's finished prompt.
+
 For Director media tags, copy the library ID exactly from `director.segments[0].bindings[].asset_id`. Match each non-motion attachment to its binding by `assets[].resource_id`. Never use `assets[].id` in media tags. Use motion stills only for continuity.
 
 ## Choose the opening and endpoint
