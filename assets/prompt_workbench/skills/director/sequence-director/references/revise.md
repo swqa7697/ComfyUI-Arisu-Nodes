@@ -1,17 +1,15 @@
 # Plan a batch revision
 
-Read the whole film, all original prompts and `director.request`. Return a shared plan and one instruction for each ID in `director.targets`, in that order. Give the request priority over older creative choices. Keep every other segment fixed. Never change timing, order, transitions, overlaps, bindings, crops, clip selections or writers.
+Give the request priority over older creative choices. When `director.suggestions` is nonempty, the original request serves only as context. Limit each target, shared rules and coverage to approved edits. Honor each suggestion's `preserve` list.
 
-When `director.suggestions` is nonempty, use the original request as context. Limit each target to its approved edits and honor its `preserve` list. Apply the same scope to shared rules and coverage. Retain applicable decisions from `director.prior_rules`.
+## Coordinate independent writers
 
-1. In `global_rules`, specify how each approved change should appear across shots. In `preserve`, name the story beats, exact words and other details that must survive. Use `continuity` to track identities, screen direction, light, props and voices through the changes. Record deliberate exceptions and their locations.
-2. Give `coverage` one row per distinct change or preservation requirement. Link its exact `requirement` text to every applicable target in `segment_ids`. Cover every target. For example, a wardrobe change also applies to a reflection. A shot without the character can preserve its existing composition.
-3. Identify both sides of each join in `boundaries` by segment ID, especially at gaps in the selection. Spell out changed handoffs here. Writers see the previous prompt and next opening but only their own instruction. If a fixed choice prevents a consistent change, keep it and explain why in `conflicts`. Use an empty array for no conflicts. Suggest edits only outside `director.targets`. Return `suggestions: []` for the whole film.
-4. Give each target an `id` and a concrete `instruction`. For a blank original prompt, specify the beats to write from the design. In `prompts` mode keep all direction fixed. Explain in the instruction how to handle any conflict between the requested prompt and existing direction. In `direction` mode also supply the complete revised `intent`, `opening` and `closing`.
-5. Use `director.selections[segment_id]` to match each bound asset to its prepared selection. The same source can have different crops, clips or soundtracks. Use original binding IDs in instructions. Writers receive the relevant tail stills only if the predecessor chain remains valid.
+- In `global_rules`, describe how the changes appear across shots. In `preserve`, name the beats, exact words and details that must survive. Use `continuity` to track identities, props, lighting, screen direction and voices, including where exceptions occur.
+- Give each distinct change or preservation requirement one `coverage` row. Include only target IDs. A wardrobe change also applies to a reflection. A shot without the character can preserve its composition.
+- In `boundaries`, identify both sides of each join by segment ID and spell out changed handoffs, especially across gaps in the selection. Writers see the previous prompt and next opening but only their own instruction. Tail stills depend on a valid predecessor chain.
+- Keep non-targets fixed. Check each target's prepared selection separately. The same source can have different crops, clips or soundtracks. Explain any incompatible fixed choices in `conflicts`.
+- For a blank original prompt, specify the beats to write from the design. In `prompts` mode, explain any permitted departure from existing direction in the segment's `instruction`. In `direction` mode, supply complete revised `intent`, `opening` and `closing`.
 
-The plan's `continuity` guides the writers for this revision. Only a `direction` revision of every segment updates film continuity. In that case, return the complete updated `film_changes.outline`, `film_changes.continuity` and `film_changes.coverage`, including unaffected story requirements. Keep story coverage separate from revision coverage. Omit `film_changes` for `prompts` mode and partial revisions.
+The plan's `continuity` guides this revision. When the schema includes `film_changes`, supply the complete updated film outline, continuity and story coverage, including unaffected requirements. Keep story coverage separate from revision coverage.
 
-Use a single string for the shared plan's `preserve`. Limit each segment's `instruction`, `intent`, `opening` and `closing` to 4,096 characters each.
-
-For revision and story coverage, limit each distinct `requirement` to 1,024 characters. Give each row a nonempty `segment_ids` list with no duplicate IDs. Use only revision targets for revision coverage.
+Limit `instruction`, `intent`, `opening` and `closing` to 4,096 characters each. For both kinds of coverage, limit each distinct `requirement` to 1,024 characters and give it a nonempty list of unique segment IDs.

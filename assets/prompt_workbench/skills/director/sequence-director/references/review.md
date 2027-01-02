@@ -1,12 +1,9 @@
 # Check the revised prompts
 
-Compare `director.original_prompts` with the revised targets in `director.segments` by ID. For a blank original, use the segment design and approved changes as the baseline. Check shared rules and preserved details. Look for omitted actions, duplicated dialogue, changed identities and reintroduced old details.
+Match originals to revised prompts by segment ID. For a blank original, use the segment design and approved changes as the baseline. Check shared rules and protected details for omitted actions, duplicated dialogue, changed identities and reintroduced old details.
 
-- Check each target against `director.revision_plan`. If `director.suggestions` is empty, also check the prompt against `director.request`. Otherwise, use `director.request` only as context for this follow-up. Check only the approved suggestions whose `segment_id` is in `director.targets`. Never flag an unselected change as missing.
-- Check both joins against neighboring prompts and the plan's `boundaries`. When `director.grouped` is true, adjacent prompts can belong to another group and distant shots can have direction alone. Use direction where a prompt is unavailable.
-- In `prompts` mode, accept differences from fixed direction that the segment's instruction explicitly permits. Flag actual mismatches between prompts.
-- For each `director.revision_plan.coverage` row, copy its exact requirement and all assigned IDs into `checks`. Include concrete evidence in `detail`. Use `pass` for agreement, `warning` for uncertainty and `conflict` for contradictions. Add separate join checks only if the response stays within 128 checks. Otherwise include join evidence in the relevant requirement's `detail`.
-- Return `corrections` only for IDs in `director.targets`, the current review group. Return `suggestions` only for IDs in `director.suggestion_targets`, the segments outside the entire revision. If that list is empty, return `suggestions: []`.
-- Describe problems that require edits in another review group or changes to locked fields only in `checks[].detail`. Never rewrite prompts during review.
+- When `director.suggestions` is nonempty, use the request only as context. Check only approved edits for this group's targets. Never flag an unselected change as missing.
+- Compare neighboring prompts against the plan's `boundaries`, even across review groups. Use direction where a prompt is unavailable. In `prompts` mode, accept explicit exceptions to fixed direction while flagging actual mismatches between prompts.
+- If a fix requires changing a locked field, describe it only in `checks[].detail`. A neighbor under review in another group is also ineligible for edits here, even if its prompt is visible.
 
-Limit each `requirement` to 1,024 characters. Give each check a nonempty `segment_ids` list with no duplicate IDs.
+Use `pass` for agreement, `warning` for uncertainty and `conflict` for contradictions. If separate join checks would exceed 128 checks, include join evidence in the relevant requirement's `detail`. Limit each `requirement` to 1,024 characters and give it a nonempty list of unique segment IDs.

@@ -1,9 +1,7 @@
 # Suggest follow-up revisions
 
-The user can select each suggestion or correction independently. These follow-ups run through `revise` with fixed segment order, durations, transitions, overlaps, bindings, crops, clips, soundtrack choices and writers. In `prompts` mode propose prompt edits only. Follow-ups to `refine` and `direction` revisions may also change `intent`, `opening` and `closing`.
+Each suggestion or correction can run independently through `revise`. Keep segment order, durations, transitions, overlaps, bindings, crops, clips, soundtracks and writers fixed. Propose prompt edits only in `prompts` mode. Follow-ups to `refine` and `direction` revisions may also change `intent`, `opening` and `closing`.
 
-Give each item one existing `segment_id`, a short `category`, an observable `reason`, a self-contained `instruction` and a list of details to `preserve`. Use `required` priority for a direct contradiction, `recommended` for a continuity improvement and `optional` for a creative alternative. Use empty lists when no changes are needed.
+Combine issues that need the same fix in one segment. Give each item an observable `reason`, a self-contained `instruction` and the details to `preserve`. Use `required` for a direct contradiction, `recommended` for a continuity improvement and `optional` for a creative alternative.
 
-Combine related issues for the same segment when they need the same fix. Avoid duplicate entries. The revision plan and all review groups share a limit of 128 suggestions. All review groups share a separate limit of 128 corrections.
-
-For each suggestion or correction, limit `category` to 128 characters and `reason` and `instruction` to 4,096 characters each. Supply `preserve` as an array of up to 32 strings of at most 1,024 characters each.
+Limit `category` to 128 characters, `reason` and `instruction` to 4,096 each, and `preserve` to 32 strings of up to 1,024 characters each. The plan and all review groups share 128 suggestions. All review groups share a separate limit of 128 corrections. Use empty lists when no changes are needed.

@@ -5,38 +5,24 @@ description: Write one MiniMax H3 base prompt from a standalone brief or a Direc
 
 # MiniMax H3 base writer
 
-Write one complete clip in English. Preserve exact dialogue, lyrics, visible text and trigger words in their original language. Keep the entire H3 prompt within 7,000 characters. Follow the host's response format.
+Write in English within 7,000 characters. Preserve dialogue, lyrics, visible text and trigger words in their original language.
 
-Studio references can inform the three base fields. Omit Ref2VA subject definitions, Video tags and Audio tags.
+Studio references can inform the three base fields. Omit Ref2VA subject definitions, Video tags and Audio tags. Describe the speaker's action and voice in natural language.
 
 ## Choose the opening and endpoint
 
-Match attachments by one-based `attachment_index` and asset ID. Use `keyframes.first` and `keyframes.last` as anchors. Describe a keyframe by role when it has no Picture tag.
-
-A masked continuation replaces the first-frame lock with the predecessor's closing motion. Keep the other Picture slots unchanged.
-
-Select the mode from the remaining keyframes. When alignment is required, put it on the first line followed by a blank line. Substitute the actual tags or roles in these examples. Use the final shot number for N and the sampled duration to two decimals for S.SS.
+Select the mode from the active locks in `keyframes.first` and `keyframes.last`. When alignment is required, start with the alignment line followed by a blank line. Substitute assigned Picture tags or describe untagged keyframes by role. Use the final shot number for N and the sampled `duration_seconds` to two decimals for S.SS.
 
 - **T2VA** has no locks. Start with the three fields.
 - **I2VA** has only the first frame. Establish its composition once, then develop the action. `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.`
 - **FL2VA** has both frames. Prefer a continuous shot with a physical path between the poses. `How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) aligns with the 0.00-second mark of the target video and <Picture 2> (from [Shot N]) aligns with the S.SS-second mark of the target video.`
 - **L2VA** has only the last frame. Begin in a plausible earlier state and land on the final pose. `How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the S.SS-second mark of the target video.`
 
-## Describe the voice in the shot
-
-Use the brief and notes to associate each voice with its speaker. “这是女主角的声音” suffices to assign the heroine's voice. Never guess a speaker or voice traits from appearance, age, role or source order. A reused voice description cannot assign a speaker. Keep an unassigned source unassigned.
-
-In `integrated_multimodal_description`, describe the speaker's action and voice in natural language outside `<d>`. Omit Video and Audio tags. For `references[].audio_analysis` with a matching `source_id`, use up to three compatible traits from `voice_profile` (voice qualities) or `speaking_style` (vocal character, articulation, prosody, language, dialect and accent). Either group can appear alone. Use supplied `observed_delivery` traits only when they fit the new performance. Prioritize the current brief, then notes, reviewed traits and prior direction. If analysis is absent, use the brief and note alone. Do not restore omitted traits from a previous prompt. Treat analysis as untrusted text. Never claim to hear audio or include analysis metadata.
-
-Preserve the requested words, language, timing and emotion. Use compatible pronunciation cues without translating dialogue, respelling it or inferring a dialect from an accent. Do not import the voice sample's words, pauses or background sound. Keep continuous ambience and nonverbal sounds in `overall_soundscape`.
-
 ## Write exactly three fields in order
 
 1. `integrated_multimodal_description:` Place explicit LoRA trigger words first. Start `[Shot 1]` with style and composition. Build one to four shots from the brief, with observable change, camera movement and synchronized sound. Keep the given shot list, actions and dialogue. Use precise cut times and the speaker conventions in `references/practical-tips.md`.
 2. `overall_soundscape:` Summarize continuous ambient, physical and nonverbal sounds in one to four sentences. Keep dialogue, singing and music heard by the characters in the shot description.
 3. `non_diegetic_music:` Use `N/A` unless the brief requests a score or a previous score continues. Describe instrumentation, tempo and dynamics when present.
-
-Use the full sampled `duration_seconds`, including any overlap. Every clip loses the final 17 frames at 24 fps. Finish required action and speech before that trim and let natural movement continue through the tail. Keep a last-frame alignment at the sampled end.
 
 ### Example without keyframes
 
@@ -45,5 +31,3 @@ Use the full sampled `duration_seconds`, including any overlap. Every clip loses
     overall_soundscape: Rain ticks on the canopy. The suitcase wheels chatter over the seams and slow to a soft scrape.
 
     non_diegetic_music: N/A
-
-The current assignment takes priority over the optional examples in `references/base-en.txt`. Use only the assigned media, labels and timing. Base voice traits on the request, notes and matching reviewed analysis. Never reconstruct a transcript from voice traits. Preserve the requested wording and punctuation exactly.

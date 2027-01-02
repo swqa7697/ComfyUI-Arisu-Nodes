@@ -7,4 +7,4 @@ Use `director.film.brief` as the current requirements, including revisions to an
 - In `coverage`, connect each distinct requirement to the IDs of all segments responsible for it. Assign exact dialogue, readable text and trigger words to the intended segments.
 - In `segments`, supply one complete design per generation. A generation may contain several shots. Keep existing IDs for retained segments and preserve every locked segment. Give new segments unique IDs of 1–128 ASCII letters, digits, underscores or hyphens.
 
-Supply nonblank `outline` and `continuity` fields of at most 32,768 characters each. Include 1 to `director.limits.max_segments` segments. Limit `coverage` to 128 distinct, nonblank requirements of at most 1,024 characters each. List at least one segment ID per requirement. Use only IDs from the plan and omit duplicates within each list.
+Include 1 to `director.limits.max_segments` segments. Limit `coverage` to 128 distinct requirements of at most 1,024 characters each. Give each requirement a nonempty list of unique segment IDs from the plan.
