@@ -14,6 +14,7 @@ from ..common.core import relative_path
 from . import director_generation
 from .agent_backends import GenerationRequest
 from .agent_budget import InputBudgetExceeded, retained, token_estimate
+from .agent_guides import DOCUMENT_LIMIT, read_manifest
 from .agent_instructions import STAGES, direct_system
 from .core import AGENT_IDS, order_picture_items
 from .workbench_images import IMAGE_LIMIT, PROCESSING
@@ -106,9 +107,10 @@ def _custom_references(root: Path, parent: Path, text: str) -> Iterator[str]:
 
 
 def _documents(root: Path, key: str, stage: str, context: Dict[str, Any]) -> Dict[str, str]:
-    """Select bundled guides or follow explicit text references inside a staged custom guide."""
+    """Use the bundled rules, a custom manifest or recursive local references."""
     bundled = key.startswith("bundled:")
-    pending = ["SKILL.md"]
+    manifest = None if bundled else read_manifest(root)
+    pending = manifest.select(stage, context) if manifest is not None else ["SKILL.md"]
     if bundled:
         if stage in ("prompt", "write"):
             # Ref2VA uses the base guide's shot, camera, dialogue and sound conventions.
@@ -129,26 +131,30 @@ def _documents(root: Path, key: str, stage: str, context: Dict[str, Any]) -> Dic
         name = pending.pop()
         if name in result:
             continue
+        if len(result) >= 128:
+            raise ValueError("The task exceeds the limit of 128 guide documents including SKILL.md.")
         relative = Path(name)
         path = root / relative
         try:
-            if len(result) >= 128 or ".." in relative.parts or relative.is_absolute():
+            if ".." in relative.parts or relative.is_absolute():
                 raise ValueError
-            # The staged tree is immutable. Resolve each folder once and reject links at every leaf.
+            # The staged tree is immutable. Resolve each folder once and reject links at every level.
             if path.parent not in checked_folders:
-                if not path.parent.resolve().is_relative_to(resolved_root):
+                if path.parent.resolve() != resolved_root / relative.parent:
                     raise ValueError
                 checked_folders.add(path.parent)
             info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+            if not stat.S_ISREG(info.st_mode) or info.st_size > DOCUMENT_LIMIT:
                 raise ValueError
             text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise ValueError(f"Missing required guide document '{name[:256]}'.") from None
         except (OSError, RuntimeError, ValueError):
             raise ValueError("A required guide document is missing, unsafe or too large.") from None
         if not text.strip() or "\x00" in text:
             raise ValueError("A required guide document is empty or invalid.")
         result[name] = text
-        if not bundled:
+        if not bundled and manifest is None:
             pending.extend(_custom_references(root, path.parent, text))
     return result
 

@@ -861,6 +861,43 @@ def _check_instructions(job: Generation, context: Dict[str, Any], patch: pytest.
     empty = job_context(replace(job, motion=[]), [], ResourceBundle())
     planning = {**empty, "workbench": "director", "director": {**direction, "task": "plan"}}
     checking = {**planning, "director": {**direction, "task": "review"}}
+    # The same custom guide can keep a complete index without selecting its links or their dependencies.
+    rules = guide / "workbench.json"
+    manifest = {
+        "version": 1,
+        "common": ["references/cast.md"],
+        "tasks": {"prompt": ["references/cast.md", "references/example.txt"], "review": ["references/missing.md"]},
+        "conditions": {"motion_context": ["references/tail.md"], "revision": ["references/voice.txt"]},
+    }
+    (guide / "references" / "tail.md").write_text("Continue the motion.")
+    rules.write_text(json.dumps(manifest))
+    check_guides(job, "prompt", empty, "cast.md", "example.txt")
+    check_guides(job, "prompt", context, "cast.md", "example.txt", "tail.md")
+    check_guides(job, "plan", planning, "cast.md")
+    with pytest.raises(ValueError, match="guide document"):
+        check_guides(job, "review", checking)
+    revised = {**planning, "director": {**direction, "task": "write", "original_prompt": ""}}
+    check_guides(replace(job, director=director), "write", revised, "cast.md", "voice.txt")
+    for invalid in (
+        '{"version":1,',
+        '{"version":1,"version":1}',
+        '{"version":true}',
+        '{"version":2}',
+        '{"version":1,"task":{}}',
+        '{"version":1,"tasks":{"unknown":[]}}',
+        '{"version":1,"conditions":{"unknown":[]}}',
+        '{"version":1,"common":"cast.md"}',
+        '{"version":1,"common":[null]}',
+        '{"version":1,"common":["director.json"]}',
+        '{"version":1,"common":[" private.md"]}',
+        '{"version":1,"common":["private.md/."]}',
+        '{"version":1,"common":["%2e%2e/private.md"]}',
+        '{"version":1,"tasks":{"review":["../private.md"]}}',
+    ):
+        rules.write_text(invalid)
+        with pytest.raises(ValueError, match=r"workbench\.json"):
+            compile_request(job, "prompt", empty, None)
+    rules.unlink()
     check_guides(film, "review", checking, "review.md", "suggestions.md")
     review_guide = directory / "skill" / "references" / "review.md"
     review_guide.unlink()

@@ -24,7 +24,7 @@ BASE_IMAGE = "python:3.13-slim-trixie"
 LABEL = "org.arisu.workbench.instance"
 PROVIDER_LABEL = "org.arisu.workbench.provider"
 IMAGE_SOURCE_LABEL = "org.arisu.workbench.source"
-POLICY_REVISION = 9
+POLICY_REVISION = 10
 MAX_OUTPUT = 2 * 1024 * 1024
 PROVIDER_FAILURES = {
     "turn_limit": "{provider} reached its limit on the number of turns for this request.",

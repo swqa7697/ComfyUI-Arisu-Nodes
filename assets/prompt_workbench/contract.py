@@ -9,7 +9,7 @@ import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-POLICY_REVISION = 9
+POLICY_REVISION = 10
 REFUSAL = "ARISU_POLICY_REFUSAL"
 INPUTS = Path("/inputs")
 SKILL = Path("/skill")
@@ -94,12 +94,6 @@ def contained_file(root: Path, relative: str) -> Path:
 
 def _validate_assignment(data: Dict[str, Any], overlap: int):
     """Require a single guide and keep Director decisions separate from writing."""
-    documents = data.get("guide_documents")
-    if not isinstance(documents, list) or not 1 <= len(documents) <= 128 or "SKILL.md" not in documents:
-        raise ValueError("invalid required guide documents")
-    for name in documents:
-        if Path(*_relative_parts(name)).suffix.lower() not in (".md", ".txt"):
-            raise ValueError("invalid guide document")
     if data.get("workbench") == "prompt" and "director" not in data:
         return
     director = data.get("director")
@@ -186,6 +180,12 @@ def _manifest(path: Path) -> Dict[str, Any]:
         or not isinstance(data.get("references", []), list)
     ):
         raise ValueError("unsupported context manifest")
+    documents = data.get("guide_documents")
+    if not isinstance(documents, list) or not 1 <= len(documents) <= 128 or "SKILL.md" not in documents:
+        raise ValueError("invalid required guide documents")
+    for name in documents:
+        if Path(*_relative_parts(name)).suffix.lower() not in (".md", ".txt"):
+            raise ValueError("invalid guide document")
     director = data.get("director")
     revision = isinstance(director, dict) and director.get("task") in ("revise", "review")
     literal_maps = _revision_maps(director) if revision else set()
@@ -396,12 +396,14 @@ def context(root: Path = INPUTS) -> Dict[str, Any]:
     return data
 
 
-def skill_text(relative: str, root: Path = SKILL) -> str:
-    """Read bounded UTF-8 skill documentation; never execute skill scripts."""
+def skill_text(relative: str, root: Path, inputs: Path) -> str:
+    """Authorize a document against this assignment before opening its contents."""
     if not isinstance(relative, str) or Path(relative).suffix.lower() not in (".md", ".txt"):
         raise ValueError("unavailable skill document")
     path = contained_file(root, relative)
-    if path.stat().st_size > MAX_TEXT:
+    # Keep recoverable path misses distinct from attempts to read another task's documents.
+    manifest = _manifest(contained_file(inputs, "context.json"))
+    if relative not in manifest["guide_documents"] or path.stat().st_size > MAX_TEXT:
         raise ValueError("unavailable skill document")
     return read_text(path)
 

@@ -24,6 +24,24 @@ A shot change can happen within a segment. For example, if a character has no vi
 
 A film can contain up to 128 segments and 256 library assets. The saved film document is limited to 1 MiB. Each structured agent result is limited to 256 KiB of UTF-8 text, including all prompts and planning fields. The bundled writing skills' 7000-character prompt limit applies separately to each segment, before JSON escaping. The with-ref 350–500-word target applies to each prompt's detailed description. The provider’s context and output limits can be lower.
 
+### Director documents
+
+To [select documents by task](../ArisuMiniMaxH3PromptWorkbench/en.md#select-documents-by-task), put `workbench.json` beside the director's `SKILL.md`. This example matches the bundled director's document selection.
+
+```json
+{
+  "version": 1,
+  "tasks": {
+    "plan": ["references/design.md", "references/plan.md"],
+    "refine": ["references/design.md", "references/refine.md", "references/suggestions.md"],
+    "revise": ["references/revise.md", "references/suggestions.md"],
+    "review": ["references/review.md", "references/suggestions.md"]
+  }
+}
+```
+
+For example, a film plan uses `SKILL.md`, `design.md` and `plan.md`. Each subsequent `write` call uses the assigned writer's own folder and configuration. Without `workbench.json`, each role follows its own local text references recursively.
+
 ## Choose an agent and review calls
 
 In **Film Setup**, choose **Director Agent** for planning and revision and **Writer Agent** for the segment prompts. Open **Settings** at the bottom left to manage [shared agents and profiles](../ArisuMiniMaxH3PromptWorkbench/en.md#agent-setup). After saving a profile, close Settings and select it in either agent menu. A normal Run uses the selected finalized segment without contacting an agent.

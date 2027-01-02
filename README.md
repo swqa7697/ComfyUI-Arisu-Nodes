@@ -65,6 +65,8 @@ JSONC supports comments; omit trailing commas.
   - Put film planning guides in `user/__arisu_nodes/skills/director/<skill-name>/`. Choose `custom:<skill-name>` under **Film Setup → Director Skill**.
   - Put single-clip writing guides in `user/__arisu_nodes/skills/writing/<skill-name>/`. Select them in Prompt Workbench or assign them to a film or segment in Director Workbench. Older `skills/<skill-name>/` writers remain available unless a writer of the same name exists in `skills/writing/`.
 
+  To [select documents by task](web/docs/ArisuMiniMaxH3PromptWorkbench/en.md#select-documents-by-task), add an optional `workbench.json` beside either role's `SKILL.md`. Without this file, Workbench follows local `.md` and `.txt` references recursively.
+
   To make a writing skill eligible for automatic Director selection, add a `director.json` beside `SKILL.md`.
   Provide a short `purpose`, a description of its writing `characteristics`, and an `inputs` array listing supported roles from `first`, `last`, `image`, `video`, and `audio`. Use an empty array for text-only writing.
 

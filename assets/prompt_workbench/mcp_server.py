@@ -26,7 +26,7 @@ def call(name: str, arguments: Dict[str, Any], root: Path = ROOT, skill: Path = 
             raise ValueError("serialized context exceeds limit")
     elif name == "read_skill" and isinstance(arguments, dict) and set(arguments) == {"path"} and isinstance(arguments["path"], str):
         try:
-            value = skill_text(arguments["path"], skill)
+            value = skill_text(arguments["path"], skill, root)
         except MissingFile:
             path = arguments["path"]
             if path == "SKILL.md" or "%" in path or not path.isprintable() or not skill.is_dir():

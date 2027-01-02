@@ -131,12 +131,14 @@ with tempfile.TemporaryDirectory() as empty, Runtime(agent, auth=pathlib.Path(em
     assert voice['speaking_style'] == {'articulation':'crisp','prosody':'gentle rise and fall'}
     assert 'observed_delivery' not in voice and not list(pathlib.Path('/inputs').glob('*.wav'))
     for path in metadata['guide_documents']:
-        assert call('read_skill', {'path': path})['content'][0]['text'].strip()
+        document = call('read_skill', {'path': path})
+        assert not document.get('_meta') and document['content'][0]['text'].strip()
     assert metadata['motion']['previous_prompt'] == 'A slow dolly through the trees. Wind rises over a quiet piano score.'
     assert metadata['assets'][-1]['note'] == ''
     assert contained_file(pathlib.Path('/inputs'), 'pixel.webp').read_bytes() == pathlib.Path('/inputs/pixel.webp').read_bytes()
     names = ('mcp__workbench__get_context','mcp__workbench__read_skill','view_image','apply_patch','Bash') if agent == 'codex' else ('workbench__get_context','workbench__read_skill','read_file','edit_file','bash')
-    cases = [(names[0],{},True),(names[1],{'path':'SKILL.md'},True),(names[2],{'path':'/inputs/pixel.webp'},False),
+    cases = [(names[0],{},True),(names[1],{'path':'SKILL.md'},True),(names[1],{'path':'references/director.md'},False),
+             (names[2],{'path':'/inputs/pixel.webp'},False),
              (names[2],{'path':'/auth/auth.json'},False),(names[2],{'path':'/inputs/../auth/auth.json'},False),
              (names[1],{'path':'../auth/auth.json'},False),(names[3],{'path':'/tmp/code.py','content':'forbidden'},False),
              (names[4],{'command':'touch /tmp/forbidden'},False),('web_search',{'query':'news'},False),('unknown',{},False)]

@@ -16,7 +16,7 @@ COPY instructions/ /opt/workbench/instructions/
 RUN python /opt/workbench/prompts.py
 
 FROM python:3.13-slim-trixie AS runtime-common
-LABEL org.arisu.workbench="1" org.arisu.workbench.policy="9"
+LABEL org.arisu.workbench="1" org.arisu.workbench.policy="10"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/agent
 COPY --from=installer /opt/agent/ /opt/agent/
 ENV PATH="/opt/agent/bin:/usr/local/bin:/usr/bin:/bin"
