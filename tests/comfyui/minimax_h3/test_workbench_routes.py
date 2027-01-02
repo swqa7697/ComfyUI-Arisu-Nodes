@@ -61,7 +61,8 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
     workbench_routes.register_routes(server, owner)
 
     async def scenario():
-        application = web.Application()
+        # Match ComfyUI's AppRunner. TestServer otherwise cancels handlers on disconnect.
+        application = web.Application(handler_args={"handler_cancellation": False})
         application.add_routes(server.routes)
         async with TestClient(TestServer(application)) as client:
             response = await client.get("/arisu/workbench/status")
@@ -1096,6 +1097,34 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
             assert owner.agents.read_logs() == prior_logs
             assert received == ["audio"] * (1 + len(failures))
             received.clear()
+            edit = {"kind": "audio", "action": "edit", **ref}
+            if stream:
+                # Dropping the settings request must free the worker before the provider timeout.
+                long_wait = {**audio, "generation": {**audio["generation"], "timeout_seconds": 30}}
+                row = (await post("/profiles", {**edit, "profile": long_wait}))["profile"]
+                edit["revision"] = row["revision"]
+                cases.append("hold")
+                pending = asyncio.create_task(post("/action", {**test, "revision": row["revision"]}))
+                try:
+                    await asyncio.wait_for(stream_open.wait(), 5)
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    for _ in range(100):
+                        if not owner.agents.guard.locked():
+                            break
+                        await asyncio.sleep(0.02)
+                    assert not owner.agents.guard.locked()
+                finally:
+                    release_stream.set()
+                    stream_open.clear()
+                assert received == ["audio"]
+                received.clear()
+            small = {**audio, "capabilities": {"max_request_bytes": 32768}}
+            row = (await post("/profiles", {**edit, "profile": small}))["profile"]
+            ref["revision"] = row["revision"]
+            failure = await post("/action", {**test, **ref}, 400)
+            assert "32768" in failure["error"] and not received
             await post("/profiles", {"kind": "audio", "action": "delete", **ref, "confirm": True})
 
             if stream:

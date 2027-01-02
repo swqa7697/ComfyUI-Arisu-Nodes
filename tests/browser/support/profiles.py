@@ -78,7 +78,21 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     expect(settings).to_contain_text("USD 0.12")
     contained(page, ".arisu-agents .profiles")
     screenshot(page, name, "audio-test")
-    settings.get_by_role("button", name="Run test").click()
+    run = settings.get_by_role("button", name="Run test")
+    pending = []
+    action = "**/arisu/workbench/action"
+    page.route(action, pending.append, times=1)
+    with page.expect_request(action):
+        run.click()
+    expect(run).to_be_disabled()
+    cancel = settings.get_by_role("button", name="Cancel")
+    expect(cancel).to_be_enabled()
+    screenshot(page, name, "audio-test-pending")
+    cancel.click()
+    expect(test).to_be_focused()
+    pending.pop().abort()
+    test.press("Enter")
+    run.click()
     expect(test).to_be_focused()
     expect(settings.locator(".profiles [role=status]")).to_contain_text("18")
     screenshot(page, name, "audio-test-result")

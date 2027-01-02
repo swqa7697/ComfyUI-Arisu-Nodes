@@ -341,27 +341,35 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
   const rows = (status.profiles ?? []).filter((item) => item.kind === kind);
   const message = note('');
   message.setAttribute('role', 'status');
-  let busy = false;
+  let pending;
+  function cancelTest() {
+    if (!pending?.controller) return;
+    pending.controller.abort();
+    pending = undefined;
+  }
   function show(...children) {
     message.textContent = '';
     panel.replaceChildren(...children, message);
     panel.parentElement?.parentElement?.scrollTo(0, 0);
   }
-  async function execute(fn, ...controls) {
-    if (busy) return;
-    busy = true;
-    for (const control of controls) control.disabled = true;
+  async function execute(fn, submit) {
+    if (pending) return;
+    const action = { controller: submit ? new AbortController() : null };
+    const signal = action.controller?.signal;
+    pending = action;
+    if (submit) submit.disabled = true;
     message.className = '';
     message.textContent = 'Working…';
     try {
-      await fn();
+      await fn(signal);
     } catch (error) {
+      if (signal?.aborted) return;
       message.className = 'error';
       message.textContent = error.message;
       message.scrollIntoView?.({ block: 'nearest' });
     } finally {
-      for (const control of controls) control.disabled = false;
-      busy = false;
+      if (submit) submit.disabled = false;
+      if (pending === action) pending = undefined;
     }
   }
   function mutate(action, saved, extra = {}) {
@@ -387,19 +395,27 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
     ];
   }
   function confirm(saved, remove, { options, back = list } = {}) {
-    const cancel = button('Cancel', back);
+    const cancel = button('Cancel', () => {
+      if (!remove) cancelTest();
+      back();
+    });
     const submit = remove
       ? button('Delete profile', () => mutate('delete', saved, { confirm: true }), 'danger')
-      : button('Run test', () => execute(runTest, cancel, submit), 'primary');
-    async function runTest() {
-      const result = await request('/action', {
-        agent: kind,
-        action: 'test',
-        id: saved.id,
-        revision: saved.revision,
-        confirm: true,
-        options,
-      });
+      : button('Run test', () => execute(runTest, submit), 'primary');
+    async function runTest(signal) {
+      const result = await request(
+        '/action',
+        {
+          agent: kind,
+          action: 'test',
+          id: saved.id,
+          revision: saved.revision,
+          confirm: true,
+          options,
+        },
+        signal,
+      );
+      if (signal.aborted) return;
       if (!result.success) throw new Error('The server did not confirm the test.');
       back();
       const usage = result.usage;
@@ -546,5 +562,5 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
     focusTest?.focus();
   }
   list();
-  return panel;
+  return { panel, cancelTest };
 }

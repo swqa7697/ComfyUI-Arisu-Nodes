@@ -205,6 +205,13 @@ def register_routes(server: Any, owner: Workbench):
                 task = asyncio.create_task(asyncio.to_thread(explicit, value, cancelled))
                 tasks.add(task)
                 try:
+                    # ComfyUI can keep the handler alive after the browser aborts a test.
+                    while operation == "test" and not task.done():
+                        transport = request.transport
+                        if transport is None or transport.is_closing():
+                            cancelled.set()
+                            break
+                        await asyncio.wait((task,), timeout=0.1)
                     return web.json_response(await asyncio.shield(task))
                 except asyncio.CancelledError:
                     cancelled.set()

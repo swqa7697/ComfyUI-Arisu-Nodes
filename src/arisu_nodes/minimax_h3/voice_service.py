@@ -139,7 +139,12 @@ def analyze(
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, int]]]:
     """Validate one reply. Settings tests have no job activity and require progress on streamed replies."""
     limit = min(MAX_REQUEST, profile["capabilities"]["max_request_bytes"])
-    if request_size(profile, len(wav)) > limit:
+    size = request_size(profile, len(wav))
+    if size > limit:
+        if operations is None:
+            raise ValueError(
+                f"The audio test requires {size} bytes. The saved limit is {limit} bytes. Increase Request limit (bytes) and save the profile."
+            )
         raise ValueError("The selected sample exceeds the audio request limit.")
     body = _payload(profile, base64.b64encode(wav).decode("ascii"))
     if len(body) > limit:

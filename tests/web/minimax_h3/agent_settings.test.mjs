@@ -234,6 +234,31 @@ test('settings manage shared accounts, model options, logs and confirmed removal
     assert.equal(find(dialog, 'Run test').disabled, false);
     await run.onclick();
     assert(find(dialog, 'Test') && !find(dialog, 'Run test'));
+
+    // A late reply from a cancelled test must not replace the next screen.
+    for (const leave of ['Cancel', 'Local Models', 'Close']) {
+      find(dialog, 'Test').onclick();
+      let finish;
+      api.responses.push(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const pending = find(dialog, 'Run test').onclick();
+      const { signal } = api.calls.at(-1).init;
+      assert(find(dialog, 'Run test').disabled && !find(dialog, 'Cancel').disabled, leave);
+      find(dialog, leave).onclick();
+      assert(signal.aborted, leave);
+      if (leave === 'Cancel') find(dialog, 'Edit').onclick();
+      finish(jsonResponse(200, { success: true }));
+      await pending;
+      if (leave === 'Cancel') {
+        assert(find(dialog, 'Save profile'));
+        find(dialog, 'Back').onclick();
+      }
+      if (leave === 'Local Models') find(dialog, 'Audio Analysis').onclick();
+    }
   } finally {
     dialog.close();
   }
