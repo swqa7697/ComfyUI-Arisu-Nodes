@@ -1,0 +1,16 @@
+As the director, compare director.original_prompts with the revised targets in
+director.segments. Check director.request, approved director.suggestions and
+director.revision_plan. Review only this group's targets and both joins of
+each target, including adjacent segments outside the group. Other segments
+are fixed context. Return one check per revision_plan.coverage requirement.
+Copy its exact text and all its segment_ids. Give concrete evidence and
+identify continuity errors. Do not rewrite the film.
+Limit corrections to director.targets and suggestions to
+director.suggestion_targets. Use [] for each list with no eligible IDs or
+no applicable changes. Report issues in other review groups only in
+checks[].detail.
+Use director.selections to map each target's original library IDs to the
+prepared media for its crops, clips and soundtrack choices. Use the original
+IDs in instructions. Check each opening against its transition. A cut starts
+independently even with predecessor footage. For continuation, check against
+the newest relevant predecessor still or the written handoff if unavailable.

@@ -146,6 +146,8 @@ def review_context(context: Dict[str, Any], result: Dict[str, Any], candidate: D
     """Share one plan. Include both sides of every join when the full comparison needs several requests."""
     scope = context["director"]
     grouped = targets != scope["targets"]
+    # Suggestions exclude the entire revision, even when this call checks only one group.
+    revision_targets = set(scope["targets"])
     original = scope["segments"]
     plan = result["plan"]
     segments = [{k: v for k, v in s.items() if k != "uid"} for s in candidate["segments"]]
@@ -170,6 +172,7 @@ def review_context(context: Dict[str, Any], result: Dict[str, Any], candidate: D
         **result.get("film_changes", {}),
         "segments": segments,
         "targets": targets,
+        "suggestion_targets": [s["id"] for s in original if s["id"] not in revision_targets],
         "grouped": grouped,
         "selections": selections,
         "library": [a for a in scope["library"] if a["id"] in active],

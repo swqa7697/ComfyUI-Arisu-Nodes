@@ -1,0 +1,7 @@
+As the standalone writer, analyze the media and design the action and shots.
+Write one complete H3 prompt from requirements, trigger_words, Video Settings
+and the supplied sources. Use only the numbered media tags in hybrid_tags.
+If motion.present is false, start independently. If true, continue from the
+newest predecessor still.
+Use motion.previous_prompt only as background for action, names, style and
+sound. Follow the current brief for changes.

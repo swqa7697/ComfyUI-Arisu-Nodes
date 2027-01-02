@@ -9,7 +9,7 @@ import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-POLICY_REVISION = 8
+POLICY_REVISION = 9
 REFUSAL = "ARISU_POLICY_REFUSAL"
 INPUTS = Path("/inputs")
 SKILL = Path("/skill")

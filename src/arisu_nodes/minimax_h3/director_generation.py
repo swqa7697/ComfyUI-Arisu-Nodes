@@ -20,8 +20,24 @@ class InvalidBinding(ValueError):
     """A director binding needs correction before a writer can use it."""
 
 
-def _schema(task: str, mode: str) -> Dict[str, Any]:
-    """The director designs the segments. Only the assigned writer produces prose."""
+def output_mode(job: Generation) -> str:
+    """Only the active API profile can select an unfenced Director protocol."""
+    if job.options["agent"] != "api":
+        return "fenced_json"
+    mode = job.selection["generation"]["structured_output"]
+    if mode not in ("fenced_json", "json_schema", "json_object"):
+        raise ValueError("Invalid Director response format.")
+    return mode
+
+
+def response_schema(task: str, mode: str, scope: Dict[str, Any]) -> Dict[str, Any]:
+    """Select the closed response contract for this Director assignment."""
+    if task == "review":
+        return director_revision.REVIEW
+    if task == "revise":
+        return director_revision.revision_schema(scope["mode"] == "direction", len(scope["targets"]) == len(scope["segments"]))
+    if task not in ("plan", "refine"):
+        raise ValueError("Unknown Director task.")
     text = {"type": "string"}
     version = {"type": "integer", "enum": [1]}
     segment = {
@@ -240,9 +256,9 @@ def generate(
     refining = task.task == "refine"
     batch = task.task == "revise"
     cli = job.options["agent"] in AGENT_IDS
-    mode = job.selection.get("generation", {}).get("structured_output", "fenced_json")
+    mode = output_mode(job)
+    schema = response_schema(task.task, mode, scope)
     if batch:
-        schema = director_revision.revision_schema(task.mode == "direction", len(task.targets) == len(scope["segments"]))
         # A film has no single predecessor. Only its matching continuation writer may see each verified tail.
         design_context = {
             **context,
@@ -250,7 +266,6 @@ def generate(
             "motion": {**context["motion"], "present": False, "stills": []},
         }
     else:
-        schema = _schema(task.task, mode)
         design_context = context
     if refining:
         index = next(i for i, row in enumerate(scope["segments"]) if row["id"] == scope["selected"])

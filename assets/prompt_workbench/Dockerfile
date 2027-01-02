@@ -10,12 +10,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY agents/${AGENT}/install.sh /opt/install_agent.sh
 RUN sh /opt/install_agent.sh
 
+FROM python:3.13-slim-trixie AS prompts
+COPY contract.py prompts.py /opt/workbench/
+COPY instructions/ /opt/workbench/instructions/
+RUN python /opt/workbench/prompts.py
+
 FROM python:3.13-slim-trixie AS runtime-common
-LABEL org.arisu.workbench="1" org.arisu.workbench.policy="8"
+LABEL org.arisu.workbench="1" org.arisu.workbench.policy="9"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/agent
 COPY --from=installer /opt/agent/ /opt/agent/
 ENV PATH="/opt/agent/bin:/usr/local/bin:/usr/bin:/bin"
-COPY *.py instructions.txt /opt/workbench/
+COPY *.py /opt/workbench/
+COPY --from=prompts /opt/workbench/compiled/ /opt/workbench/compiled/
 COPY agents/__init__.py /opt/workbench/agents/__init__.py
 RUN mkdir -p /home/agent /auth /work && chown 1000:1000 /home/agent /auth
 USER 1000:1000

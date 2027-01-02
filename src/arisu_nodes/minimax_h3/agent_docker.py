@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -15,15 +16,15 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..common.paths import read_configuration, save_workbench_preferences
 from .agent_activity import MAX_LOG_LINE, MAX_OPERATION_LOG, AgentBusy, Operations, _activity_entries
+from .agent_instructions import ASSETS, CLI_PARTS, INSTRUCTION_LIMIT, STAGES, read_part
 from .core import AGENT_IDS, BASIC_EFFORTS
 
 logger = logging.getLogger(__name__)
-ASSETS = Path(__file__).resolve().parents[3] / "assets" / "prompt_workbench"
 BASE_IMAGE = "python:3.13-slim-trixie"
 LABEL = "org.arisu.workbench.instance"
 PROVIDER_LABEL = "org.arisu.workbench.provider"
 IMAGE_SOURCE_LABEL = "org.arisu.workbench.source"
-POLICY_REVISION = 8
+POLICY_REVISION = 9
 MAX_OUTPUT = 2 * 1024 * 1024
 PROVIDER_FAILURES = {
     "turn_limit": "{provider} reached its limit on the number of turns for this request.",
@@ -92,8 +93,9 @@ def cli_selection(status: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, 
             raise ValueError(provider["error"])
         raise ValueError("complete agent setup before generating")
     choice = provider["selection"].copy()
+    snapshot = {"image_id": provider["image_id"], "instructions": provider["instructions"]}
     if "model" not in options and "effort" not in options:
-        return choice
+        return {**choice, **snapshot}
     identifier = options.get("model", choice["model"])
     model = next((item for item in provider.get("models", []) if item["id"] == identifier), None)
     if model is None:
@@ -103,7 +105,7 @@ def cli_selection(status: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, 
         if effort not in BASIC_EFFORTS or effort not in model.get("efforts", []):
             raise ValueError("Choose a supported reasoning effort for this CLI model.")
         choice["effort"] = effort
-    return _selection(agent, model, choice)
+    return {**_selection(agent, model, choice), **snapshot}
 
 
 def image_source_digest(agent: str) -> str:
@@ -115,7 +117,6 @@ def image_source_digest(agent: str) -> str:
     paths = [
         ASSETS / "Dockerfile",
         ASSETS / ".dockerignore",
-        ASSETS / "instructions.txt",
         ASSETS / "agents" / "__init__.py",
         provider / "install.sh",
         *ASSETS.glob("*.py"),
@@ -126,7 +127,31 @@ def image_source_digest(agent: str) -> str:
     for path in sorted(paths):
         digest.update(path.relative_to(ASSETS).as_posix().encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
+    for part in CLI_PARTS:
+        digest.update(f"instructions/{part}.txt\0".encode())
+        digest.update(hashlib.sha256(read_part(ASSETS, part)).digest())
     return digest.hexdigest()
+
+
+def _check_inspection(details: Any):
+    """Reject incomplete or corrupt build results before activation or discovery."""
+    instructions = details.get("instructions") if isinstance(details, dict) else None
+    if (
+        not isinstance(instructions, dict)
+        or set(instructions) != set(STAGES)
+        or details.get("policy_ready") is not True
+        or details.get("policy_revision") != POLICY_REVISION
+    ):
+        raise ValueError("Incomplete Workbench image inspection.")
+    for entry in instructions.values():
+        if (
+            not isinstance(entry, dict)
+            or type(entry.get("bytes")) is not int
+            or not 0 < entry["bytes"] <= INSTRUCTION_LIMIT
+            or not isinstance(entry.get("sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
+        ):
+            raise ValueError("Invalid Workbench instruction metadata.")
 
 
 class DockerAgents(Operations):
@@ -196,7 +221,7 @@ class DockerAgents(Operations):
             str(ASSETS),
         ]
 
-    def require_current_image(self, agent: str, image: Optional[str] = None):
+    def require_current_image(self, agent: str, image: Optional[str] = None) -> str:
         """Check the image without running its entrypoint, including for pre-fingerprint installs."""
         inspection = self.command(["image", "inspect", image or self.image(agent)])
         try:
@@ -207,6 +232,10 @@ class DockerAgents(Operations):
             raise ValueError("Could not inspect the Workbench agent image.") from error
         if policy != str(POLICY_REVISION) or source != image_source_digest(agent):
             raise AgentUpdateRequired(f"The {agent.capitalize()} image is out of date. Select Update CLI in Agent settings.")
+        identifier = details.get("Id")
+        if not isinstance(identifier, str) or not re.fullmatch("sha256:[0-9a-f]{64}", identifier):
+            raise ValueError("Invalid Workbench image identity.")
+        return identifier
 
     def run_args(self, agent: str, name: str, image: Optional[str] = None) -> List[str]:
         """Apply the same isolation to discovery, login and generation."""
@@ -275,14 +304,12 @@ class DockerAgents(Operations):
                 info: Dict[str, Any] = {"installed": self.owned("image", self.image(agent)), "ready": False, "models": []}
                 if info["installed"]:
                     try:
-                        self.require_current_image(agent)
+                        image_id = self.require_current_image(agent)
                         if self.owned("volume", self.volume(agent)):
-                            info.update(self.invoke(agent, "inspect"))
-                            info["ready"] = bool(
-                                info.get("authenticated")
-                                and (info.get("policy_ready") and info.get("policy_revision") == POLICY_REVISION)
-                                and info.get("models")
-                            )
+                            details = self.invoke(agent, "inspect", image=image_id)
+                            _check_inspection(details)
+                            info.update(details, image_id=image_id)
+                            info["ready"] = bool(info.get("authenticated") and info.get("models"))
                     except AgentUpdateRequired as error:
                         info.update(update_required=True, error=str(error))
                     except (ValueError, OSError, subprocess.SubprocessError):
@@ -432,13 +459,13 @@ class DockerAgents(Operations):
                     self.command(["volume", "create", "--label", LABEL + "=" + self.namespace, self.volume(agent)])
                 self.log("Docker build completed. Validating candidate image policy...")
                 try:
-                    self.require_current_image(agent, image=candidate)
-                    self.invoke(agent, "check", image=candidate)
+                    image_id = self.require_current_image(agent, image=candidate)
+                    _check_inspection(self.invoke(agent, "check", image=image_id))
                 except (ValueError, OSError, subprocess.SubprocessError):
                     self.log("Candidate image validation failed; see the server log for details.")
                     raise
                 self.log("Candidate image policy verified. Activating image...")
-                self.command(["tag", candidate, self.image(agent)])
+                self.command(["tag", image_id, self.image(agent)])
                 self.command(["image", "rm", candidate])
                 self.log("Agent image activated.")
             elif action == "remove":
@@ -487,7 +514,10 @@ class DockerAgents(Operations):
         self, agent: str, inputs: Path, skill: Path, selection: Dict[str, Any], cancelled: threading.Event, deadline: float
     ) -> str:
         """Run a single agent with only the prepared job and selected skill mounted."""
-        self.require_current_image(agent)
+        image_id = self.require_current_image(agent)
+        if image_id != selection.get("image_id"):
+            raise AgentBusy("The selected CLI image changed. Prepare the request again.")
+        options = {key: selection[key] for key in ("model", "effort", "context_window") if key in selection}
         name = self.namespace + "-generate-" + uuid.uuid4().hex
         result: List[str] = []
         incomplete = False
@@ -537,14 +567,14 @@ class DockerAgents(Operations):
                     "type=bind,src=" + str(inputs) + ",dst=/inputs,readonly",
                     "--mount",
                     "type=bind,src=" + str(skill) + ",dst=/skill,readonly",
-                    self.image(agent),
+                    image_id,
                     agent,
                     "generate",
                 ],
                 deadline,
                 cancelled,
                 name,
-                json.dumps(selection),
+                json.dumps(options),
                 receive,
             )
         except AgentExitError:

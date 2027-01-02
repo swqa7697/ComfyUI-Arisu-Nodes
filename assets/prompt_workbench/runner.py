@@ -34,17 +34,10 @@ from events import (
     reports_token_limit,
 )
 from gate import AUDIT
+from prompts import compiled_path, metadata
 from runtime import Runtime, stop_on_signal
 
 BASIC = ("low", "medium", "high")
-TASKS = {
-    "prompt": "Plan and write one standalone H3 clip. Return its complete prompt in one text fence.",
-    "plan": "Design the film and assign a writer to each segment. Return only the design in one json fence using director.schema.",
-    "refine": "Redesign only the selected segment. Return the design and suggestions in one json fence using director.schema.",
-    "revise": "Plan the requested changes to director.targets in film order. Return one json fence using director.schema.",
-    "review": "Check the revised film against the revision plan. Return one json fence using director.schema.",
-    "write": "Write the assigned segment only. Use stable library tags. Return its complete H3 prompt in one text fence.",
-}
 EVENT_LIMIT = 1024 * 1024
 STREAM_LIMIT = 16 * 1024 * 1024
 
@@ -149,11 +142,9 @@ def generate(agent: str, options: Dict[str, Any]):
     director = manifest.get("director")
     stage = director["task"] if director else "prompt"
     design = stage in DIRECTOR_TASKS
-    prompt = (
-        "Use Workbench MCP to read get_context and every guide_documents entry with read_skill. "
-        + TASKS[stage]
-        + "\nAttachment identity index (image order is one-based):\n"
-        + json.dumps(manifest["assets"], ensure_ascii=False)
+    instructions = compiled_path(stage)
+    prompt = "Start with workbench.get_context.\nAttachment identity index (image order is one-based):\n" + json.dumps(
+        manifest["assets"], ensure_ascii=False
     )
     final = ""
     completed = False
@@ -162,7 +153,7 @@ def generate(agent: str, options: Dict[str, Any]):
         prompt_input.write(prompt)
         prompt_input.seek(0)
         process = subprocess.Popen(
-            adapter.command(model, effort, prompt, manifest["assets"], **command_options),
+            adapter.command(model, effort, prompt, manifest["assets"], instructions, **command_options),
             stdin=prompt_input,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -280,7 +271,7 @@ def main():
     signal.signal(signal.SIGTERM, stop_on_signal)
     with Runtime(agent) as runtime:
         if action in ("inspect", "check"):
-            print(json.dumps(adapter.inspect()))
+            print(json.dumps({**adapter.inspect(), "instructions": metadata()}))
         elif action in ("login", "logout"):
             result = subprocess.call(adapter.management(action))
             if action == "logout" and result == 0:

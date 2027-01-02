@@ -1,7 +1,6 @@
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
 web_search = "disabled"
-model_instructions_file = "/opt/workbench/instructions.txt"
 cli_auth_credentials_store = "file"
 project_doc_max_bytes = 0
 

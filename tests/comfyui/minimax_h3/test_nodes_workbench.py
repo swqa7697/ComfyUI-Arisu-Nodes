@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
+import shutil
 import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Tuple
 
 import pytest
 import torch
@@ -17,8 +19,17 @@ from PIL import Image
 from safetensors.torch import save_file
 
 from src.arisu_nodes.common.media import MediaRef, revision_for
-from src.arisu_nodes.minimax_h3 import agent_generation, director_generation, media, nodes, workbench, workbench_execution
-from src.arisu_nodes.minimax_h3.agent_budget import InputBudgetExceeded, retained
+from src.arisu_nodes.minimax_h3 import (
+    agent_api,
+    agent_generation,
+    agent_instructions,
+    director_generation,
+    media,
+    nodes,
+    workbench,
+    workbench_execution,
+)
+from src.arisu_nodes.minimax_h3.agent_budget import InputBudgetExceeded, retained, token_estimate
 from src.arisu_nodes.minimax_h3.agent_context import compile_request
 from src.arisu_nodes.minimax_h3.core import Resource, ResourceBundle, VideoSettings, preparation_graph, workbench_options
 from src.arisu_nodes.minimax_h3.director_task import DirectorTask
@@ -26,7 +37,7 @@ from src.arisu_nodes.minimax_h3.workbench import Generation, Workbench, job_cont
 from src.arisu_nodes.minimax_h3.workbench_context import context_inputs
 from src.arisu_nodes.minimax_h3.workbench_media import stage
 from tests.support.media import make_audio, make_av, make_video
-from tests.support.workbench import h3_prompt
+from tests.support.workbench import cli_image, h3_prompt
 from tests.support.workers import assert_worker_isolated, poison_parent
 
 pytestmark = pytest.mark.comfyui
@@ -412,9 +423,10 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         return real_spawn(arguments, **kwargs)
 
     monkeypatch.setattr(workbench.subprocess, "Popen", isolated)
-    ready = {"docker": True, "agents": {"codex": {"ready": True, "selection": {"model": "test", "effort": "medium"}}}}
+    image_info = cli_image(tmp_path, monkeypatch)
+    ready = {"docker": True, "agents": {"codex": {**image_info, "ready": True, "selection": {"model": "test", "effort": "medium"}}}}
     monkeypatch.setattr(owner.agents, "status", lambda: ready)
-    monkeypatch.setattr(owner.agents, "require_current_image", lambda agent: None)
+    monkeypatch.setattr(owner.agents, "require_current_image", lambda agent: image_info["image_id"])
 
     clock = [1000.0]
     monkeypatch.setattr(
@@ -608,7 +620,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     assert grouped["motion"]["delivered_duration_seconds"] == (145 - 22 - 17) / 24
     # A direct delivery remaps the two video timelines without changing the CLI manifest.
     limits = {"max_images": 10, "context_tokens": 64000, "image_types": ["image/webp"], "max_request_bytes": 1048576}
-    grouped_job.selection = {"capabilities": limits, "generation": {"output_tokens": 2048}}
+    grouped_job.selection = image_info
     guide = mixed / "skill"
     guide.mkdir()
     # A shared writer illustrates Director mount paths and uses short names for local references.
@@ -630,7 +642,7 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
     (guide / "voice.txt").write_text("Shadowed by the sibling.", encoding="utf-8")
     (guide / "private.md").write_text("Do not disclose this.", encoding="utf-8")
     grouped_job.options["skill"] = "custom:chosen"
-    (mixed / "context.json").write_text(compile_request(grouped_job, "prompt", grouped, None, cli=True).request.text)
+    (mixed / "context.json").write_text(compile_request(grouped_job, "prompt", grouped, None).request.text)
     monkeypatch.syspath_prepend(str(workbench.ASSETS))
     validated = importlib.import_module("contract").context(mixed)
     assert validated["workbench"] == "prompt" and validated["motion"]["previous_prompt"] == grouped_job.previous_prompt
@@ -644,6 +656,8 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
             asset["note"]
             == {"first": "", "ref": "red coat", "video": "slow camera", "second-video": "fast camera", "motion": ""}[asset["resource_id"]]
         )
+    grouped_job.options["agent"] = "native"
+    grouped_job.selection = {"capabilities": limits, "generation": {"output_tokens": 2048}}
     delivery = compile_request(grouped_job, "prompt", grouped, None)
     assert set(delivery.documents) == {
         "custom:chosen / SKILL.md",
@@ -666,6 +680,8 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
         prepared = [row for row in grouped["assets"] if row["resource_id"] == reference["id"]]
         assert sent[0]["id"] == prepared[0]["id"] and sent[-1]["id"] == prepared[-1]["id"]
     assert submitted["motion"]["stills"][-1] == grouped["motion"]["stills"][-1]
+    with monkeypatch.context() as isolated:
+        _check_instructions(grouped_job, grouped, isolated)
     # Both locks and all independent images survive the 15 to 10 reduction.
     grouped_job.motion = []
     owner.cache_motion(grouped_job, "full-motion", [Image.new("RGB", (16, 16), (n, 0, 0)) for n in range(10)])
@@ -715,6 +731,180 @@ def test_workbench_stages_crops_refuses_escapes_and_cancellation_retains_guard(t
 
     # A staged film reuses these media, with a different order and role for the still.
     _direct_film(tmp_path, user, payload)
+
+
+def _check_instructions(job: Generation, context: Dict[str, Any], patch: pytest.MonkeyPatch):
+    """Compare bytes delivered before and after a change to one packaged source."""
+    prompts = importlib.import_module("prompts")
+    base = job.directory / "pack"
+    parts = shutil.copytree(workbench.ASSETS / "instructions", base / "instructions")
+    patch.setattr(agent_instructions, "ASSETS", base)
+    guide = job.directory / "skill"
+    key = job.options["skill"]
+    director = SimpleNamespace(writer_folders={key: guide})
+    direction = {"mode": "prompts", "segments": [{"skill": key}], "targets": ["a"]}
+    direct = {
+        **job.selection,
+        "model": "local",
+        "generation": {"output_tokens": 2048, "structured_output": "fenced_json", "max_tokens_field": "max_tokens"},
+    }
+
+    def capture(name: str) -> Dict[Tuple[str, str], bytes]:
+        patch.setattr(prompts, "COMPILED", base / name)
+        prompts.build(parts, prompts.COMPILED)
+        cli = {"instructions": prompts.metadata()}
+        requests = {}
+        for phase in ("prompt", "plan", "refine", "revise", "review", "write"):
+            scope = {**direction, "task": phase}
+            data = context if phase == "prompt" else {**context, "workbench": "director", "director": scope}
+            schema = None if phase in ("prompt", "write") else director_generation.response_schema(phase, "fenced_json", scope)
+            for agent in ("codex", "grok", "api", "native"):
+                profile = cli if agent in ("codex", "grok") else direct
+                selected = replace(job, options={**job.options, "agent": agent}, selection=profile, director=director)
+                delivery = compile_request(selected, phase, data, schema)
+                request = delivery.request
+                if profile is cli:
+                    assert not request.system
+                    body = prompts.compiled_path(phase).read_bytes()
+                elif agent == "api":
+                    body = json.loads(agent_api.payload(profile, request))["messages"][0]["content"].encode()
+                else:
+                    body = request.system.encode()
+                assert delivery.system_digest == hashlib.sha256(body).hexdigest(), (agent, phase)
+                requests[agent, phase] = body
+            assert requests["codex", phase] == requests["grok", phase]
+            assert requests["api", phase] == requests["native", phase]
+        return requests
+
+    original = capture("baseline")
+    # A CLI schema is counted once in the manifest. The system prompt consumes
+    # context space but none of the 1 MiB mounted metadata allowance.
+    grok = replace(job, options={**job.options, "agent": "grok"}, selection={"instructions": prompts.metadata()})
+    scope = {**direction, "task": "review"}
+    data = {**context, "workbench": "director", "director": scope}
+    schema = director_generation.response_schema("review", "fenced_json", scope)
+    request = compile_request(grok, "review", data, schema).request
+    manifest = json.loads(request.text)
+    assert manifest["director"]["schema"] == schema
+    size = (
+        len(original["grok", "review"])
+        + len(request.text.encode())
+        + sum((guide / name).stat().st_size for name in manifest["guide_documents"])
+    )
+    grok.selection["context_window"] = token_estimate(size, len(request.images), 64000, 0)
+    compile_request(grok, "review", data, schema)
+    grok.selection["context_window"] -= 1
+    with pytest.raises(InputBudgetExceeded):
+        compile_request(grok, "review", data, schema)
+    del grok.selection["context_window"]
+    data["requirements"] += "x" * (1024 * 1024 - len(request.text.encode()))
+    compile_request(grok, "review", data, schema)
+    data["requirements"] += "x"
+    with pytest.raises(InputBudgetExceeded):
+        compile_request(grok, "review", data, schema)
+
+    for part in ("review", "direct", "cli", "common"):
+        path = parts / (part + ".txt")
+        saved = path.read_bytes()
+        path.write_bytes(saved + "临时规则".encode())
+        updated = capture(part)
+        for (agent, phase), body in original.items():
+            protocol = "cli" if agent in ("codex", "grok") else "direct"
+            assert (updated[agent, phase] != body) == (part in ("common", phase, protocol)), (part, agent, phase)
+        path.write_bytes(saved)
+
+    def check_guides(selected: Generation, phase: str, data: Dict[str, Any], *references: str):
+        """Compare the CLI reading list with the documents delivered inline for this assignment."""
+        schema = None if phase in ("prompt", "write") else director_generation.response_schema(phase, "fenced_json", data["director"])
+        cli = replace(selected, options={**selected.options, "agent": "grok"}, selection=grok.selection)
+        mounted = compile_request(cli, phase, data, schema)
+        inline = compile_request(selected, phase, data, schema)
+        names = json.loads(mounted.request.text)["guide_documents"]
+        assert names == ["SKILL.md", *(f"references/{name}.md" for name in references)], phase
+        assert mounted.mount is not None
+        assert mounted.documents == inline.documents
+        assert [doc["text"] for doc in json.loads(inline.request.text)["guides"]] == [
+            (mounted.mount / name).read_text(encoding="utf-8") for name in names
+        ]
+
+    # A change in the guide or in motion evidence must never select another task.
+    writers = {}
+    for name in ("custom:chosen", "bundled:no-ref", "bundled:with-ref"):
+        directory = job.directory
+        if name.startswith("bundled:"):
+            directory = base / name.removeprefix("bundled:")
+            writers[name] = shutil.copytree(workbench.ASSETS / "skills" / "writing" / directory.name, directory / "skill")
+            for image in job.directory.glob("*.webp"):
+                shutil.copyfile(image, directory / image.name)
+        writer = replace(job, directory=directory, options={**job.options, "skill": name})
+        for data in (context, job_context(replace(writer, motion=[]), [], ResourceBundle())):
+            delivery = compile_request(writer, "prompt", data, None)
+            assert delivery.request.system.encode() == original["native", "prompt"]
+            assert any(doc.endswith("motion-context.md") for doc in delivery.documents) == (
+                name.startswith("bundled:") and data["motion"]["present"]
+            )
+        if name in writers:
+            check_guides(writer, "prompt", context, "practical-tips", "prompt", "motion-context")
+
+    directory = base / "sequence-director"
+    shutil.copytree(workbench.ASSETS / "skills" / "director" / directory.name, directory / "skill")
+    film = replace(
+        job,
+        directory=directory,
+        options={**job.options, "skill": "bundled:sequence-director"},
+        director=SimpleNamespace(writer_folders=writers),
+    )
+    empty = job_context(replace(job, motion=[]), [], ResourceBundle())
+    planning = {**empty, "workbench": "director", "director": {**direction, "task": "plan"}}
+    checking = {**planning, "director": {**direction, "task": "review"}}
+    check_guides(film, "review", checking, "review", "suggestions")
+    review_guide = directory / "skill" / "references" / "review.md"
+    review_guide.unlink()
+    with pytest.raises(ValueError, match="guide document"):
+        check_guides(film, "review", checking, "review", "suggestions")
+    review_guide.symlink_to("plan.md")
+    with pytest.raises(ValueError, match="guide document"):
+        check_guides(film, "review", checking, "review", "suggestions")
+    check_guides(film, "plan", planning, "design", "plan")
+    check_guides(film, "refine", {**planning, "director": {**direction, "task": "refine"}}, "design", "refine", "suggestions")
+    check_guides(film, "revise", {**planning, "director": {**direction, "task": "revise"}}, "revise", "suggestions")
+
+    for name in writers:
+        scope = {"task": "write", "segments": [{"skill": name}]}
+        clip = {**empty, "workbench": "director", "director": scope}
+        check_guides(film, "write", clip, "practical-tips", "director")
+        # A planned continuation can lack stills. A blank original still needs revision instructions.
+        clip["motion"] = {**empty["motion"], "context_length": 22}
+        check_guides(film, "write", clip, "practical-tips", "director", "motion-context")
+        scope["original_prompt"] = ""
+        check_guides(film, "write", clip, "practical-tips", "director", "revision", "motion-context")
+        scope.update(original_prompt="The train arrives.", revision_plan={})
+        check_guides(film, "write", {**clip, "motion": empty["motion"]}, "practical-tips", "director", "revision")
+
+    review = {**context, "workbench": "director", "director": {**direction, "task": "review"}}
+    for phase, data, invalid_schema in (
+        ("../review", context, None),
+        ("prompt", context, {}),
+        ("prompt", {**context, "director": direction}, None),
+        ("write", context, None),
+        ("review", {**context, "workbench": "director", "director": {**direction, "task": "plan"}}, None),
+        ("review", review, None),
+        ("review", review, director_generation.response_schema("plan", "fenced_json", direction)),
+        ("write", {**review, "director": {**direction, "task": "write"}}, schema),
+    ):
+        with pytest.raises(ValueError):
+            compile_request(job, phase, data, invalid_schema)
+    path = parts / "prompt.txt"
+    for invalid in (b" \n", b"\xff", b"x" * 65537):
+        path.write_bytes(invalid)
+        with pytest.raises(ValueError):
+            compile_request(job, "prompt", context, None)
+    path.unlink()
+    with pytest.raises(ValueError):
+        compile_request(job, "prompt", context, None)
+    path.symlink_to(guide / "SKILL.md")
+    with pytest.raises(ValueError):
+        compile_request(job, "prompt", context, None)
 
 
 def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
@@ -965,6 +1155,25 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
             assert info["revision_plan"]["global_rules"] == "Blue coat" and info["request"] == "Blue coat"
             return accept("```text\n" + h3_prompt("Blue <Picture 1>.") + "\n```", data["assets"])
         assert phase == "review"
+        assert info["suggestion_targets"] == ["wave"]
+        if split and not info["grouped"]:
+            # The full request fits exactly until the context window loses one token.
+            full = compile_request(job, phase, data, progress["schema"])
+            size = len(full.request.text.encode()) + len(full.request.system.encode())
+            limits["context_tokens"] = token_estimate(size, len(full.images), 64000, 2048) + 2048
+            compile_request(job, phase, data, progress["schema"])
+            limits["context_tokens"] -= 1
+        compile_request(job, phase, data, progress["schema"])
+        if info["grouped"]:
+            [current] = info["targets"]
+            other = next(key for key in targets if key != current)
+            check = {**info["revision_plan"]["coverage"][0], "status": "warning", "detail": f"Check the join with {other}."}
+            response = {"version": 1, "checks": [check], "corrections": [], "suggestions": []}
+            for field in ("corrections", "suggestions"):
+                with pytest.raises(ValueError):
+                    accept(json.dumps({**response, field: [{**suggestions[0], "segment_id": other}]}), [])
+            response["suggestions"] = [{**suggestions[0], "segment_id": info["suggestion_targets"][0]}]
+            return accept(json.dumps(response), [])
         assert [s["prompt"] for s in info["segments"]] == [
             h3_prompt("Blue <Picture:coat>. <Audio:bell>"),
             "Turn.",
@@ -977,9 +1186,16 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
                 accept(json.dumps({**response, **invalid}), [])
         return accept(json.dumps(response), [])
 
-    revised = json.loads(director_generation.generate(job, context, batch))
-    assert [s["id"] for s in revised["changes"]] == targets and revised["review"]["checks"]
-    assert task.document["segments"] == film["segments"] and revised["changes"][1]["bindings"] == end["bindings"]
+    job.options["skill"] = "bundled:sequence-director"
+    job.selection["generation"]["output_tokens"] = 2048
+    limits = {"max_images": 64, "context_tokens": 64000, "image_types": ["image/webp"], "max_request_bytes": 1048576}
+    job.selection["capabilities"] = limits
+    for split in (False, True):
+        revised = json.loads(director_generation.generate(job, context, batch))
+        assert [s["id"] for s in revised["changes"]] == targets and revised["review"]["checks"]
+        assert task.document["segments"] == film["segments"] and revised["changes"][1]["bindings"] == end["bindings"]
+        if split:
+            assert [s["segment_id"] for s in revised["suggestions"]] == ["wave"]
 
     # Revise the entire sequence. Split an oversized review without dropping either side of the join.
     graph["d"]["inputs"]["film_json"] = json.dumps(original)
@@ -1014,6 +1230,7 @@ def _direct_film(tmp_path: Path, user: Path, payload: Dict[str, Any]):
             if info["selected"] == "wave":
                 assert info["previous"]["prompt"] == h3_prompt("Blue.") and not data["motion"]["present"]
             return accept("```text\n" + h3_prompt("Blue.", references=info["selected"] == "arrival") + "\n```", data["assets"])
+        assert info["suggestion_targets"] == []
         if not info["grouped"]:
             raise InputBudgetExceeded("Comparison too large")
         assert all(s["prompt"] for s in info["segments"])

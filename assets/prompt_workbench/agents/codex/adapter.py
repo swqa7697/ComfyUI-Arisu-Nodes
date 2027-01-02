@@ -70,7 +70,7 @@ def inspect() -> Dict[str, Any]:
     }
 
 
-def command(model: str, effort: str, prompt: str, assets: List[Dict[str, Any]]) -> List[str]:
+def command(model: str, effort: str, prompt: str, assets: List[Dict[str, Any]], instructions: Path) -> List[str]:
     cache = Path("/home/agent/.codex/models_cache.json")
     data = json.loads(read_text(cache, 16 * 1024 * 1024))
     models = data.get("models", [])
@@ -86,6 +86,7 @@ def command(model: str, effort: str, prompt: str, assets: List[Dict[str, Any]]) 
     catalog_path = Path("/home/agent/workbench-models.json")
     catalog_path.write_text(json.dumps({"models": models}))
     arguments = ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "--json", "--ignore-rules", "--model", model]
+    arguments += ["-c", "model_instructions_file=" + json.dumps(str(instructions))]
     arguments += ["-c", "model_catalog_json=" + json.dumps(str(catalog_path))]
     if effort:
         arguments += ["-c", "model_reasoning_effort=" + json.dumps(effort)]
