@@ -110,6 +110,11 @@ def _documents(root: Path, key: str, stage: str, context: Dict[str, Any]) -> Dic
     bundled = key.startswith("bundled:")
     pending = ["SKILL.md"]
     if bundled:
+        if stage in ("prompt", "write"):
+            # Ref2VA uses the base guide's shot, camera, dialogue and sound conventions.
+            pending.append("references/base-en.txt")
+            if key == "bundled:with-ref":
+                pending.append("references/ref-en.txt")
         pending.extend(f"references/{name}.md" for name in _BUNDLED_REFERENCES[stage])
         # An empty original still has a revision scope. A planned overlap can lack footage.
         if stage == "write" and "original_prompt" in context["director"]:

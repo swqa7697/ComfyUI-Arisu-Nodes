@@ -190,7 +190,13 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
     manifest = {
         "version": 3,
         "workbench": "prompt",
-        "guide_documents": ["SKILL.md", "references/prompt.md", "references/practical-tips.md"],
+        "guide_documents": [
+            "SKILL.md",
+            "references/base-en.txt",
+            *(["references/ref-en.txt"] if images else []),
+            "references/practical-tips.md",
+            "references/prompt.md",
+        ],
         "hybrid_tags": {},
         "duration_seconds": frames / 24,
         "frame_count": frames,

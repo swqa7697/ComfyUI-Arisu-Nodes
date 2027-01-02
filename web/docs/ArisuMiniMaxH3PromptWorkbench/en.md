@@ -87,6 +87,8 @@ can still cause reloads or recomputation.
 
 The bundled **with-ref** writer produces six fields for Ref2VA or Hybrid. **no-ref** produces three fields for T2VA, I2VA, FL2VA or L2VA. Workbench checks their fields and 7,000-character limit per clip. The same writer works in two modes across Docker, API and local models.
 
+Both writers use the full official MiniMax H3 [base guide](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/base-en.txt) for shots, camera movement, dialogue and sound. **with-ref** also uses the [full-reference guide](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/ref-en.txt) for the six fields and media labels. Workbench supplies local copies on every writing call, including segment revisions. The guides count toward the context limit and can increase API costs. Check **Review inputs** before approval.
+
 - With `workbench` set to `prompt`, the writer analyzes the supplied media, decides how to stage the action and writes one clip. Use the numbered slots in `hybrid_tags`. Only a Prompt continuation can include `motion.previous_prompt`.
 - With `director.task` set to `write`, the writer follows the approved segment, its assigned references and the adjacent story beats. Use stable library IDs such as `<Picture:coat>` for bound media. A continuation follows the segment's transition, even when there is no footage yet.
 

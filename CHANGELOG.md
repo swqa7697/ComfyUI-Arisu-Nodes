@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Limit system instructions and required bundled guide documents to the current Workbench task for Codex, Grok, API profiles and local models. Select **Update CLI** for each installed CLI provider before generating.
+- Include the full official MiniMax H3 base guide with both bundled writers and the full reference guide with **with-ref**. Each writing call uses more context and can cost more on metered APIs.
 
 ## [1.6.0] - 2026-12-30
 
