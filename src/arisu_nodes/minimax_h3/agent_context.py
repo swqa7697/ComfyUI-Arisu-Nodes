@@ -14,6 +14,7 @@ from ..common.core import relative_path
 from . import director_generation
 from .agent_backends import GenerationRequest
 from .agent_budget import InputBudgetExceeded, retained, token_estimate
+from .agent_guides import DOCUMENT_LIMIT, read_manifest
 from .agent_instructions import STAGES, direct_system
 from .core import AGENT_IDS, order_picture_items
 from .workbench_images import IMAGE_LIMIT, PROCESSING
@@ -27,14 +28,6 @@ Example of the wrapping only. Replace the sample sentence with the full prompt f
 The camera slowly follows a paper boat as it drifts under a bridge.
 ```"""
 _TOOL = re.compile(r"\b(?:get_context|read_skill|MCP|shell|browse the web)\b", re.IGNORECASE)
-_BUNDLED_REFERENCES = {
-    "prompt": ("practical-tips", "prompt"),
-    "plan": ("design", "plan"),
-    "refine": ("design", "refine", "suggestions"),
-    "revise": ("revise", "suggestions"),
-    "review": ("review", "suggestions"),
-    "write": ("practical-tips", "director"),
-}
 _DOCUMENT_PATH = r"[\w./-]+\.(?:md|txt)"
 _REFERENCE = re.compile(
     r"""\[[^\[\]\r\n]*\]\((?P<link>[^()\r\n]*)\)"""
@@ -105,17 +98,10 @@ def _custom_references(root: Path, parent: Path, text: str) -> Iterator[str]:
             raise ValueError(f"Missing guide document '{relative}' in the selected guide.")
 
 
-def _documents(root: Path, key: str, stage: str, context: Dict[str, Any]) -> Dict[str, str]:
-    """Select bundled guides or follow explicit text references inside a staged custom guide."""
-    bundled = key.startswith("bundled:")
-    pending = ["SKILL.md"]
-    if bundled:
-        pending.extend(f"references/{name}.md" for name in _BUNDLED_REFERENCES[stage])
-        # An empty original still has a revision scope. A planned overlap can lack footage.
-        if stage == "write" and "original_prompt" in context["director"]:
-            pending.append("references/revision.md")
-        if stage in ("prompt", "write") and context["motion"]["context_length"]:
-            pending.append("references/motion-context.md")
+def _documents(root: Path, stage: str, context: Dict[str, Any]) -> Dict[str, str]:
+    """Load the declared selection or follow local references in an unconfigured guide."""
+    manifest = read_manifest(root)
+    pending = manifest.select(stage, context) if manifest is not None else ["SKILL.md"]
     pending.reverse()
     resolved_root = root.resolve()
     checked_folders = {root}
@@ -124,26 +110,30 @@ def _documents(root: Path, key: str, stage: str, context: Dict[str, Any]) -> Dic
         name = pending.pop()
         if name in result:
             continue
+        if len(result) >= 128:
+            raise ValueError("The task exceeds the limit of 128 guide documents including SKILL.md.")
         relative = Path(name)
         path = root / relative
         try:
-            if len(result) >= 128 or ".." in relative.parts or relative.is_absolute():
+            if ".." in relative.parts or relative.is_absolute():
                 raise ValueError
-            # The staged tree is immutable. Resolve each folder once and reject links at every leaf.
+            # The staged tree is immutable. Resolve each folder once and reject links at every level.
             if path.parent not in checked_folders:
-                if not path.parent.resolve().is_relative_to(resolved_root):
+                if path.parent.resolve() != resolved_root / relative.parent:
                     raise ValueError
                 checked_folders.add(path.parent)
             info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+            if not stat.S_ISREG(info.st_mode) or info.st_size > DOCUMENT_LIMIT:
                 raise ValueError
             text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise ValueError(f"Missing required guide document '{name[:256]}'.") from None
         except (OSError, RuntimeError, ValueError):
             raise ValueError("A required guide document is missing, unsafe or too large.") from None
         if not text.strip() or "\x00" in text:
             raise ValueError("A required guide document is empty or invalid.")
         result[name] = text
-        if not bundled:
+        if manifest is None:
             pending.extend(_custom_references(root, path.parent, text))
     return result
 
@@ -244,7 +234,7 @@ def compile_request(job: Any, stage: str, context: Dict[str, Any], schema: Optio
     if stage == "write":
         key = context["director"]["segments"][0]["skill"]
         root = job.director.writer_folders[key]
-    selected = _documents(root, key, stage, context)
+    selected = _documents(root, stage, context)
     documents = {}
     guides = []
     warnings = []

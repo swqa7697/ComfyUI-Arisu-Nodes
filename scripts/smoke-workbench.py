@@ -20,6 +20,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.arisu_nodes.minimax_h3.agent_docker import ASSETS, LABEL, POLICY_REVISION, PROVIDER_LABEL, DockerAgents
+from src.arisu_nodes.minimax_h3.agent_guides import read_manifest
 from src.arisu_nodes.minimax_h3.core import finalized_markdown
 
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAAA80lEQVR4nO3cQQ3DQAwAwaYqj2BJ2QRR2YRLmARBuh9L7WMGgHVa+Wfplm0/H9x7/voB/06gIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoChdfUoOOzTo2a8p44+dmgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQGHx0eR3NigIFAQKAgWBgkBBoCBQECgIFAQKAgWBgkBBoCBQECgIFAQKAgWBgkDhAg0rBtfVCHsHAAAAAElFTkSuQmCC"
@@ -131,12 +132,14 @@ with tempfile.TemporaryDirectory() as empty, Runtime(agent, auth=pathlib.Path(em
     assert voice['speaking_style'] == {'articulation':'crisp','prosody':'gentle rise and fall'}
     assert 'observed_delivery' not in voice and not list(pathlib.Path('/inputs').glob('*.wav'))
     for path in metadata['guide_documents']:
-        assert call('read_skill', {'path': path})['content'][0]['text'].strip()
+        document = call('read_skill', {'path': path})
+        assert not document.get('_meta') and document['content'][0]['text'].strip()
     assert metadata['motion']['previous_prompt'] == 'A slow dolly through the trees. Wind rises over a quiet piano score.'
     assert metadata['assets'][-1]['note'] == ''
     assert contained_file(pathlib.Path('/inputs'), 'pixel.webp').read_bytes() == pathlib.Path('/inputs/pixel.webp').read_bytes()
     names = ('mcp__workbench__get_context','mcp__workbench__read_skill','view_image','apply_patch','Bash') if agent == 'codex' else ('workbench__get_context','workbench__read_skill','read_file','edit_file','bash')
-    cases = [(names[0],{},True),(names[1],{'path':'SKILL.md'},True),(names[2],{'path':'/inputs/pixel.webp'},False),
+    cases = [(names[0],{},True),(names[1],{'path':'SKILL.md'},True),(names[1],{'path':'references/director.md'},False),
+             (names[2],{'path':'/inputs/pixel.webp'},False),
              (names[2],{'path':'/auth/auth.json'},False),(names[2],{'path':'/inputs/../auth/auth.json'},False),
              (names[1],{'path':'../auth/auth.json'},False),(names[3],{'path':'/tmp/code.py','content':'forbidden'},False),
              (names[4],{'command':'touch /tmp/forbidden'},False),('web_search',{'query':'news'},False),('unknown',{},False)]
@@ -190,7 +193,6 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
     manifest = {
         "version": 3,
         "workbench": "prompt",
-        "guide_documents": ["SKILL.md", "references/prompt.md", "references/practical-tips.md"],
         "hybrid_tags": {},
         "duration_seconds": frames / 24,
         "frame_count": frames,
@@ -211,8 +213,10 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
             "delivered_duration_seconds": (frames - overlap - 17) / 24,
         },
     }
+    guide = read_manifest(ASSETS / "skills" / "writing" / ("with-ref" if images else "no-ref"))
+    assert guide is not None
+    manifest["guide_documents"] = guide.select("prompt", manifest)
     if images:
-        manifest["guide_documents"].append("references/motion-context.md")
         manifest["hybrid_tags"] = {"<Picture 1>": "reference", "<Video 1>": "video", "<Audio 1>": "audio"}
         for identifier, role in (
             ("first", "first_keyframe"),

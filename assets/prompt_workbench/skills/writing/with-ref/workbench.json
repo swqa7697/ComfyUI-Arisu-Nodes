@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "common": ["references/base-en.txt", "references/ref-en.txt", "references/practical-tips.md"],
+  "tasks": {
+    "prompt": ["references/prompt.md"],
+    "write": ["references/director.md"]
+  },
+  "conditions": {
+    "revision": ["references/revision.md"],
+    "motion_context": ["references/motion-context.md"]
+  }
+}

@@ -225,10 +225,14 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
             custom = owner.directory / "skills" / "handwritten"
             custom.mkdir(parents=True)
             (custom / "SKILL.md").write_text("Write in short sentences.")
+            (custom / "changes.txt").write_text("Preserve the approved dialogue.")
+            (custom / "workbench.json").write_text(json.dumps({"version": 1, "conditions": {"revision": ["changes.txt"]}}))
             planner = owner.directory / "skills" / "director" / "handwritten"
             planner.mkdir(parents=True)
-            (planner / "SKILL.md").write_text("Plan circular stories. See [Arc](arc.md).")
+            (planner / "SKILL.md").write_text("Plan circular stories. See [Arc](arc.md) and [Examples](examples.md).")
             (planner / "arc.md").write_text("Open and close on the brass lock.")
+            (planner / "examples.md").write_text("Keep these unused examples private.")
+            (planner / "workbench.json").write_text(json.dumps({"version": 1, "tasks": {"plan": ["arc.md"]}}))
             manual = owner.directory / "skills" / "writing" / "story"
             manual.mkdir(parents=True)
             (manual / "SKILL.md").write_text("Write a single story.")
@@ -331,6 +335,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 assert context["motion"]["notes"] == context["motion"]["audio_notes"] == ""
                 assert {path.name for path in directory.iterdir()} == {"context.json", *(a["file"] for a in context["assets"])}
                 assert all((skill / name).is_file() for name in context["guide_documents"])
+                assert {p.relative_to(skill).as_posix() for p in skill.rglob("*") if p.is_file()} == set(context["guide_documents"])
                 assert all("path" not in row for row in task["writing_skills"])
                 assert not (skill / "writing").exists()
                 if task["task"] == "write":
@@ -342,6 +347,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                     assert {r["id"] for r in task["library"]} == {b["asset_id"] for b in assignment["bindings"]}
                     if task["request"]:
                         assert (skill / "SKILL.md").read_bytes() == (custom / "SKILL.md").read_bytes()
+                        assert context["guide_documents"] == ["SKILL.md", "changes.txt"]
                         assert task["original_prompt"] == document["segments"][1]["prompt"]
                         assert task["previous"]["prompt"] == segments[0]["prompt"]
                         if task["request"] == "Slow the action":
@@ -377,6 +383,7 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
                 if task["task"] == "plan":
                     assert (skill / "SKILL.md").read_bytes() == (planner / "SKILL.md").read_bytes()
                     assert "arc.md" in context["guide_documents"]
+                    assert "examples.md" not in context["guide_documents"]
                     assert context["motion"]["context_length"] == context["motion"]["audio_context_length"] == 0
                     assert (task["segments"], task["outline"], task["continuity"], task["coverage"]) == ([], "", "", {})
                     assert task["film"]["target_runtime"] == "2 min"

@@ -1,4 +1,4 @@
 Use only the following two MCP tools. First call workbench.get_context.
 Then call workbench.read_skill for each document listed in guide_documents,
 including SKILL.md. Use exact paths relative to this task's mounted guide.
-Read supporting documents only within that guide.
+Ignore links to documents outside guide_documents.

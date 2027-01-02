@@ -820,16 +820,20 @@ def _check_instructions(job: Generation, context: Dict[str, Any], patch: pytest.
         mounted = compile_request(cli, phase, data, schema)
         inline = compile_request(selected, phase, data, schema)
         names = json.loads(mounted.request.text)["guide_documents"]
-        assert names == ["SKILL.md", *(f"references/{name}.md" for name in references)], phase
+        assert names == ["SKILL.md", *(f"references/{name}" for name in references)], phase
         assert mounted.mount is not None
         assert mounted.documents == inline.documents
-        assert [doc["text"] for doc in json.loads(inline.request.text)["guides"]] == [
-            (mounted.mount / name).read_text(encoding="utf-8") for name in names
-        ]
+        expected = [(mounted.mount / name).read_text(encoding="utf-8") for name in names]
+        assert [doc["text"] for doc in json.loads(inline.request.text)["guides"]] == expected
+        api = replace(selected, options={**selected.options, "agent": "api"}, selection=direct)
+        remote = compile_request(api, phase, data, schema)
+        content = json.loads(agent_api.payload(direct, remote.request))["messages"][1]["content"]
+        assert [doc["text"] for doc in json.loads(content[0]["text"])["guides"]] == expected
 
     # A change in the guide or in motion evidence must never select another task.
     writers = {}
-    for name in ("custom:chosen", "bundled:no-ref", "bundled:with-ref"):
+    manuals = {"bundled:no-ref": ("base-en.txt",), "bundled:with-ref": ("base-en.txt", "ref-en.txt")}
+    for name in ("custom:chosen", *manuals):
         directory = job.directory
         if name.startswith("bundled:"):
             directory = base / name.removeprefix("bundled:")
@@ -844,7 +848,7 @@ def _check_instructions(job: Generation, context: Dict[str, Any], patch: pytest.
                 name.startswith("bundled:") and data["motion"]["present"]
             )
         if name in writers:
-            check_guides(writer, "prompt", context, "practical-tips", "prompt", "motion-context")
+            check_guides(writer, "prompt", context, *manuals[name], "practical-tips.md", "prompt.md", "motion-context.md")
 
     directory = base / "sequence-director"
     shutil.copytree(workbench.ASSETS / "skills" / "director" / directory.name, directory / "skill")
@@ -857,29 +861,71 @@ def _check_instructions(job: Generation, context: Dict[str, Any], patch: pytest.
     empty = job_context(replace(job, motion=[]), [], ResourceBundle())
     planning = {**empty, "workbench": "director", "director": {**direction, "task": "plan"}}
     checking = {**planning, "director": {**direction, "task": "review"}}
-    check_guides(film, "review", checking, "review", "suggestions")
+    # The same custom guide can keep a complete index without selecting its links or their dependencies.
+    rules = guide / "workbench.json"
+    manifest = {
+        "version": 1,
+        "common": ["references/cast.md"],
+        "tasks": {"prompt": ["references/cast.md", "references/example.txt"], "review": ["references/missing.md"]},
+        "conditions": {"motion_context": ["references/tail.md"], "revision": ["references/voice.txt"]},
+    }
+    (guide / "references" / "tail.md").write_text("Continue the motion.")
+    rules.write_text(json.dumps(manifest))
+    check_guides(job, "prompt", empty, "cast.md", "example.txt")
+    check_guides(job, "prompt", context, "cast.md", "example.txt", "tail.md")
+    check_guides(job, "plan", planning, "cast.md")
+    with pytest.raises(ValueError, match="guide document"):
+        check_guides(job, "review", checking)
+    revised = {**planning, "director": {**direction, "task": "write", "original_prompt": ""}}
+    check_guides(replace(job, director=director), "write", revised, "cast.md", "voice.txt")
+    for invalid in (
+        '{"version":1,',
+        '{"version":1,"version":1}',
+        '{"version":true}',
+        '{"version":2}',
+        '{"version":1,"task":{}}',
+        '{"version":1,"tasks":{"unknown":[]}}',
+        '{"version":1,"conditions":{"unknown":[]}}',
+        '{"version":1,"common":"cast.md"}',
+        '{"version":1,"common":[null]}',
+        '{"version":1,"common":["director.json"]}',
+        '{"version":1,"common":[" private.md"]}',
+        '{"version":1,"common":["private.md/."]}',
+        '{"version":1,"common":["%2e%2e/private.md"]}',
+        '{"version":1,"tasks":{"review":["../private.md"]}}',
+    ):
+        rules.write_text(invalid)
+        with pytest.raises(ValueError, match=r"workbench\.json"):
+            compile_request(job, "prompt", empty, None)
+    rules.unlink()
+    check_guides(film, "review", checking, "review.md", "suggestions.md")
     review_guide = directory / "skill" / "references" / "review.md"
     review_guide.unlink()
     with pytest.raises(ValueError, match="guide document"):
-        check_guides(film, "review", checking, "review", "suggestions")
+        check_guides(film, "review", checking, "review.md", "suggestions.md")
     review_guide.symlink_to("plan.md")
     with pytest.raises(ValueError, match="guide document"):
-        check_guides(film, "review", checking, "review", "suggestions")
-    check_guides(film, "plan", planning, "design", "plan")
-    check_guides(film, "refine", {**planning, "director": {**direction, "task": "refine"}}, "design", "refine", "suggestions")
-    check_guides(film, "revise", {**planning, "director": {**direction, "task": "revise"}}, "revise", "suggestions")
+        check_guides(film, "review", checking, "review.md", "suggestions.md")
+    check_guides(film, "plan", planning, "design.md", "plan.md")
+    check_guides(film, "refine", {**planning, "director": {**direction, "task": "refine"}}, "design.md", "refine.md", "suggestions.md")
+    check_guides(film, "revise", {**planning, "director": {**direction, "task": "revise"}}, "revise.md", "suggestions.md")
 
-    for name in writers:
+    for name, folder in writers.items():
         scope = {"task": "write", "segments": [{"skill": name}]}
         clip = {**empty, "workbench": "director", "director": scope}
-        check_guides(film, "write", clip, "practical-tips", "director")
+        required = (*manuals[name], "practical-tips.md", "director.md")
+        check_guides(film, "write", clip, *required)
         # A planned continuation can lack stills. A blank original still needs revision instructions.
         clip["motion"] = {**empty["motion"], "context_length": 22}
-        check_guides(film, "write", clip, "practical-tips", "director", "motion-context")
+        check_guides(film, "write", clip, *required, "motion-context.md")
         scope["original_prompt"] = ""
-        check_guides(film, "write", clip, "practical-tips", "director", "revision", "motion-context")
+        check_guides(film, "write", clip, *required, "revision.md", "motion-context.md")
         scope.update(original_prompt="The train arrives.", revision_plan={})
-        check_guides(film, "write", {**clip, "motion": empty["motion"]}, "practical-tips", "director", "revision")
+        check_guides(film, "write", {**clip, "motion": empty["motion"]}, *required, "revision.md")
+
+        (folder / "references" / manuals[name][-1]).unlink()
+        with pytest.raises(ValueError, match="guide document"):
+            compile_request(film, "write", clip, None)
 
     review = {**context, "workbench": "director", "director": {**direction, "task": "review"}}
     for phase, data, invalid_schema in (

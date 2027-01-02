@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from ..common.media import MediaRef, revision_for, source_file
 from . import director
+from .agent_guides import DOCUMENT_LIMIT, MANIFEST, open_document, read_manifest
 from .core import (
     CLIP_FRAME_STEP,
     FPS,
@@ -28,17 +29,13 @@ from .director_media import director_video_ref, library_resources, segment_resou
 MAX_SKILL_BYTES = 32 * 1024 * 1024
 
 
-def _open_document(name: str, flags: int) -> int:
-    return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-
-
 def writing_catalog(skills: Dict[str, Path]) -> Dict[str, Dict[str, Any]]:
     """Describe discovered writing skills. Incomplete metadata allows manual selection only."""
     rows = {}
     for key, path in skills.items():
         row = {"id": key, "name": path.name, "purpose": "", "inputs": [], "characteristics": "", "automatic": False}
         try:
-            with open(path / "director.json", "rb", opener=_open_document) as f:
+            with open(path / "director.json", "rb", opener=open_document) as f:
                 info = os.fstat(f.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
                     raise ValueError("invalid writing metadata")
@@ -61,23 +58,34 @@ def writing_catalog(skills: Dict[str, Path]) -> Dict[str, Dict[str, Any]]:
 
 
 def copy_documents(source: Path, target: Path, remaining: int) -> int:
-    """Snapshot only regular UTF-8 documents under the admitted skill directory."""
+    """Freeze the selection rules and candidate documents before any model calls."""
     if source.is_symlink():
         raise ValueError("The selected guide changed during preparation.")
     target.mkdir()
+    manifest = read_manifest(source)
+    declared = None
+    if manifest is not None:
+        if len(manifest.raw) > remaining:
+            raise ValueError("Guide documents exceed the single-task budget.")
+        (target / MANIFEST).write_bytes(manifest.raw)
+        remaining -= len(manifest.raw)
+        declared = manifest.declared()
     for item in source.rglob("*"):
         if item.suffix.lower() not in (".md", ".txt") or item.is_dir():
             continue
+        relative = item.relative_to(source)
+        if declared is not None and relative.as_posix() not in declared:
+            continue
         if item.is_symlink() or not item.resolve().is_relative_to(source.resolve()):
             raise ValueError("The selected guide changed during preparation.")
-        with open(item, "rb", opener=_open_document) as f:
+        with open(item, "rb", opener=open_document) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 raise ValueError("Invalid guide document.")
-            data = f.read(min(1024 * 1024, remaining) + 1)
-        if len(data) > min(1024 * 1024, remaining):
+            data = f.read(min(DOCUMENT_LIMIT, remaining) + 1)
+        if len(data) > min(DOCUMENT_LIMIT, remaining):
             raise ValueError("Guide documents exceed the single-task budget.")
         data.decode("utf-8")
-        destination = target / item.relative_to(source)
+        destination = target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
         remaining -= len(data)

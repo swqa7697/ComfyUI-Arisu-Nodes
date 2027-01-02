@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image
 
+from ..common.core import relative_path
 from ..common.media import MediaRef
 from ..worker import worker_command, worker_environment
 from .agent_activity import AgentBusy
@@ -728,13 +729,16 @@ class Workbench:
 
     def generate_cli(self, job: Generation, delivery: Delivery, deadline: float) -> str:
         """Expose just the current assignment and its guide for one fresh CLI process."""
-        guide = delivery.mount
-        if guide is None or guide.is_symlink() or not guide.resolve().is_relative_to(job.directory.resolve()):
+        snapshot = delivery.mount
+        if snapshot is None or snapshot.is_symlink() or not snapshot.resolve().is_relative_to(job.directory.resolve()):
             raise ValueError("The selected guide is unavailable.")
         inputs = job.directory / "inputs"
+        guide = job.directory / "guide"
         with ExitStack() as cleanup:
             inputs.mkdir()
             cleanup.callback(shutil.rmtree, inputs)
+            guide.mkdir()
+            cleanup.callback(shutil.rmtree, guide)
             # Move the private staged files temporarily. A second set of cache entries
             # would double the byte reservation for a large library on every call.
             metadata = delivery.request.text.encode()
@@ -743,6 +747,16 @@ class Workbench:
             (inputs / "context.json").write_bytes(metadata)
             for source in delivery.request.images:
                 staged = source.rename(inputs / source.name)
+                cleanup.callback(staged.rename, source)
+            # Only this assignment's files enter the container. Restore them for retries and later segments.
+            root = snapshot.resolve()
+            for name in json.loads(metadata)["guide_documents"]:
+                source = root / relative_path(name)
+                if source.resolve() != source or not source.is_file():
+                    raise ValueError("The selected guide is unavailable.")
+                destination = guide / source.relative_to(root)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                staged = source.rename(destination)
                 cleanup.callback(staged.rename, source)
             # Docker's fixed unprivileged UID can differ from the host owner's UID.
             for folder in (inputs, guide):

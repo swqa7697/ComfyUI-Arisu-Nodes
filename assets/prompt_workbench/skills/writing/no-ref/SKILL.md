@@ -5,29 +5,25 @@ description: Write one MiniMax H3 base prompt from a standalone brief or a Direc
 
 # MiniMax H3 base writer
 
-Write in English within 7,000 characters. Preserve dialogue, lyrics, visible text and trigger words in their original language.
+Follow the official MiniMax H3 guide in `references/base-en.txt` for the alignment line, three fields, shot timing, camera movement, dialogue and sound. Use the examples for format only. Use the current assignment's media, tags, timing and exact words.
 
-Studio references can inform the three base fields. Omit Ref2VA subject definitions, Video tags and Audio tags. Describe the speaker's action and voice in natural language.
+Write in English within 7,000 characters. Preserve dialogue, lyrics, visible text and trigger words in their original language.
 
 ## Choose the opening and endpoint
 
-Select the mode from the active locks in `keyframes.first` and `keyframes.last`. When alignment is required, start with the alignment line followed by a blank line. Substitute assigned Picture tags or describe untagged keyframes by role. Use the final shot number for N and the sampled `duration_seconds` to two decimals for S.SS.
+Select the mode from the active locks in `keyframes.first` and `keyframes.last`. A masked opening replaces the first-frame lock. Keep any last-frame lock.
 
 - **T2VA** has no locks. Start with the three fields.
-- **I2VA** has only the first frame. Establish its composition once, then develop the action. `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.`
-- **FL2VA** has both frames. Prefer a continuous shot with a physical path between the poses. `How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) aligns with the 0.00-second mark of the target video and <Picture 2> (from [Shot N]) aligns with the S.SS-second mark of the target video.`
-- **L2VA** has only the last frame. Begin in a plausible earlier state and land on the final pose. `How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the S.SS-second mark of the target video.`
+- **I2VA** has only the first frame. Establish its composition once, then develop the action.
+- **FL2VA** has both frames. Connect the poses in one continuous shot unless the assignment explicitly specifies multiple shots.
+- **L2VA** has only the last frame. Begin in a plausible earlier state and land on the final pose.
 
-## Write exactly three fields in order
+Use the guide's alignment line for the selected mode. Substitute the assigned Picture tags or describe untagged keyframes by role. Use the final shot number for N and the sampled `duration_seconds` to two decimals for S.SS.
 
-1. `integrated_multimodal_description:` Place explicit LoRA trigger words first. Start `[Shot 1]` with style and composition. Build one to four shots from the brief, with observable change, camera movement and synchronized sound. Keep the given shot list, actions and dialogue. Use precise cut times and the speaker conventions in `references/practical-tips.md`.
-2. `overall_soundscape:` Summarize continuous ambient, physical and nonverbal sounds in one to four sentences. Keep dialogue, singing and music heard by the characters in the shot description.
-3. `non_diegetic_music:` Use `N/A` unless the brief requests a score or a previous score continues. Describe instrumentation, tempo and dynamics when present.
+## Apply the Workbench assignment
 
-### Example without keyframes
+Keep the three fields in the guide's order. Studio references can inform the action and voice. Omit Ref2VA subject definitions, Video tags and Audio tags.
 
-    integrated_multimodal_description: [Shot 1] Live-action, a low close-up frames a wet boot on the station step. The camera tilts up at slow speed as the passenger lifts a suitcase. [Shot 2] At 00:02.500, the camera cuts to the porter (S1) raising a hand. He calls in a clear voice, <d>[English] This way!</d> The passenger turns toward him as the wheels rattle across the tiles.
+Place explicit LoRA trigger words first in `integrated_multimodal_description`. Preserve the assigned shots, actions and dialogue. When the brief leaves shot count open, use one to four shots for T2VA, I2VA or L2VA. Apply `references/practical-tips.md` to the sampled timeline and reviewed voices.
 
-    overall_soundscape: Rain ticks on the canopy. The suitcase wheels chatter over the seams and slow to a soft scrape.
-
-    non_diegetic_music: N/A
+Use `N/A` for `non_diegetic_music` unless the brief requests a score or a previous score continues.

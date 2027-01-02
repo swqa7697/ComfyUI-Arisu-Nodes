@@ -1087,6 +1087,11 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
     reference = skill / "references/guide.txt"
     reference.parent.mkdir(parents=True)
     reference.write_text("The selected writer's guide.")
+    # Even an existing document inside the mount needs the current assignment's authorization.
+    args = {"path": "references/guide.txt"}
+    assert not gate.authorize("read_skill", args, root, skill)
+    assert module.respond({"method": "tools/call", "params": {"name": "read_skill", "arguments": args}}, root, skill)["isError"]
+    (root / "context.json").write_text(json.dumps({**manifest, "guide_documents": ["SKILL.md", args["path"]]}))
     hook_audit = tmp_path / "lookup-audit.jsonl"
     native_gate = importlib.import_module("gate")
     with monkeypatch.context() as lookup:
@@ -1126,6 +1131,8 @@ def test_mcp_manifest_images_and_unlisted_or_escaping_assets(
                     assert reply["_meta"][module.MISSING_DOCUMENT] and "selected writer's guide" not in str(reply)
                 else:
                     assert reply["content"][0]["text"] == (skill / path).read_text()
+
+    (root / "context.json").write_text(json.dumps(manifest))
 
     def local_path(value: str) -> Path:
         return tmp_path / Path(value).name

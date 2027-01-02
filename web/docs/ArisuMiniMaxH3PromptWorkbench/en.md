@@ -87,10 +87,51 @@ can still cause reloads or recomputation.
 
 The bundled **with-ref** writer produces six fields for Ref2VA or Hybrid. **no-ref** produces three fields for T2VA, I2VA, FL2VA or L2VA. Workbench checks their fields and 7,000-character limit per clip. The same writer works in two modes across Docker, API and local models.
 
+Both writers use the full official MiniMax H3 [base guide](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/base-en.txt) for shots, camera movement, dialogue and sound. **with-ref** also uses the [full-reference guide](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/ref-en.txt) for the six fields and media labels. Workbench supplies local copies on every writing call, including segment revisions. The guides count toward the context limit and can increase API costs. Check **Review inputs** before approval.
+
 - With `workbench` set to `prompt`, the writer analyzes the supplied media, decides how to stage the action and writes one clip. Use the numbered slots in `hybrid_tags`. Only a Prompt continuation can include `motion.previous_prompt`.
 - With `director.task` set to `write`, the writer follows the approved segment, its assigned references and the adjacent story beats. Use stable library IDs such as `<Picture:coat>` for bound media. A continuation follows the segment's transition, even when there is no footage yet.
 
 Administrators can add `user/__arisu_nodes/skills/writing/<name>/SKILL.md` with instructions for both modes. Keep each guide and any local text references in its own folder. Return one complete prompt in a single text fence. Custom writers can define their own fields. To let the director choose a writer automatically, add a sibling `director.json` with a short `purpose`, `characteristics` and an `inputs` array of supported roles (`first`, `last`, `image`, `video`, `audio`). Use `[]` for text only. Manual choices work without this file.
+
+### Select documents by task
+
+Add an optional `workbench.json` beside `SKILL.md` in a custom writer or [director](../ArisuMiniMaxH3DirectorWorkbench/en.md#director-documents) folder. This file selects documents for Codex, Grok, API profiles and local models. Keep `director.json` for automatic writer selection.
+
+This writer uses shared rules, separate instructions for each Workbench and two conditional documents.
+
+```json
+{
+  "version": 1,
+  "common": ["references/base.md"],
+  "tasks": {
+    "prompt": ["references/prompt.md"],
+    "write": ["references/director.md"]
+  },
+  "conditions": {
+    "revision": ["references/revision.md"],
+    "motion_context": ["references/motion-context.md"]
+  }
+}
+```
+
+Workbench reads each selected document once, in the following order.
+
+1. `SKILL.md` always comes first. Keep the instructions that apply to all tasks here.
+2. `common` applies to every call for this skill.
+3. `tasks` selects `prompt` for a standalone prompt or `write` for a Director segment. Directors use `plan`, `refine`, `revise` and `review`.
+4. `revision` applies when a writer revises a segment, even if its original prompt is empty.
+5. `motion_context` applies when the assignment has a nonzero overlap, even before the previous take exists.
+
+Only `version` is required. An omitted task adds no documents. Common and applicable conditional rules still apply. For example, a new standalone prompt without motion uses only `SKILL.md`, `base.md` and `prompt.md` above.
+
+Links in selected text do not add documents. An unlisted `examples.md` stays out of the model input even if `SKILL.md` links to it. The link text remains visible. API and local calls include the selected texts. Each CLI container receives only the selected documents and must read them all through MCP.
+
+Use UTF-8 JSON with unique keys and version `1`. List plain `.md` or `.txt` paths relative to the skill folder. Use `/` between folders. Avoid absolute paths, `..`, URL encoding and symbolic links. Invalid configuration or a missing required document stops generation. Workbench never switches to recursive selection on a configuration error.
+
+Each call can select up to 128 documents including `SKILL.md`. Keep `workbench.json` and each document within 1 MiB. The 16 MiB limit for the skill folder includes unused files. Director preparation allows 32 MiB for the director and eligible writer snapshots together.
+
+**Without `workbench.json`**, Workbench follows local `.md` and `.txt` references recursively from `SKILL.md`. It checks the referring document's folder first, then the skill folder. A short name in the text such as `cast.md` can also refer to `references/cast.md`. Director paths such as `writing/2/SKILL.md` in example text do not select additional documents.
 
 ## Agent setup
 
@@ -203,7 +244,7 @@ Some installed encoders support only conditioning. A successful text test does n
 
 For an API or local request, **Review inputs** shows where the material will go, the model, selected writing documents, reference notes or previous prompt when present, and the images in delivery order. API generation sends that material to the displayed service.
 
-Both Workbenches follow local `.md` and `.txt` links in custom director and writing guides. They look beside the referring document first, then in the selected skill's root folder. A short name in the text such as `cast.md` can also refer to `references/cast.md`. Director paths such as `writing/2/SKILL.md` in example text do not select additional documents. Check the document list before approval.
+Check the [selected documents](#select-documents-by-task) before approval. A segment revision or continuation can include additional instructions.
 
 Independent pictures and keyframes, the ends of each video selection and the newest motion still must fit. The review shows any dropped intermediate samples. This affects only the model inputs. If required images cannot fit, choose a model with more slots or edit the references and generate again. For a context or request size error, shorten the brief or guide, reduce references or choose a larger supported limit.
 
