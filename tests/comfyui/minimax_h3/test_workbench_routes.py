@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
 import json
 import shutil
 import threading
 import uuid
+import wave
 from copy import deepcopy
 from decimal import Decimal
 from io import BytesIO
@@ -59,7 +61,8 @@ def test_workbench_routes_reject_untrusted_requests_and_queue_only_preparation(t
     workbench_routes.register_routes(server, owner)
 
     async def scenario():
-        application = web.Application()
+        # Match ComfyUI's AppRunner. TestServer otherwise cancels handlers on disconnect.
+        application = web.Application(handler_args={"handler_cancellation": False})
         application.add_routes(server.routes)
         async with TestClient(TestServer(application)) as client:
             response = await client.get("/arisu/workbench/status")
@@ -826,13 +829,25 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                     assert data["response_format"]["json_schema"] == {"name": stage, "strict": True, "schema": schema}
                 if stage == "plan":
                     assert schema["properties"]["coverage"]["type"] == ("array" if streaming else "object")
-        if stage in roles:
+        mode = cases.pop(0) if cases else ""
+        if content[0]["type"] == "input_audio":
+            received.append("audio")
+            [block] = content
+            assert block["input_audio"]["format"] == "wav" and "reasoning_effort" not in data
+            assert data["response_format"]["type"] == ("json_schema" if streaming else "json_object")
+            with wave.open(BytesIO(base64.b64decode(block["input_audio"]["data"], validate=True))) as wav:
+                assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) == (1, 2, 16000, 16000)
+                assert wav.readframes(16000) == bytes(32000)
+            if mode != "bad-audio":
+                text = json.dumps(
+                    {"status": "unusable", "reason": "no_speech", "voice_profile": None, "speaking_style": None, "observed_delivery": None}
+                )
+        elif stage in roles:
             assert (data["model"], data["reasoning_effort"]) == roles[stage]
         elif streaming:
             assert data["reasoning_effort"] == "low"
         else:
             assert "reasoning_effort" not in data
-        mode = cases.pop(0) if cases else ""
         if mode == "redirect":
             raise web.HTTPFound("https://forbidden.example.org")
         if mode.isdigit():
@@ -1054,6 +1069,64 @@ async def _direct_profiles(client: TestClient, owner: Workbench, patch: pytest.M
                     "timeout_seconds": 1,
                 },
             }
+            # Run a confirmed audio test through the same authenticated JSON and streaming transports.
+            audio = {k: v for k, v in profile.items() if k != "models_path"}
+            audio.update(protocol="audio_chat", capabilities={"max_request_bytes": 1048576})
+            create = {"action": "create", "kind": "audio", "profile": audio, "secret": credentials[int(stream)]}
+            row = (await post("/profiles", create))["profile"]
+            ref = {"id": row["id"], "revision": row["revision"]}
+            test = {"agent": "audio", "action": "test", **ref}
+            await post("/action", test, 400)
+            test["confirm"] = True
+            for extra in ({"options": {}}, {"sources": []}, {"base_url": "https://elsewhere.example.org"}, {"action": "models"}):
+                await post("/action", {**test, **extra}, 400)
+            await post("/action", {**test, "revision": "stale"}, 409)
+            with owner.agents.guard:
+                await post("/action", test, 409)
+            assert not received
+            prior_logs = owner.agents.read_logs()
+            result = await post("/action", test)
+            assert result == {"success": True, "usage": {"prompt_tokens": 100, "completion_tokens": 10}}
+            failures = ["bad-audio", "truncated"]
+            if stream:
+                failures.append("keepalives")
+            for mode in failures:
+                cases.append(mode)
+                failure = await post("/action", test, 400)
+                assert "private-reasoning" not in str(failure) and "A short test." not in str(failure)
+            assert owner.agents.read_logs() == prior_logs
+            assert received == ["audio"] * (1 + len(failures))
+            received.clear()
+            edit = {"kind": "audio", "action": "edit", **ref}
+            if stream:
+                # Dropping the settings request must free the worker before the provider timeout.
+                long_wait = {**audio, "generation": {**audio["generation"], "timeout_seconds": 30}}
+                row = (await post("/profiles", {**edit, "profile": long_wait}))["profile"]
+                edit["revision"] = row["revision"]
+                cases.append("hold")
+                pending = asyncio.create_task(post("/action", {**test, "revision": row["revision"]}))
+                try:
+                    await asyncio.wait_for(stream_open.wait(), 5)
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    for _ in range(100):
+                        if not owner.agents.guard.locked():
+                            break
+                        await asyncio.sleep(0.02)
+                    assert not owner.agents.guard.locked()
+                finally:
+                    release_stream.set()
+                    stream_open.clear()
+                assert received == ["audio"]
+                received.clear()
+            small = {**audio, "capabilities": {"max_request_bytes": 32768}}
+            row = (await post("/profiles", {**edit, "profile": small}))["profile"]
+            ref["revision"] = row["revision"]
+            failure = await post("/action", {**test, **ref}, 400)
+            assert "32768" in failure["error"] and not received
+            await post("/profiles", {"kind": "audio", "action": "delete", **ref, "confirm": True})
+
             if stream:
                 profile["generation"]["reasoning_effort"] = "low"
                 profile["pricing"] = {"currency": "USD", "input_per_million": "1.00", "output_per_million": "3.00"}

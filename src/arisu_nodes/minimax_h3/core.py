@@ -1365,6 +1365,14 @@ def audio_sources(value: Any) -> Tuple[Tuple[Resource, ...], Dict[str, str]]:
     return tuple(sources), notes
 
 
+def profile_reference(identifier: Any, revision: Any) -> Dict[str, str]:
+    """Validate a saved selection without enabling audio services as writing agents."""
+    for item in (identifier, revision):
+        if not isinstance(item, str) or not 1 <= len(item) <= 256 or "\x00" in item:
+            raise ValueError("Select a saved profile in Workbench.")
+    return {"selection_id": identifier, "revision": revision}
+
+
 def audio_options(value: Any, *, analyze: bool = False) -> Dict[str, Any]:
     """Writing accepts workflow results only. Only standalone analysis may select a service."""
     allowed = {"mode", "saved"}
@@ -1380,9 +1388,7 @@ def audio_options(value: Any, *, analyze: bool = False) -> Dict[str, Any]:
     if not analyze and "saved" not in value:
         raise ValueError("Choose saved voice results for writing.")
     if analyze and (not saved or value.get("reanalyze") or "selection_id" in value or "revision" in value):
-        for key in ("selection_id", "revision"):
-            if not isinstance(value.get(key), str) or not 1 <= len(value[key]) <= 256 or "\x00" in value[key]:
-                raise ValueError("Choose a saved audio analysis service.")
+        profile_reference(value.get("selection_id"), value.get("revision"))
     return dict(value)
 
 
@@ -1408,11 +1414,7 @@ def workbench_options(value: Any) -> Dict[str, Any]:
             raise ValueError("invalid " + key)
         result[key] = item
     if result["agent"] in ("api", "native"):
-        for key in ("selection_id", "revision"):
-            item = value.get(key)
-            if not isinstance(item, str) or not 1 <= len(item) <= 256 or "\x00" in item:
-                raise ValueError("Select a saved profile in Workbench.")
-            result[key] = item
+        result.update(profile_reference(value.get("selection_id"), value.get("revision")))
         if set(value) - set(result) - {"context_length", "reference_notes", "frame_picture_tags"}:
             raise ValueError("Unknown Workbench option. Configure the connection in Settings.")
     elif result["agent"] not in AGENT_IDS:

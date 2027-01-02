@@ -7,7 +7,7 @@ export const PROFILE_STYLE = `
 .arisu-agents .tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));}
 .arisu-agents .tabs button{min-width:0;overflow-wrap:anywhere;}
 .arisu-agents .settings-area.profiles{max-height:none;min-height:0;flex:1;overscroll-behavior:contain}
-.arisu-agents .profiles :is(p,strong,span){overflow-wrap:anywhere}
+.arisu-agents .profiles :is(p,strong,span,h3){overflow-wrap:anywhere}
 .arisu-agents .profiles *{min-width:0;box-sizing:border-box}
 .arisu-agents .profiles .catalog{display:grid;gap:10px}
 .arisu-agents .profiles article,.arisu-agents .profiles .editor-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
@@ -341,25 +341,35 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
   const rows = (status.profiles ?? []).filter((item) => item.kind === kind);
   const message = note('');
   message.setAttribute('role', 'status');
-  let busy = false;
+  let pending;
+  function cancelTest() {
+    if (!pending?.controller) return;
+    pending.controller.abort();
+    pending = undefined;
+  }
   function show(...children) {
     message.textContent = '';
     panel.replaceChildren(...children, message);
     panel.parentElement?.parentElement?.scrollTo(0, 0);
   }
-  async function execute(fn) {
-    if (busy) return;
-    busy = true;
+  async function execute(fn, submit) {
+    if (pending) return;
+    const action = { controller: submit ? new AbortController() : null };
+    const signal = action.controller?.signal;
+    pending = action;
+    if (submit) submit.disabled = true;
     message.className = '';
     message.textContent = 'Working…';
     try {
-      await fn();
+      await fn(signal);
     } catch (error) {
+      if (signal?.aborted) return;
       message.className = 'error';
       message.textContent = error.message;
       message.scrollIntoView?.({ block: 'nearest' });
     } finally {
-      busy = false;
+      if (submit) submit.disabled = false;
+      if (pending === action) pending = undefined;
     }
   }
   function mutate(action, saved, extra = {}) {
@@ -368,57 +378,67 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
       await refresh();
     });
   }
+  function testDetails(saved) {
+    if (!remote) return [note(`Queue a synthetic text request on this ComfyUI server using ${saved.model}?`)];
+    const { generation } = saved;
+    const cost = `This call may incur charges. ${priceText(saved.pricing)}`;
+    if (audio) {
+      return [
+        note(`Send one second of synthetic silence as a WAV file to ${saved.model}? No workflow audio or notes will be sent.`),
+        note(saved.destination, 'address'),
+        note(`Up to ${generation.output_tokens} output tokens · Streaming ${generation.stream ? 'on' : 'off'} · ${cost}`),
+      ];
+    }
+    return [
+      note(`Send one synthetic text request to ${saved.destination} using ${saved.model}? ${cost}`),
+      note(`Up to ${generation.output_tokens} output tokens · Reasoning effort set to ${generation.reasoning_effort ?? 'Model default'}`),
+    ];
+  }
   function confirm(saved, remove, { options, back = list } = {}) {
-    const id = saved.id;
-    show(
-      title(`${remove ? 'Delete' : 'Test'} ${saved.label}?`),
-      note(
-        remove
-          ? 'Workflows that use this profile will require a new selection. ' +
-              (remote ? 'Deleting the profile removes its stored key.' : 'Deleting the profile keeps the installed model.')
-          : remote
-            ? `Send one synthetic text request to ${saved.destination} using ${saved.model}? ` +
-              `This call may incur charges. ${priceText(saved.pricing)}`
-            : `Queue a synthetic text request on this ComfyUI server using ${saved.model}?`,
-      ),
-      ...(remote && !remove
-        ? [
-            note(
-              `Up to ${saved.generation.output_tokens} output tokens · Reasoning effort set to ${saved.generation.reasoning_effort ?? 'Model default'}`,
-            ),
-          ]
-        : []),
-      actions(
-        button('Cancel', back),
-        button(
-          remove ? 'Delete profile' : 'Run test',
-          () => {
-            if (remove) return mutate('delete', saved, { confirm: true });
-            return execute(async () => {
-              const result = await request('/action', {
-                agent: kind,
-                action: 'test',
-                id,
-                revision: saved.revision,
-                confirm: true,
-                options,
-              });
-              back();
-              const usage = result.usage;
-              const summary = result.truncated
-                ? 'Connected. The reply reached the token limit. Increase Requested tokens or lower Reasoning effort.'
-                : 'Test complete.';
-              message.textContent =
-                `${saved.label} · ${summary}` +
-                (usage?.prompt_tokens != null ? ` Input ${usage.prompt_tokens} · Output ${usage.completion_tokens} tokens` : '');
-              message.scrollIntoView?.({ block: 'nearest' });
-            });
-          },
-          remove ? 'danger' : 'primary',
-        ),
-      ),
-    );
-    panel.querySelector?.('button')?.focus();
+    const cancel = button('Cancel', () => {
+      if (!remove) cancelTest();
+      back();
+    });
+    const submit = remove
+      ? button('Delete profile', () => mutate('delete', saved, { confirm: true }), 'danger')
+      : button('Run test', () => execute(runTest, submit), 'primary');
+    async function runTest(signal) {
+      const result = await request(
+        '/action',
+        {
+          agent: kind,
+          action: 'test',
+          id: saved.id,
+          revision: saved.revision,
+          confirm: true,
+          options,
+        },
+        signal,
+      );
+      if (signal.aborted) return;
+      if (!result.success) throw new Error('The server did not confirm the test.');
+      back();
+      const usage = result.usage;
+      const summary = result.truncated
+        ? 'Connected. The reply reached the token limit. Increase Requested tokens or lower Reasoning effort.'
+        : audio
+          ? 'Test complete. WAV input and response format verified.'
+          : 'Test complete.';
+      message.textContent =
+        `${saved.label} · ${summary}` +
+        (usage?.prompt_tokens != null ? ` Input ${usage.prompt_tokens} · Output ${usage.completion_tokens} tokens` : '');
+      message.scrollIntoView?.({ block: 'nearest' });
+    }
+    const details = remove
+      ? [
+          note(
+            'Workflows that use this profile will require a new selection. ' +
+              (remote ? 'Deleting the profile removes its stored key.' : 'Deleting the profile keeps the installed model.'),
+          ),
+        ]
+      : testDetails(saved);
+    show(title(`${remove ? 'Delete' : 'Test'} ${saved.label}?`), ...details, actions(cancel, submit));
+    cancel.focus();
   }
   function edit(saved = {}) {
     const name = input('Display name', saved.label, {
@@ -479,7 +499,8 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
     show(editor);
     name.focus();
   }
-  function list() {
+  function list(focusId) {
+    let focusTest;
     const add = button('Add profile', () => edit(), 'primary');
     const refreshModels = button('Refresh', () =>
       execute(async () => {
@@ -494,7 +515,9 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
         button('Delete', () => confirm(saved, true)),
       ];
       if (saved.ready) {
-        if (!audio) controls.push(button('Test', () => confirm(saved, false)));
+        const test = button('Test', () => confirm(saved, false, { back: () => list(saved.id) }));
+        controls.push(test);
+        if (saved.id === focusId) focusTest = test;
         if (choose) controls.push(button('Use profile', () => choose(kind, saved.id), 'review'));
       }
       const limits = saved.capabilities;
@@ -535,7 +558,9 @@ export function profilesPanel(kind, status, { request, refresh, choose }) {
       ),
       ...cards,
     );
+    focusTest?.closest?.('article')?.after(message);
+    focusTest?.focus();
   }
   list();
-  return panel;
+  return { panel, cancelTest };
 }

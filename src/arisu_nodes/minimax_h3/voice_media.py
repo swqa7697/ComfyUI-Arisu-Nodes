@@ -12,7 +12,7 @@ import time
 import wave
 from dataclasses import asdict, dataclass
 from fractions import Fraction
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 import av
 
@@ -163,11 +163,20 @@ def _decode(container: av.container.InputContainer, selection: Selection) -> byt
     append(last_frame, selection.end - cursor + 1024)
     if len(pcm) != expected:
         raise ValueError("Unable to resample the complete selection.")
+    return _wav(pcm)
+
+
+def _wav(pcm: Union[bytes, bytearray]) -> bytes:
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
         wav.setparams((1, 2, RATE, 0, "NONE", ""))
         wav.writeframes(pcm)
     return buffer.getvalue()
+
+
+def silent_sample() -> bytes:
+    """Create one second of silence for a confirmed settings test without reading any media."""
+    return _wav(bytes(2 * RATE))
 
 
 def main():

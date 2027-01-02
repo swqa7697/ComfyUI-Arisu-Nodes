@@ -69,9 +69,10 @@ export async function agentStatus(force = false) {
 }
 
 /** Post a fixed structured action, with consistent error handling. */
-export async function workbenchRequest(path, value, owner) {
+export async function workbenchRequest(path, value, owner, signal) {
   const response = await api.fetchApi(ROUTE + path, {
     method: 'POST',
+    signal,
     keepalive: path === '/release',
     headers: { 'Content-Type': 'application/json', ...(owner && { 'X-Arisu-Owner': owner }) },
     body: JSON.stringify(value),
@@ -132,6 +133,7 @@ export function openAgentSettings(selected = 'codex', parent = document.body, ch
   const infoLine = el('p');
   const area = el('div');
   let latest;
+  let profileView;
   let refreshing = false;
   let closed = false;
   let timer;
@@ -188,30 +190,31 @@ export function openAgentSettings(selected = 'codex', parent = document.body, ch
       (profiles ? ' Profiles are shared by Prompt and Director.' : ' Login uses a browser device code shown in the logs below.');
     activity.element.style.display = profiles ? 'none' : '';
     if (!latest) return;
+    profileView?.cancelTest();
+    profileView = undefined;
     if (!profiles) {
       sections.replaceChildren(card(selected, latest.agents?.[selected], latest.docker, latest.operation));
       return;
     }
     const category = selected;
-    sections.replaceChildren(
-      profilesPanel(selected, latest, {
-        request: workbenchRequest,
-        refresh: async () => {
-          latest = await agentStatus(true);
-          if (!closed && category === selected) {
-            draw();
-            tabButtons[categories.indexOf(selected)].focus();
-          }
-        },
-        choose:
-          choose &&
-          chooseAudio === (category === 'audio') &&
-          ((kind, id) => {
-            dialog.close();
-            choose(kind, id, latest);
-          }),
-      }),
-    );
+    profileView = profilesPanel(selected, latest, {
+      request: (path, value, signal) => workbenchRequest(path, value, undefined, signal),
+      refresh: async () => {
+        latest = await agentStatus(true);
+        if (!closed && category === selected) {
+          draw();
+          tabButtons[categories.indexOf(selected)].focus();
+        }
+      },
+      choose:
+        choose &&
+        chooseAudio === (category === 'audio') &&
+        ((kind, id) => {
+          dialog.close();
+          choose(kind, id, latest);
+        }),
+    });
+    sections.replaceChildren(profileView.panel);
   }
   async function action(agent, operation, extra = {}) {
     if (operation === 'remove' && !(await confirmRemoval(agent === 'codex' ? 'Codex' : 'Grok Build', dialog))) return;
@@ -360,6 +363,7 @@ export function openAgentSettings(selected = 'codex', parent = document.body, ch
   closeOnBackdropClick(dialog);
   dialog.onclose = () => {
     closed = true;
+    profileView?.cancelTest();
     clearInterval(timer);
     activity.reset();
     dialog.remove();

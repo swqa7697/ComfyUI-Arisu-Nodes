@@ -129,17 +129,28 @@ def request_size(profile: Dict[str, Any], wav_bytes: int) -> int:
 
 
 def analyze(
-    profile: Dict[str, Any], key: str, wav: bytes, deadline: float, cancelled: threading.Event, operations: Operations, call: int
+    profile: Dict[str, Any],
+    key: str,
+    wav: bytes,
+    deadline: float,
+    cancelled: threading.Event,
+    operations: Optional[Operations],
+    call: int = 1,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, int]]]:
-    """Show only redacted reasoning. Keep the raw answer out of activity, even on validation failure."""
+    """Validate one reply. Settings tests have no job activity and require progress on streamed replies."""
     limit = min(MAX_REQUEST, profile["capabilities"]["max_request_bytes"])
-    if request_size(profile, len(wav)) > limit:
+    size = request_size(profile, len(wav))
+    if size > limit:
+        if operations is None:
+            raise ValueError(
+                f"The audio test requires {size} bytes. The saved limit is {limit} bytes. Increase Request limit (bytes) and save the profile."
+            )
         raise ValueError("The selected sample exceeds the audio request limit.")
     body = _payload(profile, base64.b64encode(wav).decode("ascii"))
     if len(body) > limit:
         raise ValueError("The encoded request exceeds the audio request limit.")
-    activity = ApiActivity(operations, key, call, reasoning_only=True)
-    result = asyncio.run(agent_api.exchange(profile, key, body, deadline, cancelled, activity))
+    activity = ApiActivity(operations, key, call, reasoning_only=True) if operations is not None else None
+    result = asyncio.run(agent_api.exchange(profile, key, body, deadline, cancelled, activity, profile_test=operations is None))
 
     def invalid(message: str) -> agent_api.InvalidResponse:
         error = agent_api.InvalidResponse(message)

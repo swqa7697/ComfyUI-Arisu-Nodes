@@ -12,11 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Revise selected prompts or the entire film in Director Workbench with one request. Keep the shot structure, timing, assets and writing skills. Optionally update direction and check continuity across segments.
 - Follow Director suggestions for unselected segments and correct flagged prompts from **Review Draft**, even when Workbench checks the film in groups. Review and apply the combined changes in one undoable edit.
 - Choose which documents a custom director or writer uses for each task with an optional `workbench.json`. Include extra rules for revisions and Motion Context continuations.
+- Test a saved **Audio Analysis** profile with one second of synthetic silence to check WAV input and the response format without uploading your recordings.
 
 ### Changed
 
 - Limit system instructions and required bundled guide documents to the current Workbench task for Codex, Grok, API profiles and local models. Select **Update CLI** for each installed CLI provider before generating.
 - Include the full official MiniMax H3 base guide with both bundled writers and the full reference guide with **with-ref**. Each writing call uses more context and can cost more on metered APIs.
+- Cancel a running profile test from Agents settings or stop it by switching tabs or closing the dialog.
 
 ## [1.6.0] - 2026-12-30
 

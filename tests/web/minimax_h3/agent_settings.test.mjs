@@ -209,6 +209,56 @@ test('settings manage shared accounts, model options, logs and confirmed removal
     assert.equal(profile.generation.stream, true);
     assert.deepEqual(profile.pricing, { currency: 'USD', per_minute: '0.03' });
     assert(!JSON.stringify(profile).includes('new') && !('vision' in profile.capabilities));
+
+    const saved = { ...profile, kind, id: 'audio-1', revision: 'v2', destination: 'https://audio.example.org/v1/chat' };
+    status.profiles = [saved, { ...saved, id: 'audio-2', ready: true, auth: { mode: 'bearer', configured: true } }];
+    find(dialog, 'Local Models').onclick();
+    find(dialog, 'Audio Analysis').onclick();
+    const before = api.calls.length;
+    assert.equal(descendants(dialog).filter((item) => item.textContent === 'Test').length, 1);
+    find(dialog, 'Test').onclick();
+    find(dialog, 'Cancel').onclick();
+    find(dialog, 'Test').onclick();
+    assert.equal(api.calls.length, before);
+    const run = find(dialog, 'Run test');
+    api.responses.push(jsonResponse(400, { error: 'Invalid response' }), jsonResponse(200, { success: true }));
+    await Promise.all([run.onclick(), run.onclick()]);
+    assert.equal(api.calls.length, before + 1);
+    assert.deepEqual(JSON.parse(api.calls.at(-1).init.body), {
+      agent: 'audio',
+      action: 'test',
+      id: 'audio-2',
+      revision: 'v2',
+      confirm: true,
+    });
+    assert.equal(find(dialog, 'Run test').disabled, false);
+    await run.onclick();
+    assert(find(dialog, 'Test') && !find(dialog, 'Run test'));
+
+    // A late reply from a cancelled test must not replace the next screen.
+    for (const leave of ['Cancel', 'Local Models', 'Close']) {
+      find(dialog, 'Test').onclick();
+      let finish;
+      api.responses.push(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const pending = find(dialog, 'Run test').onclick();
+      const { signal } = api.calls.at(-1).init;
+      assert(find(dialog, 'Run test').disabled && !find(dialog, 'Cancel').disabled, leave);
+      find(dialog, leave).onclick();
+      assert(signal.aborted, leave);
+      if (leave === 'Cancel') find(dialog, 'Edit').onclick();
+      finish(jsonResponse(200, { success: true }));
+      await pending;
+      if (leave === 'Cancel') {
+        assert(find(dialog, 'Save profile'));
+        find(dialog, 'Back').onclick();
+      }
+      if (leave === 'Local Models') find(dialog, 'Audio Analysis').onclick();
+    }
   } finally {
     dialog.close();
   }

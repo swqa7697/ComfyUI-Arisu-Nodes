@@ -18,12 +18,12 @@ from aiohttp import web
 from ..common.http import body as json_body
 from ..common.http import require_same_origin
 from ..common.paths import image_roots
-from . import agent_api, agent_native, workbench_execution
+from . import agent_api, agent_native, voice_media, voice_service, workbench_execution
 from .agent_activity import AgentBusy
 from .agent_backends import GenerationRequest
 from .agent_budget import token_estimate
 from .agent_generation import dispatch
-from .core import h3_json, preparation_graph, workbench_options
+from .core import h3_json, preparation_graph, profile_reference, workbench_options
 from .director_task import DirectorTask, writing_catalog
 from .workbench import Workbench, skill_catalog
 
@@ -71,7 +71,7 @@ def register_routes(server: Any, owner: Workbench):
             raise ValueError("Confirm a test completion or choose model listing.")
         if set(value) - fields:
             raise ValueError("Unsupported settings action fields.")
-        options = workbench_options({"agent": agent, "selection_id": value.get("id"), "revision": value.get("revision")})
+        options = {"agent": agent, **profile_reference(value.get("id"), value.get("revision"))}
         if not owner.agents.guard.acquire(blocking=False):
             raise AgentBusy("Workbench is busy")
         try:
@@ -85,6 +85,14 @@ def register_routes(server: Any, owner: Workbench):
             if operation == "models":
                 key = owner.profiles.credential(selection)
                 return {"models": asyncio.run(agent_api.exchange(selection, key, None, time.monotonic() + 30, cancelled))}
+            if agent == "audio":
+                key = owner.profiles.credential(selection)
+                deadline = time.monotonic() + owner.generation_timeout
+                try:
+                    _, usage = voice_service.analyze(selection, key, voice_media.silent_sample(), deadline, cancelled, operations=None)
+                except agent_api.OutputTokenLimit:
+                    raise ValueError("The audio reply was cut short. Increase Output limit (tokens) and test again.") from None
+                return {"success": True, "usage": usage}
             request = GenerationRequest("test", "Write one short synthetic camera direction.", "Pan slowly across a blue cube.", ())
             token_estimate(
                 len(request.text) + len(request.system),
@@ -192,11 +200,18 @@ def register_routes(server: Any, owner: Workbench):
         try:
             value = await body(request)
             agent, operation = value.get("agent"), value.get("action")
-            if agent in ("api", "native"):
+            if agent in ("api", "native", "audio"):
                 cancelled = threading.Event()
                 task = asyncio.create_task(asyncio.to_thread(explicit, value, cancelled))
                 tasks.add(task)
                 try:
+                    # ComfyUI can keep the handler alive after the browser aborts a test.
+                    while operation == "test" and not task.done():
+                        transport = request.transport
+                        if transport is None or transport.is_closing():
+                            cancelled.set()
+                            break
+                        await asyncio.wait((task,), timeout=0.1)
                     return web.json_response(await asyncio.shield(task))
                 except asyncio.CancelledError:
                     cancelled.set()

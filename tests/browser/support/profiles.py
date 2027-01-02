@@ -66,6 +66,36 @@ def inspect_voice_review(page: Page, name: str, film_id: str, server: FixtureSer
     screenshot(page, name, "audio-editor")
     with page.expect_request("**/arisu/workbench/profiles") as created:
         settings.get_by_role("button", name="Save profile").click()
+    expect(settings.get_by_role("button", name="Use profile")).to_be_visible()
+    screenshot(page, name, "audio-profiles")
+    test = settings.get_by_role("button", name="Test", exact=True)
+    test.click()
+    expect(settings.get_by_role("button", name="Cancel")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(test).to_be_focused()
+    test.press("Enter")
+    expect(settings).to_contain_text("https://audio.example.org/v1/chat/completions")
+    expect(settings).to_contain_text("USD 0.12")
+    contained(page, ".arisu-agents .profiles")
+    screenshot(page, name, "audio-test")
+    run = settings.get_by_role("button", name="Run test")
+    pending = []
+    action = "**/arisu/workbench/action"
+    page.route(action, pending.append, times=1)
+    with page.expect_request(action):
+        run.click()
+    expect(run).to_be_disabled()
+    cancel = settings.get_by_role("button", name="Cancel")
+    expect(cancel).to_be_enabled()
+    screenshot(page, name, "audio-test-pending")
+    cancel.click()
+    expect(test).to_be_focused()
+    pending.pop().abort()
+    test.press("Enter")
+    run.click()
+    expect(test).to_be_focused()
+    expect(settings.locator(".profiles [role=status]")).to_contain_text("18")
+    screenshot(page, name, "audio-test-result")
     settings.get_by_role("button", name="Use profile").click()
     analyze = page.get_by_role("button", name="Analyze audio", exact=True)
     expect(analyze).to_be_enabled()
@@ -476,7 +506,7 @@ def inspect_profiles(page: Page, server: FixtureServer, name: str):
                         assert data["revision"] == model["revision"]
                         route.fulfill(json={"success": True, "usage": None})
                         return
-                    selected = profiles.resolve({"agent": "api", "selection_id": data["id"], "revision": data["revision"]})
+                    selected = profiles.resolve({"agent": data["agent"], "selection_id": data["id"], "revision": data["revision"]})
                     generation = selected["generation"]
                     if generation.get("reasoning_effort") == "low":
                         usage = {"prompt_tokens": 10, "completion_tokens": generation["output_tokens"]}
