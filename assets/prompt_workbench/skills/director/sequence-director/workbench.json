@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "tasks": {
+    "plan": ["references/design.md", "references/plan.md"],
+    "refine": ["references/design.md", "references/refine.md", "references/suggestions.md"],
+    "revise": ["references/revise.md", "references/suggestions.md"],
+    "review": ["references/review.md", "references/suggestions.md"]
+  }
+}

@@ -20,6 +20,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.arisu_nodes.minimax_h3.agent_docker import ASSETS, LABEL, POLICY_REVISION, PROVIDER_LABEL, DockerAgents
+from src.arisu_nodes.minimax_h3.agent_guides import read_manifest
 from src.arisu_nodes.minimax_h3.core import finalized_markdown
 
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAAA80lEQVR4nO3cQQ3DQAwAwaYqj2BJ2QRR2YRLmARBuh9L7WMGgHVa+Wfplm0/H9x7/voB/06gIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoChdfUoOOzTo2a8p44+dmgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQEGgIFAQKAgUBAoCBYGCQGHx0eR3NigIFAQKAgWBgkBBoCBQECgIFAQKAgWBgkBBoCBQECgIFAQKAgWBgkDhAg0rBtfVCHsHAAAAAElFTkSuQmCC"
@@ -192,13 +193,6 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
     manifest = {
         "version": 3,
         "workbench": "prompt",
-        "guide_documents": [
-            "SKILL.md",
-            "references/base-en.txt",
-            *(["references/ref-en.txt"] if images else []),
-            "references/practical-tips.md",
-            "references/prompt.md",
-        ],
         "hybrid_tags": {},
         "duration_seconds": frames / 24,
         "frame_count": frames,
@@ -219,8 +213,10 @@ def fixture(directory: Path, requirements: str, images: bool = False) -> Path:
             "delivered_duration_seconds": (frames - overlap - 17) / 24,
         },
     }
+    guide = read_manifest(ASSETS / "skills" / "writing" / ("with-ref" if images else "no-ref"))
+    assert guide is not None
+    manifest["guide_documents"] = guide.select("prompt", manifest)
     if images:
-        manifest["guide_documents"].append("references/motion-context.md")
         manifest["hybrid_tags"] = {"<Picture 1>": "reference", "<Video 1>": "video", "<Audio 1>": "audio"}
         for identifier, role in (
             ("first", "first_keyframe"),

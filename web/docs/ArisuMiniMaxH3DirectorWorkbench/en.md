@@ -26,7 +26,7 @@ A film can contain up to 128 segments and 256 library assets. The saved film doc
 
 ### Director documents
 
-To [select documents by task](../ArisuMiniMaxH3PromptWorkbench/en.md#select-documents-by-task), put `workbench.json` beside the director's `SKILL.md`. This example matches the bundled director's document selection.
+To [select documents by task](../ArisuMiniMaxH3PromptWorkbench/en.md#select-documents-by-task), put `workbench.json` beside the director's `SKILL.md`. The bundled director uses this configuration.
 
 ```json
 {
